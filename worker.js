@@ -12000,6 +12000,8 @@ const SESSION_COOKIE_MAXAGE = 30 * 86400;
 // cutover and clearing on a first-party host clears both pairs.
 const FIRST_PARTY_API_HOSTS = ['api.ehrealtybc.com'];
 function hostOf(request) { try { return new URL(request.url).hostname || ''; } catch (e) { return ''; } }
+// Pack SMALL-OAUTH-HOST-CONDITIONAL: the Google OAuth redirect URI follows the request host. Only these two URIs are registered in the Google console (client 171165038067-…); hostOf() fails safe to '' so any other host — or an unparseable URL — keeps the original workers.dev URI byte-identically.
+function googleRedirectUri(request) { return hostOf(request) === 'api.ehrealtybc.com' ? 'https://api.ehrealtybc.com/api/user/google/callback' : 'https://advisor-api.erfanbillion.workers.dev/api/user/google/callback'; }
 function sessionCookieNames(host) { return FIRST_PARTY_API_HOSTS.indexOf(String(host || '')) !== -1 ? { sess: '__Host-' + USESS_COOKIE, csrf: '__Host-' + CSRF_COOKIE } : { sess: USESS_COOKIE, csrf: CSRF_COOKIE }; }
 function sessionCookieStrings(token, csrf, expMs, host) {
   // Pack DP12-P2-SERVER (03-L3): Max-Age is the session's REMAINING
@@ -24878,7 +24880,7 @@ async function handleRequest(request, env, ctx) {
         if (!/^[0-9a-f]{64}$/.test(gch)) return gfail();
         const state = randHex(24);
         await env.LEADS.put('gstate:' + state, JSON.stringify({ at: Date.now(), c: gch }), { expirationTtl: 1800 });
-        const ru = 'https://advisor-api.erfanbillion.workers.dev/api/user/google/callback';
+        const ru = googleRedirectUri(request);
         const gu = 'https://accounts.google.com/o/oauth2/v2/auth?client_id=' + encodeURIComponent(cfg.clientId) + '&redirect_uri=' + encodeURIComponent(ru) + '&response_type=code&scope=' + encodeURIComponent('openid email profile') + '&state=' + state + '&prompt=select_account';
         const gresp = Response.redirect(gu, 302);
         const gh = new Headers(gresp.headers);
@@ -24900,7 +24902,7 @@ async function handleRequest(request, env, ctx) {
         let gch2 = '';
         try { gch2 = String(JSON.parse(sraw).c || ''); } catch (e) {}
         if (!/^[0-9a-f]{64}$/.test(gch2)) return fail('auth');
-        const ru = 'https://advisor-api.erfanbillion.workers.dev/api/user/google/callback';
+        const ru = googleRedirectUri(request);
         const tres = await fetch('https://oauth2.googleapis.com/token', { method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ code: code, client_id: cfg.clientId, client_secret: cfg.clientSecret, redirect_uri: ru, grant_type: 'authorization_code' }), signal: AbortSignal.timeout(8000) });
         const tj = await tres.json().catch(() => ({}));
         if (!tj.id_token) return fail('auth');
