@@ -7649,11 +7649,15 @@ async function eb7MarketRead(env, opts) {
    (no mail, no push, no external call exists in this flow).
    execute-delete requires confirm === the request id (typed
    confirmation semantics). SHARED-RECORD RULE (implemented): a
-   record is 'retained-shared' — listed, never deleted — when any of
-   its normalized keys belongs to a cluster whose refs are NOT all
-   inside this identity's own ref set (i.e. the record also belongs
-   to another identity). The tombstone and the ledger event carry
-   COUNTS ONLY — no personal data ever enters the ledger. */
+   record is 'shared' when any of its normalized keys belongs to a
+   cluster whose refs are NOT all inside this identity's own ref
+   set (i.e. the record also belongs to another identity). A shared
+   record is never deleted and never silently kept: the requester's
+   own identifiers are stripped from it in place and it survives
+   without them, reported per-record as 'redacted-shared' (Pack
+   EB-7-SHARED-RECORD-B, owner ruling 2026-11-30). Records solely
+   the requester's are fully deleted. The tombstone and the ledger
+   event carry COUNTS ONLY — no personal data ever enters the ledger. */
 const EB7_RETENTION = { 'eb:e (raw ledger events)': 14, 'eb:qa:': 365, 'eb:brief:': 365, 'eb:ask:': 180, 'eb:voicecmd:': 180, 'eb:flightsim:': 180, 'eb:privacy: (exports)': 30, 'eb:radar:': 90, 'eb:marketread:': 730, 'eb:insight:': 730, 'eb:catsnap:': 730 };
 /* ---------- Privacy engine (Pack EB-7-FIX-P0 rebuild) ----------
    The DATA MAP for this engine lives in the pack's DATA-MAP.md and
@@ -7662,7 +7666,7 @@ const EB7_RETENTION = { 'eb:e (raw ledger events)': 14, 'eb:qa:': 365, 'eb:brief
    CLOSED — a delete or export built on a truncated census is a
    409, never a partial erasure wearing a 'deleted' label. Deletes
    run PREVIEW -> CONFIRM -> EXECUTE: the preview classifies every
-   gathered record (delete / retain-shared / anonymise / suppress),
+   gathered record (delete / redact-shared / anonymise / suppress),
    the confirm must name the preview it covers (previewAt), and
    execute re-gathers and refuses if reality moved since the
    preview. Per-record results are stored on the request and the
@@ -7756,8 +7760,8 @@ async function eb7PrivacyGatherC(env, normKey, opts) {
   const allKeys = new Set(got.keys && got.keys.length ? got.keys : [normKey]);
   allKeys.add(normKey);
   const emails = Array.from(allKeys).filter(function (k) { return k.indexOf('@') !== -1; });
-  for (const k of Array.from(allKeys)) { const c = await ebConsentGet(env, k).catch(function () { return null; }); if (c) records['eb:consent:' + k] = c; }
-  for (const e of emails) { try { const cm = await env.LEADS.get('cmeta:' + e, { type: 'json' }); if (cm) records['cmeta:' + e] = cm; } catch (err) { cov.complete = false; if (cov.incompleteStores.indexOf('cmeta:') === -1) cov.incompleteStores.push('cmeta:'); } }
+  for (const k of eb7OwnKeys({ rows: got.rows, identity: { key: normKey } })) { const c = await ebConsentGet(env, k).catch(function () { return null; }); if (c) records['eb:consent:' + k] = c; } /* Pack EB-7-SHARED-RECORD-B (QC F1): consent is gathered for the requester's OWN keys only — the closure key set (allKeys) can carry the counterparty's keys, absorbed through shared interaction records, and gathering their consent record would feed it into this identity's suppression pipeline */
+  for (const e of eb7OwnKeys({ rows: got.rows, identity: { key: normKey } }).filter(function (k) { return k.indexOf('@') !== -1; })) { try { const cm = await env.LEADS.get('cmeta:' + e, { type: 'json' }); if (cm) records['cmeta:' + e] = cm; } catch (err) { cov.complete = false; if (cov.incompleteStores.indexOf('cmeta:') === -1) cov.incompleteStores.push('cmeta:'); } } /* Pack EB-7-SHARED-RECORD-B (QC F1): cmeta is per-person metadata — gathered for the requester's own emails only, never for a counterparty email the closure absorbed */
   const vrows = await scan('viewing:', 2000);
   for (const v of vrows) {
     if (v.key.indexOf(':') !== v.key.lastIndexOf(':')) continue;
@@ -7808,28 +7812,207 @@ async function eb7PrivacyGather(env, normKey) {
   return { identity: g.identity, records: g.records, rows: g.rows };
 }
 /* Classification shared by preview and execute: every gathered ref
-   gets exactly one disposition. The shared-record rule is the
-   original EB-7 rule (a record whose keys reach a cluster with refs
-   outside this identity is retained, never deleted). */
+   gets exactly one disposition. SHARED-RECORD RULE (Pack
+   EB-7-SHARED-RECORD-B, owner ruling 2026-11-30 — supersedes the
+   EB-7-FIX-P0 interim retain rule, QC residual R3-N2): a record
+   whose keys reach a cluster with refs outside this identity is
+   NOT deleted and NOT retained untouched — at execute time the
+   requester's own identifiers are stripped from it in place
+   (eb7RedactSharedRecord) and the record survives without them,
+   reported per-record with outcome 'redacted-shared'. Two
+   carve-outs stay full deletes because the record is the
+   requester's alone by construction: user: account records that
+   carry an email (the account is keyed by that email — the anchor
+   barrier keeps another person's email-carrying account out of
+   the closure — and the record's own key NAME is the identifier,
+   so in-place redaction could never de-identify it; a user:
+   record carrying NO email does not get the carve-out and follows
+   the normal shared test) and prior privacy exports (the gather
+   admits an export only when its stored key IS the request key). */
 const EB7_PRIVACY_DELETE_LIMIT = 500;
+/* The contact-shaped fields eb7KeysOf reads — the identity surface
+   of a record. The redactor mirrors this list: a record is
+   findable by, or attributable to, a person only through these
+   fields, the index/alias stores (execute steps 4b/6), and
+   free-text mentions (form-scrubbed below). */
+const EB7_CONTACT_FIELDS = ['email', 'matchedEmail', 'phone', 'mobile', 'tel', 'from', 'to', 'contact', 'matchedPhone'];
+const EB7_NAME_FIELDS = ['name', 'fullName', 'firstName', 'lastName', 'contactName', 'displayName'];
+const EB7_REDACT_DROP = {};
+/* The requester's OWN keys: the keys carried by their member
+   ANCHORS (lead:/user: census rows) plus the request key itself.
+   NEVER the raw closure key set (g.allKeys): the closure absorbs
+   the COUNTERPARTY's keys through shared interaction records (a
+   call matched to the other party's email adds that email to the
+   known set), and treating those as the requester's would strip,
+   suppress or de-index the other party's identifiers — the mirror
+   image of the failure this pack exists to prevent (QC F1). A key
+   the requester carries ONLY on interaction records counts as
+   theirs when it is the request seed; otherwise it is left alone
+   everywhere (redaction, suppression, index cleanup) — the safe
+   direction, since it cannot be proven theirs from their own
+   records. This one definition feeds the redaction context, the
+   consent/cmeta gather loops, execute step 4b (suppression) and
+   step 6 (alias/index cleanup). */
+function eb7OwnKeys(g) {
+  const own = new Set();
+  for (const row of (g.rows || [])) {
+    if (!row || !row.keys) continue;
+    if (row.ref.indexOf('lead:') !== 0 && row.ref.indexOf('user:') !== 0) continue;
+    for (const k of (row.keys.emails || [])) own.add(k);
+    for (const k of (row.keys.phones || [])) own.add(k);
+  }
+  const seedKey = (g.identity && g.identity.key) || '';
+  if (seedKey) own.add(seedKey);
+  return Array.from(own).sort();
+}
+/* Redaction context for ONE shared record: the requester's OWN
+   identity keys (eb7OwnKeys), split by THIS record's shared keys.
+   A phone that is shared (it also identifies the other party) is
+   NEVER stripped; a phone exclusive to the requester is. The
+   requester's emails and names are always their own and are always
+   stripped. forms[] is the free-text scrub list — literal strings
+   replaced by '[redacted]' wherever they occur, each with boundary
+   guards for its kind so a form can never match inside a longer
+   string that belongs to someone else (an email inside a longer
+   address, a name inside a longer word, a phone's digits inside a
+   longer digit run). */
+function eb7RedactCtx(g, sharedKeys) {
+  const emails = new Set(), phones = new Set();
+  for (const k of eb7OwnKeys(g)) { if (k.indexOf('@') !== -1) emails.add(k); else phones.add(k); }
+  const sharedPhones = new Set((sharedKeys || []).filter(function (k) { return k.indexOf('@') === -1; }));
+  const exclPhones = new Set(Array.from(phones).filter(function (p) { return !sharedPhones.has(p); }));
+  const names = new Set(), nameParts = new Set();
+  const forms = [];
+  const addForm = function (s, kind) { if (s && !forms.some(function (f) { return f.plain === s; })) forms.push({ plain: s, kind: kind }); };
+  for (const e of Array.from(emails)) addForm(e, 'email');
+  for (const p of Array.from(exclPhones)) {
+    addForm(p, 'plain');
+    const d = p.replace(/\D/g, '');
+    if (d) addForm(d, 'digits');
+    const l10 = phoneLast10(p);
+    if (l10 && l10 !== d) addForm(l10, 'digits');
+    if (l10 && l10.length === 10) {
+      /* punctuated renderings of the same number in free text
+         (QC F2/Q8): 778-555-0101, 778.555.0101, 778 555 0101,
+         (778) 555-0101, +1 778-555-0101 */
+      const a = l10.slice(0, 3), b = l10.slice(3, 6), c = l10.slice(6);
+      addForm(a + '-' + b + '-' + c, 'digits');
+      addForm(a + '.' + b + '.' + c, 'digits');
+      addForm(a + ' ' + b + ' ' + c, 'digits');
+      addForm('(' + a + ') ' + b + '-' + c, 'digits');
+      addForm('+1 ' + a + '-' + b + '-' + c, 'digits');
+    }
+  }
+  for (const row of (g.rows || [])) {
+    if (!row || !row.rec) continue;
+    if (row.ref.indexOf('lead:') !== 0 && row.ref.indexOf('user:') !== 0) continue;
+    /* names are collected from EVERY name-shaped field of the
+       anchors (QC F2/Q3a: an anchor may store its name as
+       fullName, or split as firstName/lastName) */
+    for (const f of EB7_NAME_FIELDS) {
+      const nm = String(row.rec[f] || '').trim();
+      if (!nm) continue;
+      names.add(nm.toLowerCase());
+      if (nm.length >= 4 || nm.indexOf(' ') !== -1) addForm(nm, 'name');
+      const parts = nm.split(/\s+/).filter(Boolean);
+      for (const part of parts) if (part.length >= 2) nameParts.add(part.toLowerCase());
+      if (parts.length && parts[0].length >= 3) addForm(parts[0], 'name'); /* given name as a free-text form (QC F2/Q7) */
+    }
+    for (const f of EB7_CONTACT_FIELDS) {
+      const v = row.rec[f];
+      if (typeof v !== 'string' || !v || v.indexOf('@') !== -1) continue;
+      const p = normPhone(v);
+      if (p && exclPhones.has(p)) addForm(v, 'digits');
+    }
+  }
+  return { emails: emails, exclPhones: exclPhones, sharedPhones: sharedPhones, names: names, nameParts: nameParts, forms: forms };
+}
+/* Strip the requester's identifiers from a shared record (returns a
+   clone; the caller writes it back). Field classes:
+   - a string value that IS one of the requester's emails, or a
+     phone exclusive to the requester, is REMOVED wherever it sits —
+     any field name, any depth, including object map keys and array
+     elements;
+   - a name-field value equal to one of the requester's names — or
+     to a single part of one, which covers records that store the
+     name split as firstName/lastName (QC F2/Q3b) — is REMOVED;
+   - every other string is form-scrubbed (the requester's emails,
+     exclusive-phone forms and names become '[redacted]');
+   - shared phones and ALL of the other party's data pass through
+     untouched — the walk only ever removes or matches values that
+     are the requester's own.
+   Returns { rec, stripped }: stripped counts every removal and
+   substitution, so a record that carried nothing of the requester's
+   beyond the shared keys honestly reports stripped: 0. */
+function eb7RedactSharedRecord(rec, ctx) {
+  let stripped = 0;
+  const emailHit = function (s) { if (typeof s !== 'string') return false; const e = normEmail(s); return !!e && ctx.emails.has(e); };
+  const phoneHit = function (s) {
+    if (typeof s !== 'string' || !s || s.indexOf('@') !== -1) return false;
+    const p = normPhone(s);
+    return !!p && phoneLast10(s).length >= 10 && ctx.exclPhones.has(p);
+  };
+  const scrub = function (s) {
+    let out = s;
+    for (const f of ctx.forms) {
+      const esc = f.plain.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      let pat = esc;
+      if (f.kind === 'email') pat = '(?<![A-Za-z0-9._%+-])' + esc + '(?![A-Za-z0-9-])';
+      else if (f.kind === 'name') pat = '(?<![A-Za-z])' + esc + '(?![A-Za-z])';
+      else if (f.kind === 'digits') pat = '(?<!\\d)' + esc + '(?!\\d)';
+      const re = new RegExp(pat, 'gi');
+      const m = out.match(re);
+      if (m) { stripped += m.length; out = out.replace(re, '[redacted]'); }
+    }
+    return out;
+  };
+  const walk = function (v, fieldName) {
+    if (typeof v === 'string') {
+      if (emailHit(v) || phoneHit(v)) return EB7_REDACT_DROP;
+      if (fieldName && EB7_NAME_FIELDS.indexOf(fieldName) !== -1 && (ctx.names.has(v.trim().toLowerCase()) || ctx.nameParts.has(v.trim().toLowerCase()))) return EB7_REDACT_DROP;
+      return scrub(v);
+    }
+    if (Array.isArray(v)) {
+      const out = [];
+      for (const el of v) { const w = walk(el, null); if (w === EB7_REDACT_DROP) stripped++; else out.push(w); }
+      return out;
+    }
+    if (v && typeof v === 'object') {
+      const o = {};
+      for (const k of Object.keys(v)) {
+        if (emailHit(k) || phoneHit(k)) { stripped++; continue; }
+        const w = walk(v[k], k);
+        if (w === EB7_REDACT_DROP) { stripped++; continue; }
+        o[k] = w;
+      }
+      return o;
+    }
+    return v;
+  };
+  const out = walk(rec, null);
+  return { rec: out === EB7_REDACT_DROP ? {} : out, stripped: stripped };
+}
+function eb7RedactRefsOf(list) { return (list || []).map(function (x) { return x.ref; }); }
 async function eb7PrivacyClassify(env, g) {
   const clusters = await eb7IdentityClusters(env).catch(function () { return { clusters: [], coverage: { complete: false, incompleteStores: ['identity-clusters'] } }; });
   const keyToClusterRefs = {};
   for (const c of clusters.clusters) keyToClusterRefs[c.key] = c.refs;
   const ownRefs = new Set(g.rows.map(function (r) { return r.ref; }));
-  const wouldDelete = [], wouldRetain = [], wouldSuppress = [];
+  const wouldDelete = [], wouldRetain = [], wouldRedact = [], wouldSuppress = [];
   for (const ref of Object.keys(g.records)) {
     if (ref.indexOf('eb:consent:') === 0) { wouldSuppress.push(ref); continue; }
+    if (ref.indexOf('user:') === 0 && g.records[ref] && g.records[ref].email) { wouldDelete.push(ref); continue; }
+    if (ref.indexOf('eb:privacy:') === 0 && ref.slice(-7) === '.export') { wouldDelete.push(ref); continue; }
     const ks = eb7KeysOf(g.records[ref] || {});
-    let shared = false;
+    const sharedKeys = [];
     for (const k of ks.emails.concat(ks.phones)) {
       const cr = keyToClusterRefs[k];
-      if (cr && cr.some(function (r) { return !ownRefs.has(r); })) { shared = true; break; }
+      if (cr && cr.some(function (r) { return !ownRefs.has(r); })) sharedKeys.push(k);
     }
-    if (shared) wouldRetain.push({ ref: ref, reason: 'shared-record' });
+    if (sharedKeys.length) wouldRedact.push({ ref: ref, reason: 'shared-record', sharedKeys: sharedKeys.sort() });
     else wouldDelete.push(ref);
   }
-  return { wouldDelete: wouldDelete.sort(), wouldRetain: wouldRetain, wouldSuppress: wouldSuppress.sort(), wouldAnonymise: g.radarAnon.map(function (r) { return r.key; }), cascadeUsers: g.userEmails, clustersComplete: !clusters.coverage || clusters.coverage.complete !== false, clustersIncomplete: (clusters.coverage && clusters.coverage.incompleteStores) || [] };
+  return { wouldDelete: wouldDelete.sort(), wouldRetain: wouldRetain, wouldRedact: wouldRedact, wouldSuppress: wouldSuppress.sort(), wouldAnonymise: g.radarAnon.map(function (r) { return r.key; }), cascadeUsers: g.userEmails, clustersComplete: !clusters.coverage || clusters.coverage.complete !== false, clustersIncomplete: (clusters.coverage && clusters.coverage.incompleteStores) || [] };
 }
 async function eb7PrivacyAct(env, body) {
   body = body || {};
@@ -7844,24 +8027,24 @@ async function eb7PrivacyAct(env, body) {
   const audit = async function (outcome, extra) { try { await eb3Decision(env, 'privacy:' + id, 'privacy', action, Object.assign({ outcome: outcome }, extra || {})); } catch (e) {} };
   const stateConflict = function () { return { status: 409, body: { ok: false, error: 'state_conflict', detail: 'request is ' + req.state + ' — this action is not available in that state', request: req } }; };
   if (action === 'cancel') {
-    if (['cancelled', 'deleted', 'delete_incomplete'].indexOf(req.state) !== -1) return stateConflict();
+    if (['cancelled', 'deleted', 'delete_incomplete', 'redacted'].indexOf(req.state) !== -1) return stateConflict();
     req.state = 'cancelled'; req.history.push({ at: new Date().toISOString(), action: 'cancel' }); await save();
     await audit('cancelled');
     return { status: 200, body: { ok: true, request: req } };
   }
   if (action === 'preview') {
     if (req.type !== 'delete') return { status: 400, body: { ok: false, error: 'validation', detail: 'preview is for delete requests (assemble is the export step)' } };
-    if (['cancelled', 'deleted'].indexOf(req.state) !== -1) return stateConflict(); /* delete_incomplete MAY re-preview: a partial delete must stay retryable */
+    if (['cancelled', 'deleted', 'redacted'].indexOf(req.state) !== -1) return stateConflict(); /* delete_incomplete MAY re-preview: a partial delete must stay retryable */
     const g = await eb7PrivacyGatherC(env, req.key, { excludeId: id });
     if (!g.complete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'coverage could not be fully read — preview refused rather than built on a partial census', incompleteStores: g.incompleteStores, request: req } };
     if (g.ambiguous) return { status: 409, body: { ok: false, error: 'identity_ambiguous', detail: 'the request key is a phone number shared by two different people — refusing to pick one; re-issue the request with the person’s email', neighbours: g.neighbours, request: req } };
     const cls = await eb7PrivacyClassify(env, g);
     if (!cls.clustersComplete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'identity clusters could not be fully read — the shared-record test would be unreliable', incompleteStores: cls.clustersIncomplete, request: req } };
-    const preview = { at: new Date().toISOString(), wouldDelete: cls.wouldDelete, wouldRetain: cls.wouldRetain, wouldSuppress: cls.wouldSuppress, wouldAnonymise: cls.wouldAnonymise, cascadeUsers: cls.cascadeUsers, counts: { wouldDelete: cls.wouldDelete.length, wouldRetain: cls.wouldRetain.length, wouldSuppress: cls.wouldSuppress.length, wouldAnonymise: cls.wouldAnonymise.length, cascadeUsers: cls.cascadeUsers.length }, overLimit: cls.wouldDelete.length > EB7_PRIVACY_DELETE_LIMIT, deleteLimit: EB7_PRIVACY_DELETE_LIMIT, coverage: { complete: true } };
+    const preview = { at: new Date().toISOString(), wouldDelete: cls.wouldDelete, wouldRetain: cls.wouldRetain, wouldRedact: cls.wouldRedact.map(function (x) { return { ref: x.ref, reason: x.reason, sharedKeys: x.sharedKeys }; }), wouldSuppress: cls.wouldSuppress, wouldAnonymise: cls.wouldAnonymise, cascadeUsers: cls.cascadeUsers, counts: { wouldDelete: cls.wouldDelete.length, wouldRetain: cls.wouldRetain.length, wouldRedact: cls.wouldRedact.length, wouldSuppress: cls.wouldSuppress.length, wouldAnonymise: cls.wouldAnonymise.length, cascadeUsers: cls.cascadeUsers.length }, overLimit: (cls.wouldDelete.length + cls.wouldRedact.length) > EB7_PRIVACY_DELETE_LIMIT, deleteLimit: EB7_PRIVACY_DELETE_LIMIT, coverage: { complete: true } };
     req.preview = preview;
     req.state = 'previewed';
     req.history.push({ at: preview.at, action: 'preview', counts: preview.counts, overLimit: preview.overLimit }); await save();
-    await audit('previewed', { wouldDelete: preview.counts.wouldDelete, wouldRetain: preview.counts.wouldRetain });
+    await audit('previewed', { wouldDelete: preview.counts.wouldDelete, wouldRetain: preview.counts.wouldRetain, wouldRedact: preview.counts.wouldRedact });
     return { status: 200, body: { ok: true, request: req, preview: preview } };
   }
   if (action === 'assemble') {
@@ -7881,7 +8064,7 @@ async function eb7PrivacyAct(env, body) {
   /* execute-delete: state machine + preview coverage + per-record
      results, state derived from the results. */
   if (req.type !== 'delete') return { status: 400, body: { ok: false, error: 'validation', detail: 'execute-delete is for delete requests' } };
-  if (['cancelled', 'deleted'].indexOf(req.state) !== -1) return stateConflict();
+  if (['cancelled', 'deleted', 'redacted'].indexOf(req.state) !== -1) return stateConflict();
   if (String(body.confirm || '') !== id) return { status: 400, body: { ok: false, error: 'confirmation_required', detail: 'confirm must equal the request id (typed confirmation)' } };
   if (req.state !== 'previewed' || !req.preview) return { status: 409, body: { ok: false, error: 'preview_required', detail: 'run action=preview first — execute-delete only runs against a stored preview', request: req } };
   if (String(body.previewAt || '') !== String(req.preview.at || '')) return { status: 409, body: { ok: false, error: 'preview_stale', detail: 'confirm must name the preview it covers (previewAt) — re-preview and confirm the current preview', request: req } };
@@ -7892,16 +8075,19 @@ async function eb7PrivacyAct(env, body) {
   const cls = await eb7PrivacyClassify(env, g);
   if (!cls.clustersComplete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'identity clusters could not be fully read at execute time — nothing was deleted', incompleteStores: cls.clustersIncomplete, request: req } };
   const sameSet = function (a, b) { const sa = new Set(a), sb = new Set(b); if (sa.size !== sb.size) return false; for (const x of sa) if (!sb.has(x)) return false; return true; };
-  if (!sameSet(cls.wouldDelete, req.preview.wouldDelete) || !sameSet(cls.wouldSuppress, req.preview.wouldSuppress) || !sameSet(cls.wouldAnonymise, req.preview.wouldAnonymise || []) || !sameSet(cls.cascadeUsers, req.preview.cascadeUsers || [])) return { status: 409, body: { ok: false, error: 'preview_stale', detail: 'the delete set changed since the preview — re-preview and confirm the new preview', request: req } };
-  /* QC F2 (second half): an execute whose delete set is empty while
-     records were retained-shared or neighbours excluded must never
-     derive a plain 'deleted' — that would attest an erasure that
-     did not happen. (A suppress-only or anonymise-only execute has
-     an empty wouldDelete too, but nothing retained and no
-     neighbours — it proceeds: suppression IS the erasure action.) */
-  if (!cls.wouldDelete.length && (cls.wouldRetain.length || (g.neighbours || []).length)) return { status: 409, body: { ok: false, error: (g.neighbours || []).length ? 'identity_ambiguous' : 'nothing_to_delete', detail: 'nothing in this identity is deletable outright (shared records are retained, neighbours are not gathered) — no erasure was performed and none is attested', request: req } };
-  if (cls.wouldDelete.length > EB7_PRIVACY_DELETE_LIMIT) return { status: 409, body: { ok: false, error: 'sanity_limit', detail: 'delete set exceeds the sanity limit (' + EB7_PRIVACY_DELETE_LIMIT + ') — refused', request: req } };
-  const results = { deleted: [], failed: [], retained: cls.wouldRetain, anonymised: [], suppressed: [], cascadeUsers: [] };
+  if (!sameSet(cls.wouldDelete, req.preview.wouldDelete) || !sameSet(cls.wouldSuppress, req.preview.wouldSuppress) || !sameSet(cls.wouldAnonymise, req.preview.wouldAnonymise || []) || !sameSet(cls.cascadeUsers, req.preview.cascadeUsers || []) || !sameSet(eb7RedactRefsOf(cls.wouldRedact), eb7RedactRefsOf(req.preview.wouldRedact)) || !sameSet(cls.wouldRedact.map(function (x) { return x.ref + '|' + (x.sharedKeys || []).join(','); }), (req.preview.wouldRedact || []).map(function (x) { return x.ref + '|' + (x.sharedKeys || []).join(','); }))) return { status: 409, body: { ok: false, error: 'preview_stale', detail: 'the delete set changed since the preview — re-preview and confirm the new preview', request: req } };
+  /* QC F2 (second half): an execute whose delete AND redact sets
+     are both empty while neighbours were excluded must never derive
+     a plain 'deleted' — that would attest an erasure that did not
+     happen. (A suppress-only or anonymise-only execute has empty
+     delete/redact sets too, but no neighbours — it proceeds:
+     suppression IS the erasure action. Pack EB-7-SHARED-RECORD-B:
+     a non-empty redact set is real identifier erasure and also
+     proceeds — the derived state then reports 'redacted', never a
+     plain 'deleted', while any shared record survives.) */
+  if (!cls.wouldDelete.length && !cls.wouldRedact.length && (cls.wouldRetain.length || (g.neighbours || []).length)) return { status: 409, body: { ok: false, error: (g.neighbours || []).length ? 'identity_ambiguous' : 'nothing_to_delete', detail: 'nothing in this identity is deletable or redactable (neighbours are not gathered) — no erasure was performed and none is attested', request: req } };
+  if (cls.wouldDelete.length + cls.wouldRedact.length > EB7_PRIVACY_DELETE_LIMIT) return { status: 409, body: { ok: false, error: 'sanity_limit', detail: 'delete set exceeds the sanity limit (' + EB7_PRIVACY_DELETE_LIMIT + ') — refused', request: req } };
+  const results = { deleted: [], failed: [], retained: cls.wouldRetain, redacted: [], anonymised: [], suppressed: [], cascadeUsers: [] };
   /* 1) registered-user cascade (the SAME steps as the admin route) */
   for (const email of cls.cascadeUsers) {
     try { await eb7UserCascadeDelete(env, email, 'privacy:' + id); results.cascadeUsers.push(email); }
@@ -7912,6 +8098,16 @@ async function eb7PrivacyAct(env, body) {
     if (ref.indexOf('lead:') !== 0) continue;
     try { await brainEraseLead(env, g.records[ref]); } catch (e) { results.failed.push({ ref: ref, error: 'brain_erase_failed' }); }
   }
+  /* 2b) redacted leads: their derived Brain data is erased BEFORE
+     the record is rewritten (Pack EB-7-SHARED-RECORD-B) — the husk
+     that survives is a shared record, but its per-lead Brain memory
+     was built from the requester's interactions and is attributable
+     to them. A failure here blocks that record's redaction exactly
+     as it blocks a deletion in step 2. */
+  for (const entry of cls.wouldRedact) {
+    if (entry.ref.indexOf('lead:') !== 0) continue;
+    try { await brainEraseLead(env, g.records[entry.ref]); } catch (e) { results.failed.push({ ref: entry.ref, error: 'brain_erase_failed' }); }
+  }
   /* 3) the records themselves, one by one — a failure is recorded,
      never swallowed into a false 'deleted' */
   for (const ref of cls.wouldDelete) {
@@ -7921,6 +8117,26 @@ async function eb7PrivacyAct(env, body) {
       results.deleted.push(ref);
       if (ref.indexOf('lead:') === 0) { try { await idxRemove(env, 'leads', ref.slice(5)); } catch (e) {} }
     } catch (e) { results.failed.push({ ref: ref, error: 'delete_failed' }); }
+  }
+  /* 3b) shared records: strip the requester's identifiers IN PLACE
+     (Pack EB-7-SHARED-RECORD-B). The record is written back through
+     the same counted path its delete would have used; a record that
+     carried nothing of the requester's beyond the shared keys is
+     not rewritten at all and honestly reports stripped: 0. The
+     other party's identifiers — including the shared phone itself —
+     are never touched: eb7RedactSharedRecord only removes or
+     matches values that are the requester's own. */
+  for (const entry of cls.wouldRedact) {
+    const ref = entry.ref;
+    if (results.failed.some(function (f) { return f.ref === ref; })) continue;
+    try {
+      const out = eb7RedactSharedRecord(g.records[ref] || {}, eb7RedactCtx(g, entry.sharedKeys));
+      if (out.stripped > 0) {
+        if (ref.indexOf('lead:') === 0 || ref.indexOf('user:') === 0) await siteKvPut(env, ref, JSON.stringify(out.rec));
+        else await env.LEADS.put(ref, JSON.stringify(out.rec));
+      }
+      results.redacted.push({ ref: ref, outcome: 'redacted-shared', stripped: out.stripped });
+    } catch (e) { results.failed.push({ ref: ref, error: 'redact_failed' }); }
   }
   /* 4) consent -> hashed suppression (the opt-out survives) */
   for (const ref of cls.wouldSuppress) {
@@ -7933,12 +8149,16 @@ async function eb7PrivacyAct(env, body) {
       results.suppressed.push(ref);
     } catch (e) { results.failed.push({ ref: ref, error: 'suppress_failed' }); }
   }
-  /* 4b) suppression for EVERY identity key form (QC F3): a send
-     path may meet this person under any of their keys (mail by
-     email, WhatsApp by phone) — the opt-out must answer there too.
-     ebConsentCheck/ebConsentSet consult these records via
-     ebSuppressed(). */
-  for (const k of g.allKeys) {
+  /* 4b) suppression for every one of the person's OWN key forms
+     (QC F3): a send path may meet this person under any of their
+     own keys (mail by email, WhatsApp by phone) — the opt-out must
+     answer there too. ebConsentCheck/ebConsentSet consult these
+     records via ebSuppressed(). Pack EB-7-SHARED-RECORD-B (QC F1):
+     the set is eb7OwnKeys(g) — the person's anchor-carried keys +
+     the request key — NOT the closure key set: a key absorbed from
+     the counterparty through a shared record is not the person's
+     key and must never be suppressed on their behalf. */
+  for (const k of eb7OwnKeys(g)) {
     try { const h = await sha256hex(k); if (h) await env.LEADS.put('eb:suppress:' + h, JSON.stringify({ at: new Date().toISOString(), requestId: id, optout: true, via: 'privacy-delete' })); else results.failed.push({ ref: 'eb:suppress:(' + (k.indexOf('@') !== -1 ? 'email' : 'phone') + ' form)', error: 'hash_unavailable' }); }
     catch (e) { results.failed.push({ ref: 'eb:suppress:(' + (k.indexOf('@') !== -1 ? 'email' : 'phone') + ' form)', error: 'suppress_failed' }); } /* QC R2 N2: a failed suppression write is recorded, never swallowed — the state derives delete_incomplete (the ref names the key FORM, never the raw key) */
   }
@@ -7954,23 +8174,25 @@ async function eb7PrivacyAct(env, body) {
     } catch (e) { results.failed.push({ ref: ra.key, error: 'anonymise_failed' }); }
   }
   /* 6) alias + identity index cleanup for ALL of this person's
-     keys (QC F6: the alias store is eb:identity:<key> — deleting
-     only the request key's alias left the person's other keys'
-     aliases alive) */
-  for (const k of g.allKeys) { try { await env.LEADS.delete('eb:identity:' + k); } catch (e) {} try { await env.LEADS.delete('ident:' + k); } catch (e) {} }
+     OWN keys (QC F6: the alias store is eb:identity:<key> —
+     deleting only the request key's alias left the person's other
+     keys' aliases alive; Pack EB-7-SHARED-RECORD-B (QC F1): the
+     set is eb7OwnKeys(g), so a counterparty key absorbed through
+     a shared record keeps its alias + index records) */
+  for (const k of eb7OwnKeys(g)) { try { await env.LEADS.delete('eb:identity:' + k); } catch (e) {} try { await env.LEADS.delete('ident:' + k); } catch (e) {} } /* Pack EB-7-SHARED-RECORD-B (QC F1): alias + index cleanup covers the requester's OWN keys only — iterating the closure key set here deleted the counterparty's ident:/eb:identity: records whenever a shared record had absorbed their key */
   /* Tombstone: hashed key ONLY (QC F9 — the old fallback wrote the
      tombstone under the PLAINTEXT key when hashing failed; fail
      closed instead: no tombstone, and the failure lands in the
      per-record results so the state derives delete_incomplete). */
   const tombHash = await sha256hex(req.key).catch(function () { return null; });
-  if (tombHash) { try { await env.LEADS.put('eb:privacy-tomb:' + tombHash, JSON.stringify({ at: new Date().toISOString(), requestId: id, counts: { deleted: results.deleted.length, suppressed: results.suppressed.length }, hashed: true })); } catch (e) { results.failed.push({ ref: 'tombstone', error: 'tombstone_failed' }); } }
+  if (tombHash) { try { await env.LEADS.put('eb:privacy-tomb:' + tombHash, JSON.stringify({ at: new Date().toISOString(), requestId: id, counts: { deleted: results.deleted.length, redactedShared: results.redacted.length, suppressed: results.suppressed.length }, hashed: true })); } catch (e) { results.failed.push({ ref: 'tombstone', error: 'tombstone_failed' }); } }
   else results.failed.push({ ref: 'tombstone', error: 'hash_unavailable' });
-  const counts = { deleted: results.deleted.length, failed: results.failed.length, retainedShared: results.retained.length, anonymised: results.anonymised.length, suppressed: results.suppressed.length, cascadeUsers: results.cascadeUsers.length };
-  await ebEmit(env, 'privacy.deleted', { deleted: counts.deleted, failed: counts.failed, retainedShared: counts.retainedShared }, { source: 'eb7-privacy' }); /* COUNTS ONLY — no personal data in the ledger */
-  req.state = results.failed.length ? 'delete_incomplete' : 'deleted';
+  const counts = { deleted: results.deleted.length, failed: results.failed.length, retainedShared: results.retained.length, redactedShared: results.redacted.length, anonymised: results.anonymised.length, suppressed: results.suppressed.length, cascadeUsers: results.cascadeUsers.length };
+  await ebEmit(env, 'privacy.deleted', { deleted: counts.deleted, failed: counts.failed, retainedShared: counts.retainedShared, redactedShared: counts.redactedShared }, { source: 'eb7-privacy' }); /* COUNTS ONLY — no personal data in the ledger */
+  req.state = results.failed.length ? 'delete_incomplete' : (results.redacted.length ? 'redacted' : 'deleted');
   req.results = results;
   req.history.push({ at: new Date().toISOString(), action: 'execute-delete', counts: counts }); await save();
-  await audit(req.state, { deleted: counts.deleted, failed: counts.failed, retainedShared: counts.retainedShared });
+  await audit(req.state, { deleted: counts.deleted, failed: counts.failed, retainedShared: counts.retainedShared, redactedShared: counts.redactedShared });
   return { status: 200, body: { ok: true, request: req, counts: counts, results: results } };
 }
 /* Retention: REPORT-ONLY for every EB-owned store (enforcement =
