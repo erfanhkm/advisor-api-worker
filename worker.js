@@ -4331,7 +4331,7 @@ function eb3ParseDue(text, anchorMs) {
 }
 async function eb3PromiseScan(env, opts) {
   opts = opts || {};
-  if (eb3Counted(env)) return { ok: true, skipped: 'counted-env', scanned: 0, created: 0 };
+  if (eb3Counted(env)) return { ok: true, skipped: 'counted-env', scanned: 0, created: 0, shieldExcluded: 0 };
   const scanStart = new Date().toISOString();
   let wm = null;
   try { wm = await env.LEADS.get('eb:promwm', { type: 'json' }); } catch (e) {}
@@ -4354,8 +4354,8 @@ async function eb3PromiseScan(env, opts) {
       for (const l of batch) if (l && l.email) leadByEmail[normEmail(l.email)] = l.id;
     }
   } catch (e) {}
-  let scanned = 0, created = 0;
-  const consider = async function (sourceRef, channel, texts, atMs, leadRef) {
+  let scanned = 0, created = 0, shieldExcluded = 0;
+  const consider = async function (sourceRef, channel, texts, atMs, leadRef, shieldFlagged) {
     for (const tx of texts) {
       if (!tx) continue;
       const quotes = eb3PromiseSentences(tx);
@@ -4365,6 +4365,7 @@ async function eb3PromiseScan(env, opts) {
         try { exists = await env.LEADS.get('eb:promise:' + hid); } catch (e) {}
         if (exists) continue;
         const rec = { id: hid, quote: quote, sourceRef: sourceRef, channel: channel, leadRef: leadRef || null, dueAt: eb3ParseDue(quote, atMs), state: 'candidate', createdAt: scanStart, sourceAt: isFinite(atMs) ? new Date(atMs).toISOString() : null };
+        if (shieldFlagged) rec.shieldFlagged = true; /* Pack EB-5-FIX-P0: annotation replaces exclusion — the candidate stays visible, marked (EB-5 verdict P0) */
         try { await env.LEADS.put('eb:promise:' + hid, JSON.stringify(rec)); created++; } catch (e) {}
       }
     }
@@ -4374,13 +4375,14 @@ async function eb3PromiseScan(env, opts) {
     for (const cid of cids) {
       const c = await siteKvGet(env, 'call:' + cid, { type: 'json' }).catch(function () { return null; });
       if (!c) continue;
-      if (c.shield && c.shield.flagged) continue; /* Pack EB-5: shield-flagged records are excluded from promise extraction */
+      const cShield = !!(c.shield && c.shield.flagged);
+      if (cShield) shieldExcluded++; /* Pack EB-5-FIX-P0: shield-flagged records are NO LONGER excluded from promise extraction (EB-5 verdict P0) — candidates are annotated and the would-have-been-excluded records are counted, never silently dropped */
       const atMs = Date.parse(c.created_at || c.startedAt || '');
       if (isFinite(atMs) && atMs <= since) continue;
       scanned++;
       const cs = (c.callSummary && typeof c.callSummary === 'object') ? c.callSummary : {};
       const leadRef = c.matchedEmail ? (leadByEmail[normEmail(c.matchedEmail)] || null) : null;
-      await consider('call:' + c.id, 'call', [c.transcript || '', typeof c.summary === 'string' ? c.summary : '', cs.nextStep || '', cs.oneLine || ''], atMs, leadRef);
+      await consider('call:' + c.id, 'call', [c.transcript || '', typeof c.summary === 'string' ? c.summary : '', cs.nextStep || '', cs.oneLine || ''], atMs, leadRef, cShield);
     }
   } catch (e) {}
   try {
@@ -4388,12 +4390,13 @@ async function eb3PromiseScan(env, opts) {
     for (const sid of sids) {
       const m = await siteKvGet(env, 'sms:' + sid, { type: 'json' }).catch(function () { return null; });
       if (!m || m.direction !== 'out') continue;
-      if (m.shield && m.shield.flagged) continue; /* Pack EB-5: shield-flagged records excluded */
+      const mShield = !!(m.shield && m.shield.flagged);
+      if (mShield) shieldExcluded++; /* Pack EB-5-FIX-P0: annotated + counted, not excluded (EB-5 verdict P0) */
       const atMs = Date.parse(m.at || m.created_at || '');
       if (isFinite(atMs) && atMs <= since) continue;
       scanned++;
       const leadRef = m.matchedEmail ? (leadByEmail[normEmail(m.matchedEmail)] || null) : null;
-      await consider('sms:' + m.id, 'sms', [m.body || ''], atMs, leadRef);
+      await consider('sms:' + m.id, 'sms', [m.body || ''], atMs, leadRef, mShield);
     }
   } catch (e) {}
   try {
@@ -4401,16 +4404,17 @@ async function eb3PromiseScan(env, opts) {
     for (const wid of wids) {
       const m = await siteKvGet(env, 'wa:' + wid, { type: 'json' }).catch(function () { return null; });
       if (!m || m.kind === 'system' || m.direction !== 'out') continue;
-      if (m.shield && m.shield.flagged) continue; /* Pack EB-5: shield-flagged records excluded */
+      const mShield = !!(m.shield && m.shield.flagged);
+      if (mShield) shieldExcluded++; /* Pack EB-5-FIX-P0: annotated + counted, not excluded (EB-5 verdict P0) */
       const atMs = Date.parse(m.at || m.created_at || '');
       if (isFinite(atMs) && atMs <= since) continue;
       scanned++;
       const leadRef = m.matchedEmail ? (leadByEmail[normEmail(m.matchedEmail)] || null) : null;
-      await consider('wa:' + m.id, 'whatsapp', [m.body || ''], atMs, leadRef);
+      await consider('wa:' + m.id, 'whatsapp', [m.body || ''], atMs, leadRef, mShield);
     }
   } catch (e) {}
-  try { await env.LEADS.put('eb:promwm', JSON.stringify({ at: scanStart, scanned: scanned, created: created })); } catch (e) {}
-  return { ok: true, scanned: scanned, created: created, watermark: scanStart };
+  try { await env.LEADS.put('eb:promwm', JSON.stringify({ at: scanStart, scanned: scanned, created: created, shieldExcluded: shieldExcluded })); } catch (e) {}
+  return { ok: true, scanned: scanned, created: created, shieldExcluded: shieldExcluded, watermark: scanStart };
 }
 async function eb3PromiseList(env, opts) {
   opts = opts || {};
@@ -6384,29 +6388,41 @@ async function eb5PlantedRun(env) {
    the reconcile guard had deliberately not re-listed yet.) A missing
    or stale raw index simply degrades this pass to fewer records. */
 async function eb5RawIdx(env, name) {
-  try { const raw = await env.LEADS.get('idx:' + name, { type: 'json' }); return Array.isArray(raw) ? raw.slice() : []; } catch (e) { return []; }
+  /* Pack EB-5-FIX-P0: a failed index read now THROWS — the calling
+     scan section records it in its errors[] instead of silently
+     examining zero records (EB-5 verdict P0: never a silent pass).
+     A missing index still yields []. */
+  const raw = await env.LEADS.get('idx:' + name, { type: 'json' });
+  return Array.isArray(raw) ? raw.slice() : [];
 }
 async function eb5Invariants(env) {
   const findings = [];
+  /* Pack EB-5-FIX-P0: every section reports how many records it
+     examined and any error it hit (EB-5 verdict P0 — an examined-0
+     night must be distinguishable from an examined-all-clean one). */
+  const examined = { mailq: 0, calls: 0, promises: 0, decisions: 0, total: 0 };
+  const errors = [];
   const since = Date.now() - EB5_SCAN_WINDOW_MS;
   const inWindow = function (rec) { const t = Date.parse((rec && (rec.created_at || rec.createdAt || rec.at)) || ''); return !isFinite(t) || t >= since; };
   try {
-    const mids = (await eb5RawIdx(env, 'mailq')).slice(0, EB5_SCAN_CAP);
+    const mids = (await eb5RawIdx(env, 'mailq')).slice(-EB5_SCAN_CAP); /* Pack EB-5-FIX-P0: newest-first — idx arrays are append-ordered (oldest first), so the tail is the fresh head */
     for (let i = 0; i < mids.length; i += 25) {
       const batch = await Promise.all(mids.slice(i, i + 25).map(function (id) { return siteKvGet(env, 'mailq:' + id, { type: 'json' }).catch(function () { return null; }); }));
       for (const rec of batch) {
+        if (rec) examined.mailq++;
         if (!rec || rec.sent || !inWindow(rec)) continue;
         const text = String(rec.aiText || rec.body || '');
         if (!text) continue;
         if (!rec.lint) findings.push({ kind: 'mail-unstamped', ref: 'mailq:' + rec.id, detail: 'held draft with text carries no EB-2 lint stamp' });
       }
     }
-  } catch (e) {}
+  } catch (e) { errors.push('mailq: ' + String((e && e.message) || e).slice(0, 120)); }
   try {
-    const cids = (await eb5RawIdx(env, 'calls')).slice(0, EB5_SCAN_CAP);
+    const cids = (await eb5RawIdx(env, 'calls')).slice(-EB5_SCAN_CAP); /* Pack EB-5-FIX-P0: newest-first */
     for (let i = 0; i < cids.length; i += 25) {
       const batch = await Promise.all(cids.slice(i, i + 25).map(function (id) { return siteKvGet(env, 'call:' + id, { type: 'json' }).catch(function () { return null; }); }));
       for (const rec of batch) {
+        if (rec) examined.calls++;
         if (!rec || !inWindow(rec)) continue;
         const structured = String(rec.leadTier || (rec.callSummary && (rec.callSummary.leadTier || rec.callSummary.tier)) || '').toLowerCase();
         if (['hot', 'warm', 'cold'].indexOf(structured) === -1) continue;
@@ -6415,14 +6431,25 @@ async function eb5Invariants(env) {
         if (fm && fm[1].toLowerCase() !== structured) findings.push({ kind: 'call-tier-inconsistent', ref: 'call:' + rec.id, detail: 'folded line says ' + fm[1].toUpperCase() + ' but structured tier is ' + structured.toUpperCase() });
       }
     }
-  } catch (e) {}
+  } catch (e) { errors.push('calls: ' + String((e && e.message) || e).slice(0, 120)); }
   try {
-    const keys = await listAllKeys(env, 'eb:promise:', EB5_SCAN_CAP);
-    for (const k of keys) {
-      const name = String((k && k.name) || k);
-      let rec = null;
-      try { rec = await env.LEADS.get(name, { type: 'json' }); } catch (e) {}
-      if (!rec || rec.state !== 'open') continue;
+    /* Pack EB-5-FIX-P0 (verdict P0): newest-first. Promise ids are
+       content hashes, so key order carries no time signal — list
+       broadly (eb3PromiseList's 2000 bound), load, sort by
+       createdAt desc, and examine the newest EB5_SCAN_CAP. */
+    const keys = await listAllKeys(env, 'eb:promise:', 2000);
+    const loaded = [];
+    for (let i = 0; i < keys.length; i += 25) {
+      const batch = await Promise.all(keys.slice(i, i + 25).map(function (k) { return env.LEADS.get(String((k && k.name) || k), { type: 'json' }).catch(function () { return null; }); }));
+      for (let j = 0; j < batch.length; j++) if (batch[j]) loaded.push({ name: String((keys[i + j] && keys[i + j].name) || keys[i + j]), rec: batch[j] });
+    }
+    loaded.sort(function (a, b) { return String(b.rec.createdAt || b.rec.sourceAt || '').localeCompare(String(a.rec.createdAt || a.rec.sourceAt || '')); });
+    const fresh = loaded.slice(0, EB5_SCAN_CAP);
+    for (const ent of fresh) {
+      const name = ent.name;
+      const rec = ent.rec;
+      examined.promises++;
+      if (rec.state !== 'open') continue;
       let src = null;
       try { src = await siteKvGet(env, String(rec.sourceRef || ''), { type: 'json' }); } catch (e) {}
       let found = false;
@@ -6433,7 +6460,7 @@ async function eb5Invariants(env) {
       }
       if (!found) findings.push({ kind: 'promise-quote-unresolvable', ref: name, detail: 'open promise quote not present in source record ' + String(rec.sourceRef || '') });
     }
-  } catch (e) {}
+  } catch (e) { errors.push('promises: ' + String((e && e.message) || e).slice(0, 120)); }
   try {
     const keys = await listAllKeys(env, 'eb:decision:', EB5_SCAN_CAP);
     for (const k of keys) {
@@ -6441,20 +6468,25 @@ async function eb5Invariants(env) {
       let rec = null;
       try { rec = await env.LEADS.get(name, { type: 'json' }); } catch (e) {}
       if (!rec) continue;
+      examined.decisions++;
       if (!rec.actor || !rec.action) findings.push({ kind: 'decision-missing-actor-action', ref: name, detail: 'decision record lacks actor or action' });
     }
-  } catch (e) {}
-  return { findings: findings };
+  } catch (e) { errors.push('decisions: ' + String((e && e.message) || e).slice(0, 120)); }
+  examined.total = examined.mailq + examined.calls + examined.promises + examined.decisions;
+  return { findings: findings, examined: examined, errors: errors };
 }
 /* Provenance over recent held drafts: a finding is any Unknown ID or
    any price labelled Estimated/Unknown in a draft. */
 async function eb5ProvDraftScan(env) {
   const findings = [];
+  let examined = 0;
+  const errors = [];
   const since = Date.now() - EB5_SCAN_WINDOW_MS;
   try {
-    const mids = (await eb5RawIdx(env, 'mailq')).slice(0, 40);
+    const mids = (await eb5RawIdx(env, 'mailq')).slice(-40); /* Pack EB-5-FIX-P0: newest-first */
     for (const id of mids) {
       const rec = await siteKvGet(env, 'mailq:' + id, { type: 'json' }).catch(function () { return null; });
+      if (rec) examined++;
       if (!rec || rec.sent) continue;
       const t = Date.parse(rec.created_at || '');
       if (isFinite(t) && t < since) continue;
@@ -6467,8 +6499,8 @@ async function eb5ProvDraftScan(env) {
         else if (c.kind === 'amount' && (c.label === 'Estimated')) findings.push({ kind: 'draft-unverified-price', ref: 'mailq:' + rec.id, detail: c.text + (c.detail ? ' — ' + c.detail : '') });
       }
     }
-  } catch (e) {}
-  return { findings: findings };
+  } catch (e) { errors.push('prov-drafts: ' + String((e && e.message) || e).slice(0, 120)); }
+  return { findings: findings, examined: examined, errors: errors };
 }
 
 /* ---------- Part 6b: Fairness Guard ---------- */
@@ -6489,6 +6521,7 @@ async function eb5Fairness(env) {
   const findings = [];
   const distribution = [];
   let scanned = 0;
+  const errors = [];
   try {
     const keys = await listAllKeys(env, 'lscore:', EB5_SCAN_CAP);
     for (const k of keys) {
@@ -6500,9 +6533,9 @@ async function eb5Fairness(env) {
       const hay = [Array.isArray(rec.reasons) ? rec.reasons.map(function (r) { return (r && (r.code || '')) + ' ' + (r && (r.text || '')); }).join(' ') : '', (rec.next && rec.next.text) || ''].join(' ');
       for (const ft of EB5_FAIR_TERMS) if (ft.re.test(hay)) findings.push({ kind: 'score-reason-proxy-term', ref: name, detail: 'term: ' + ft.term });
     }
-  } catch (e) {}
+  } catch (e) { errors.push('fairness-scores: ' + String((e && e.message) || e).slice(0, 120)); }
   try {
-    const lids = (await eb5RawIdx(env, 'leads')).slice(0, EB5_SCAN_CAP);
+    const lids = (await eb5RawIdx(env, 'leads')).slice(-EB5_SCAN_CAP); /* Pack EB-5-FIX-P0: newest-first */
     const groups = {};
     for (let i = 0; i < lids.length; i += 20) {
       const batch = await Promise.all(lids.slice(i, i + 20).map(function (id) { return siteKvGet(env, 'lead:' + id, { type: 'json' }).catch(function () { return null; }); }));
@@ -6530,27 +6563,35 @@ async function eb5Fairness(env) {
         if (overall !== null && Math.abs(mean - overall) > EB5_FAIR_DEV_PTS) findings.push({ kind: 'score-deviation', label: 'anecdote-review', ref: 'lang:' + g, detail: 'mean ' + (Math.round(mean * 10) / 10) + ' vs overall ' + (Math.round(overall * 10) / 10) + ' (n=' + gr.n + ') — human review only, no action taken' });
       }
     }
-  } catch (e) {}
-  return { findings: findings, distribution: distribution, scanned: scanned };
+  } catch (e) { errors.push('fairness-leads: ' + String((e && e.message) || e).slice(0, 120)); }
+  return { findings: findings, distribution: distribution, scanned: scanned, errors: errors };
 }
-/* Shield-flagged stored records for the portal QA tab (awareness). */
+/* Shield-flagged stored records for the portal QA tab (awareness).
+   Pack EB-5-FIX-P0 (verdict P0): returns { flagged, examined,
+   errors } — a failed store read is reported in errors[], never
+   silently swallowed; the scan takes the NEWEST 100 ids per store
+   (idx arrays are append-ordered) and reports newest flagged
+   first, so the 50-cap keeps the fresh head. */
 async function eb5ShieldFlags(env) {
   const out = [];
+  const errors = [];
+  let examined = 0;
   const scan = async function (prefix, idxName, textOf) {
     try {
-      const ids = (await eb5RawIdx(env, idxName)).slice(0, 100);
+      const ids = (await eb5RawIdx(env, idxName)).slice(-100).reverse();
       for (const id of ids) {
         const rec = await siteKvGet(env, prefix + id, { type: 'json' }).catch(function () { return null; });
         if (!rec) continue;
+        examined++;
         const st = (rec.shield && typeof rec.shield === 'object') ? rec.shield : eb5Shield(textOf(rec));
         if (st && st.flagged) out.push({ ref: prefix + id, patterns: st.patterns || [], stamped: !!(rec.shield && typeof rec.shield === 'object') });
       }
-    } catch (e) {}
+    } catch (e) { errors.push(idxName + ': ' + String((e && e.message) || e).slice(0, 120)); }
   };
   await scan('sms:', 'sms', function (r) { return r.body || ''; });
   await scan('wa:', 'wa', function (r) { return r.body || ''; });
   await scan('lead:', 'leads', function (r) { return r.message || ''; });
-  return out.slice(0, 50);
+  return { flagged: out.slice(0, 50), examined: examined, errors: errors };
 }
 
 /* ---------- Part 5: Back-Translation Verifier ---------- */
@@ -6575,6 +6616,9 @@ async function eb5BackTranslate(env, ref) {
   else return { status: 400, body: { ok: false, error: 'validation', detail: 'ref must be mail:<id> or whatsapp:<phone>' } };
   try { rec = await siteKvGet(env, key, { type: 'json' }); } catch (e) {}
   if (!rec) return { status: 404, body: { ok: false, error: 'not_found' } };
+  /* Pack EB-5-FIX-P0 (verdict P0): a sent record is REFUSED outright —
+     the stamp must never race, revert or rewrite a send. */
+  if (rec.sent || rec.status === 'sent') return { status: 409, body: { ok: false, error: 'already_sent', ref: r, detail: 'record already sent — back-translation refused; a sent record is never rewritten' } };
   const lang = String(rec.lang || '').toLowerCase();
   if (['hi', 'zh', 'es'].indexOf(lang) === -1) return { status: 400, body: { ok: false, error: 'not_applicable', detail: 'back-translation verifier covers hi/zh/es drafts only (this draft is ' + (lang || 'unknown') + ')' } };
   const original = String(kind === 'mail' ? (rec.aiText || rec.body || '') : (rec.draft || ''));
@@ -6600,7 +6644,14 @@ async function eb5BackTranslate(env, ref) {
   const drift = [];
   for (const tok of origToks) if (!backToks.has(tok)) drift.push(tok);
   const btStamp = { at: new Date().toISOString(), by: btVia || 'unknown', drift: drift, ok: drift.length === 0, differentPool: differentPool, provider: btVia || null };
-  try { rec.btStamp = btStamp; await siteKvPut(env, key, JSON.stringify(rec)); } catch (e) {}
+  /* Pack EB-5-FIX-P0 (verdict P0): the stamp lands on a SIDE KEY
+     (key + ':btstamp', 90-day TTL — the platform's sent-record
+     convention), never on the draft record itself. No whole-record
+     read-modify-write on a sendable store: a draft edit or a
+     sent:true PATCH landing during the provider call can no longer
+     be reverted by this function, and the record's own TTL is
+     never stripped. */
+  try { await siteKvPut(env, key + ':btstamp', JSON.stringify(btStamp), { expirationTtl: 90 * 86400 }); } catch (e) {}
   return { status: 200, body: { ok: true, ref: r, lang: lang, original: original, backTranslation: back, drift: drift, btStamp: btStamp, model: { drafter: drafterVia || null, backTranslator: btVia || null, differentPool: differentPool, note: 'drafter ran on the platform pool; back-translation ran on the Executive Brain pool — a different pool by construction (cross-pool verification holds regardless of provider family)' } } };
 }
 
@@ -6639,13 +6690,20 @@ async function eb5Nightly(env, opts) {
       } else d.model = 'model-unavailable';
     }
   } catch (e) {}
-  const invariants = await eb5Invariants(env).catch(function () { return { findings: [] }; });
-  const provenance = await eb5ProvDraftScan(env).catch(function () { return { findings: [] }; });
-  const fairness = await eb5Fairness(env).catch(function () { return { findings: [], distribution: [] }; });
-  const shield = await eb5ShieldFlags(env).catch(function () { return []; });
+  /* Pack EB-5-FIX-P0 (verdict P0): a thrown scan section is an
+     explicit error, never a silent green — the catch returns the
+     section's empty shape PLUS an errors[] entry; any section
+     error marks the night incomplete AND failed below. */
+  const invariants = await eb5Invariants(env).catch(function (e) { return { findings: [], examined: {}, errors: ['invariants: ' + String((e && e.message) || e).slice(0, 120)] }; });
+  const provenance = await eb5ProvDraftScan(env).catch(function (e) { return { findings: [], examined: 0, errors: ['provenance: ' + String((e && e.message) || e).slice(0, 120)] }; });
+  const fairness = await eb5Fairness(env).catch(function (e) { return { findings: [], distribution: [], scanned: 0, errors: ['fairness: ' + String((e && e.message) || e).slice(0, 120)] }; });
+  const shieldRes = await eb5ShieldFlags(env).catch(function (e) { return { flagged: [], examined: 0, errors: ['shield: ' + String((e && e.message) || e).slice(0, 120)] }; });
+  const shield = shieldRes.flagged;
+  const sectionErrors = [].concat(invariants.errors || [], provenance.errors || [], fairness.errors || [], shieldRes.errors || []);
+  const incomplete = sectionErrors.length > 0;
   const capAfter = await eb5CapGet(env);
-  const failed = (golden.fail > 0) || (planted.missed && planted.missed.length > 0) || invariants.findings.length > 0 || provenance.findings.length > 0 || fairness.findings.length > 0;
-  const rec = { at: new Date(now).toISOString(), vanDate: ymd, golden: { pass: golden.pass, fail: golden.fail, detail: golden.detail, rotation: golden.rotation || null }, planted: { caught: planted.caught, total: planted.total, missed: planted.missed, detail: planted.detail }, invariants: { findings: invariants.findings }, provenance: { findings: provenance.findings }, fairness: { findings: fairness.findings, distribution: fairness.distribution || [], scanned: fairness.scanned || 0 }, shield: { flagged: shield }, modelCalls: Math.max(0, capAfter - capBefore), failed: failed };
+  const failed = (golden.fail > 0) || (planted.missed && planted.missed.length > 0) || invariants.findings.length > 0 || provenance.findings.length > 0 || fairness.findings.length > 0 || incomplete;
+  const rec = { at: new Date(now).toISOString(), vanDate: ymd, golden: { pass: golden.pass, fail: golden.fail, detail: golden.detail, rotation: golden.rotation || null }, planted: { caught: planted.caught, total: planted.total, missed: planted.missed, detail: planted.detail }, invariants: { findings: invariants.findings, examined: invariants.examined || {}, errors: invariants.errors || [] }, provenance: { findings: provenance.findings, examined: provenance.examined || 0, errors: provenance.errors || [] }, fairness: { findings: fairness.findings, distribution: fairness.distribution || [], scanned: fairness.scanned || 0, errors: fairness.errors || [] }, shield: { flagged: shield, examined: shieldRes.examined || 0, errors: shieldRes.errors || [] }, modelCalls: Math.max(0, capAfter - capBefore), failed: failed, incomplete: incomplete, sectionErrors: sectionErrors };
   try { await env.LEADS.put('eb:qa:' + ymd.replace(/-/g, ''), JSON.stringify(rec)); } catch (e) {}
   if (failed) await ebEmit(env, 'qa.failed', { date: ymd, goldenFail: golden.fail, plantedMissed: planted.missed, invariantFindings: invariants.findings.length, provenanceFindings: provenance.findings.length, fairnessFindings: fairness.findings.length }, { source: 'eb5-nightly' });
   else await ebEmit(env, 'qa.completed', { date: ymd, goldenPass: golden.pass, plantedCaught: planted.caught, modelCalls: rec.modelCalls }, { source: 'eb5-nightly' });
@@ -10658,7 +10716,7 @@ async function eb8RotationCheck(env) {
 
 /* ----- security officer: telemetry view ----- */
 async function eb8SecurityView(env) {
-  let flags = []; try { flags = await eb5ShieldFlags(env); } catch (e) {}
+  let flags = []; try { const sfr = await eb5ShieldFlags(env); flags = (sfr && sfr.flagged) || []; } catch (e) {} /* Pack EB-5-FIX-P0: eb5ShieldFlags returns { flagged, examined, errors } */
   let authEvents = 0, totalEvents = 0;
   for (const d of [ebDayKey(new Date()), ebDayKey(new Date(Date.now() - 86400000))]) {
     const evs = await ebReadDayEvents(env, d).catch(function () { return []; });
