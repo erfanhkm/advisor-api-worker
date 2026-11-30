@@ -3323,6 +3323,31 @@ function ebConsentKeyOf(contact) {
   if (p && phoneLast10(s).length >= 10) return { key: p, kind: 'phone' };
   return null;
 }
+/* Privacy suppression (Pack EB-7-FIX-P0, QC F3): a privacy delete
+   replaces the person's consent record with HASHED suppression
+   records (eb:suppress:<sha256 of the identity key> — written for
+   the consent key AND every identity key form). The opt-out must be
+   BEHAVIOUR, not just storage: ebConsentCheck refuses while a
+   suppression record exists for any form of the contact's key, and
+   ebConsentSet cannot write the contact back to 'ok'. Candidate
+   forms: the consent key itself (normEmail / normPhone), the
+   last-10 phone form and the full normalized phone form. */
+async function ebSuppressed(env, contact) {
+  try {
+    const k = ebConsentKeyOf(contact);
+    const cands = [];
+    if (k) cands.push(k.key);
+    const p10 = phoneLast10(contact); if (p10 && p10.length >= 10 && cands.indexOf(p10) === -1) cands.push(p10);
+    const np = normPhone(contact); if (np && cands.indexOf(np) === -1) cands.push(np);
+    for (const c of cands) {
+      const h = await sha256hex(c).catch(function () { return null; });
+      if (!h) continue;
+      const s = await env.LEADS.get('eb:suppress:' + h, { type: 'json' }).catch(function () { return null; });
+      if (s) return true;
+    }
+    return false;
+  } catch (e) { return false; }
+}
 async function ebConsentGet(env, contact) {
   const k = ebConsentKeyOf(contact);
   if (!k) return null;
@@ -3344,8 +3369,11 @@ async function ebConsentSet(env, contact, channel, opts) {
     rec.key = k.key; rec.kind = k.kind;
     if (!rec.channels || typeof rec.channels !== 'object') rec.channels = {};
     const prev = (rec.channels[ch] && typeof rec.channels[ch] === 'object') ? rec.channels[ch] : {};
+    /* QC F3: a privacy-suppressed contact can never be written back
+       to 'ok' by a re-engagement capture — the opt-out survives. */
+    const suppressedNow = await ebSuppressed(env, contact);
     rec.channels[ch] = {
-      status: opts.status === 'optout' ? 'optout' : 'ok',
+      status: (opts.status === 'optout' || suppressedNow) ? 'optout' : 'ok',
       basis: String(opts.basis !== undefined ? opts.basis : (prev.basis || '')).slice(0, 60),
       at: nowIso,
       expiresAt: (opts.expiresAt !== undefined ? opts.expiresAt : (prev.expiresAt || null))
@@ -3364,7 +3392,9 @@ async function ebConsentSet(env, contact, channel, opts) {
 async function ebConsentCheck(env, contact, channel, opts) {
   opts = opts || {};
   try {
+    if (await ebSuppressed(env, contact)) return { allowed: false, reason: 'suppressed-privacy' };
     const rec = await ebConsentGet(env, contact);
+    if (rec && rec.linkedKey && await ebSuppressed(env, rec.linkedKey)) return { allowed: false, reason: 'suppressed-privacy' };
     if (!rec) return { allowed: true, reason: 'no-record' };
     const ch = (rec.channels || {})[channel];
     if (!ch) return { allowed: true, reason: 'no-record' };
@@ -6660,8 +6690,16 @@ async function eb5QaGet(env, dateQ) {
      eb:privacy:<id>           privacy request {type, key, state, history[]}
      eb:privacy:<id>.export    assembled export (owner-download only, never sent)
      eb:privacy-tomb:<normKey> delete tombstone {at, counts}
+     ident:<normKey>           write-time identity index {key, refs[], at} (Pack EB-7-FIX-P0)
+     eb:suppress:<sha256hex>   hashed consent-suppression record left by a privacy delete (Pack EB-7-FIX-P0)
+     eb:privacy-tomb:<sha256>  hashed delete tombstone (Pack EB-7-FIX-P0; the plaintext form above is legacy)
+     eb:radar:done:<yyyymmdd>  per-day radar completion marker (Pack EB-7-FIX-P0)
+     eb:weekly:done:<yyyyww>   per-part weekly completion {parts:{}} (Pack EB-7-FIX-P0)
+     eb:retention:cursor:<ww>  retention resume cursor {store} (Pack EB-7-FIX-P0)
+     eb:ptr:marketread         latest market-read pointer {week, key, at} (Pack EB-7-FIX-P0; outside the eb:marketread: prefix so prefix scans never see it)
+     eb:ptr:insight            latest insights pointer {week, key, at} (Pack EB-7-FIX-P0)
      eb:flightsim:<id>         flight-simulator replay report
-     eb:weekly:<yyyyww>        Sunday-work once-per-week marker */
+     eb:weekly:<yyyyww>        once-per-ISO-week completion marker */
 const EB7_DAILY_MODEL_CALLS = 6;
 function eb7Counted(env) { return !!(env && typeof env.__kvLeft === 'function'); }
 function eb7IsoWeek(ms) {
@@ -6700,7 +6738,26 @@ async function eb7ModelCall(env, opts) {
   let used = 0;
   try { const r = await env.LEADS.get(capKey, { type: 'json' }); if (r && typeof r.count === 'number') used = r.count; } catch (e) {}
   if (used >= EB7_DAILY_MODEL_CALLS) return { ok: false, error: 'eb7_cap', skippedCap: true };
-  const r = await brainServiceCall(env, Object.assign({}, opts, { consumer: 'eb-supervisor' }));
+  /* Pack EB-7-FIX-P0 (verdict §4) — REDACTION VERDICT, established
+     by inspection: brainServiceCall does NOT redact. It passes the
+     request object straight to ebModelCall, whose body contains no
+     redaction step at all (grep 'redact' inside ebModelCall = 0
+     hits); the platform's redactor (brainRedactPii — emails + phone
+     numbers, with ISO-date/budget guards) is applied only at
+     specific hand-picked call sites elsewhere, and EB-7's four
+     model sites bypassed all of them (Ask snippets carried raw
+     matchedEmail/from/to + transcript heads; dossier facts carried
+     the raw normalized identity key). The fix rides THIS funnel —
+     the single choke point every EB-7 model call already passes
+     through — so no EB-7 site can bypass it again: prompt and
+     system are redacted with the shared brainRedactPii before the
+     transport is touched. Names are not redacted by brainRedactPii,
+     so the dossier facts additionally stopped carrying profile.name
+     at the source (see eb7Dossier). */
+  const safeOpts = Object.assign({}, opts);
+  if (typeof safeOpts.prompt === 'string') safeOpts.prompt = brainRedactPii(safeOpts.prompt);
+  if (typeof safeOpts.system === 'string') safeOpts.system = brainRedactPii(safeOpts.system);
+  const r = await brainServiceCall(env, Object.assign({}, safeOpts, { consumer: 'eb-supervisor' }));
   if (r && r.dormant) return { ok: false, error: r.reason === 'no-brain-pool' ? 'ai_not_configured' : String(r.reason || 'dormant'), dormant: r.reason === 'no-brain-pool', dormantReason: r.reason || null, attempts: (typeof r.attempts === 'number' ? r.attempts : 0) };
   const ran = !!(r && (r.ok || (typeof r.attempts === 'number' && r.attempts > 0)));
   if (ran) {
@@ -6708,19 +6765,103 @@ async function eb7ModelCall(env, opts) {
   }
   return r;
 }
-/* Prefix scan helper (read-only): [{key, rec}] for JSON records. */
-async function eb7Scan(env, prefix, cap) {
+/* Prefix scan helper (read-only): [{key, rec}] for JSON records.
+   Pack EB-7-FIX-P0 (verdict §1, THE fix): the legacy form rode
+   listAllKeys, which stops at its cap SILENTLY and lexicographically
+   — past the cap the newest records (ids are timestamp-prefixed, so
+   lexicographic ≈ chronological) were invisible, and every caller
+   mistook a truncated census for a complete one. The helper now has
+   TWO forms behind the SAME name and signature:
+   - eb7Scan(env, prefix, cap) — the legacy form, behaviour
+     byte-identical to before (every existing caller, incl. EB-8's
+     ~11 sites, is untouched). It is also the form the EB-7 suite's
+     QC-parity harness extracts and evaluates with only listAllKeys
+     injected — that contract is preserved deliberately.
+   - eb7Scan(env, prefix, cap, opts) — the completeness-aware form
+     every EB-7 census caller now uses. It rides listAllKeysC (the
+     completeness-returning variant EB-8 already uses) and returns
+     the SAME rows array with .complete / .scanned / .errors /
+     .resumeAfter attached as properties. `complete` is
+     CONSERVATIVE: false whenever the listing stopped at the cap, a
+     page failed, the op budget ran out, or any record read errored.
+     opts.budget ({left}) meters raw KV ops (1 per list call + 1
+     per record read) for the nightly chain; opts.cov ({complete,
+     incompleteStores}) accumulates completeness across several
+     scans for one caller. When listAllKeysC is not in scope (the
+     extracted-source QC harness), the fallback applies the same
+     conservative rule to the plain listing: fewer keys than the cap
+     provably exhausted the prefix; hitting the cap exactly is
+     reported incomplete. */
+async function eb7Scan(env, prefix, cap, opts) {
+  cap = cap || 1000;
+  if (!opts) {
+    const out = [];
+    try {
+      const keys = await listAllKeys(env, prefix, cap);
+      for (const k of keys) {
+        const name = String((k && k.name) || k);
+        let rec = null;
+        try { rec = await env.LEADS.get(name, { type: 'json' }); } catch (e) {}
+        if (rec && typeof rec === 'object') out.push({ key: name, rec: rec });
+      }
+    } catch (e) {}
+    return out;
+  }
   const out = [];
+  let complete = true, errors = 0, resumeAfter = null;
+  let keys = [];
   try {
-    const keys = await listAllKeys(env, prefix, cap || 1000);
-    for (const k of keys) {
-      const name = String((k && k.name) || k);
-      let rec = null;
-      try { rec = await env.LEADS.get(name, { type: 'json' }); } catch (e) {}
-      if (rec && typeof rec === 'object') out.push({ key: name, rec: rec });
+    if (opts.budget) { if (opts.budget.left <= 0) complete = false; opts.budget.left--; }
+    if (typeof listAllKeysC === 'function') {
+      const listed = await listAllKeysC(env, prefix, cap);
+      keys = (listed && Array.isArray(listed.keys)) ? listed.keys : [];
+      if (!listed || !listed.complete) complete = false;
+    } else {
+      keys = await listAllKeys(env, prefix, cap);
+      if (keys.length >= cap) complete = false;
+    }
+  } catch (e) { complete = false; keys = []; }
+  for (let i = 0; i < keys.length; i++) {
+    const name = String((keys[i] && keys[i].name) || keys[i]);
+    if (opts.budget) {
+      if (opts.budget.left <= 0) { complete = false; resumeAfter = name; break; }
+      opts.budget.left--;
+    }
+    let rec = null;
+    try { rec = await env.LEADS.get(name, { type: 'json' }); } catch (e) { errors++; complete = false; }
+    if (rec && typeof rec === 'object') out.push({ key: name, rec: rec });
+  }
+  out.complete = complete;
+  out.scanned = out.length;
+  out.errors = errors;
+  out.resumeAfter = resumeAfter;
+  if (opts.cov && !complete) { opts.cov.complete = false; if (opts.cov.incompleteStores.indexOf(prefix) === -1) opts.cov.incompleteStores.push(prefix); }
+  return out;
+}
+/* The platform's OWN numbers (Pack EB-7-FIX-P0, verdict §2): the
+   business line (cfg:calls.number) and the owner's cell it forwards
+   to (cfg:calls.forwardTo). Records whose only identity key is one
+   of these are the business talking to itself — they must never
+   form a person-cluster, never be resolved as a "person", and never
+   be privacy-gathered. Returns a Set of normPhone strings. */
+async function eb7BusinessPhones(env) {
+  const out = new Set();
+  try {
+    const cfg = await getCallsCfg(env);
+    if (cfg) {
+      for (const v of [cfg.number, cfg.forwardTo]) {
+        const p = normPhone(v || '');
+        if (p) out.add(p);
+      }
     }
   } catch (e) {}
   return out;
+}
+/* eb7KeysOf with the business numbers removed (verdict §2). */
+function eb7KeysOfEx(rec, exclPhones) {
+  const ks = eb7KeysOf(rec);
+  if (!exclPhones || !exclPhones.size) return ks;
+  return { emails: ks.emails, phones: ks.phones.filter(function (p) { return !exclPhones.has(p); }) };
 }
 /* The normalized identity keys (EB-2's normEmail / normPhone) a
    record carries, from its contact-shaped fields only. */
@@ -6739,17 +6880,102 @@ function eb7KeysOf(rec) {
 const EB7_ID_PREFIXES = ['lead:', 'call:', 'sms:', 'wa:', 'user:'];
 /* All identity-bearing records, with side records (lead:<id>:aidraft
    and friends — a second ':' in the id part) excluded. */
-async function eb7AllRecords(env) {
+/* Completeness-aware census (Pack EB-7-FIX-P0): every store scan
+   rides the completeness form of eb7Scan; the result reports whether the census is COMPLETE
+   and which stores were cut. Side records (a second ':' in the id
+   part) never consume identity slots in the result — they are
+   filtered AFTER the scan instead of eating the old shared cap.
+   Identity keys are computed with the business numbers excluded
+   (eb7KeysOfEx), so the business's own line can never glue records
+   into a false person-cluster. */
+async function eb7AllRecordsC(env, opts) {
+  opts = opts || {};
   const out = [];
+  const cov = { complete: true, incompleteStores: [] };
+  const excl = await eb7BusinessPhones(env);
   for (const p of EB7_ID_PREFIXES) {
-    const rows = await eb7Scan(env, p, 2000);
-    for (const row of rows) {
+    const r = await eb7Scan(env, p, 2000, { budget: opts.budget, cov: cov });
+    for (const row of r) {
       const idPart = row.key.slice(p.length);
       if (!idPart || idPart.indexOf(':') !== -1) continue;
-      out.push({ ref: row.key, rec: row.rec, keys: eb7KeysOf(row.rec) });
+      out.push({ ref: row.key, rec: row.rec, keys: eb7KeysOfEx(row.rec, excl) });
     }
   }
-  return out;
+  return { rows: out, complete: cov.complete, incompleteStores: cov.incompleteStores };
+}
+async function eb7AllRecords(env) {
+  const r = await eb7AllRecordsC(env);
+  return r.rows;
+}
+/* ---------- Write-time identity index (Pack EB-7-FIX-P0) ----------
+   ident:<normKey> -> {key, refs[], at}. The verdict's structural
+   fix for the capped-scan identity problem: a person's records are
+   found through this index, not only by re-scanning every store.
+   Maintained (a) synchronously by the siteKvPut hook below for
+   lead:/user: writes (the two hottest identity stores), and (b) by
+   a nightly reconcile inside eb7Nightly that rebuilds it from the
+   completeness-aware census (which covers call:/sms:/wa: and any
+   writer that bypasses siteKvPut). Reads MERGE index + closure, so
+   a stale or partial index can only add refs, never hide them.
+   Index maintenance is fail-open and counted-env-inert, exactly
+   like every other EB-7 write. */
+async function eb7IdentIndexAdd(env, ref, keys) {
+  try {
+    if (!env || !env.LEADS || eb7Counted(env)) return;
+    const all = (keys && keys.emails ? keys.emails : []).concat(keys && keys.phones ? keys.phones : []);
+    for (const k of all) {
+      const ikey = 'ident:' + k;
+      let cur = null;
+      try { cur = await env.LEADS.get(ikey, { type: 'json' }); } catch (e) {}
+      const refs = (cur && Array.isArray(cur.refs)) ? cur.refs.slice() : [];
+      if (refs.indexOf(ref) === -1) {
+        refs.push(ref);
+        try { await env.LEADS.put(ikey, JSON.stringify({ key: k, refs: refs.slice(0, 300), at: new Date().toISOString() })); } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
+/* siteKvPut hook: after a top-level lead:/user: record write lands,
+   index its identity keys. Direct env.LEADS.put writers and the
+   call:/sms:/wa: stores are covered by the nightly reconcile. */
+async function eb7IdentIndexAfterPut(env, key, value) {
+  try {
+    const parts = String(key || '').split(':');
+    if (parts.length !== 2) return;
+    if (parts[0] !== 'lead' && parts[0] !== 'user') return;
+    let rec = null;
+    try { rec = JSON.parse(value); } catch (e) { return; }
+    if (!rec || typeof rec !== 'object') return;
+    await eb7IdentIndexAdd(env, key, eb7KeysOf(rec));
+  } catch (e) {}
+}
+async function eb7IdentIndexRefs(env, normKey) {
+  try {
+    const cur = await env.LEADS.get('ident:' + normKey, { type: 'json' });
+    return (cur && Array.isArray(cur.refs)) ? cur.refs : [];
+  } catch (e) { return []; }
+}
+/* Nightly reconcile: rebuild/refresh the whole index from the
+   census. Runs ONLY on a complete census — a truncated census must
+   never shrink the index. Union-merges with what is already there
+   (a ref whose record was deleted lingers harmlessly: reads of it
+   return null and are skipped). */
+async function eb7IdentRebuild(env, opts) {
+  opts = opts || {};
+  if (eb7Counted(env)) return { skipped: 'counted-env' };
+  const census = await eb7AllRecordsC(env, { budget: opts.budget });
+  if (!census.complete) return { skipped: 'census-incomplete', incompleteStores: census.incompleteStores };
+  const byKey = {};
+  for (const row of census.rows) {
+    for (const k of row.keys.emails.concat(row.keys.phones)) { (byKey[k] = byKey[k] || []).push(row.ref); }
+  }
+  let written = 0;
+  for (const k of Object.keys(byKey)) {
+    const existing = await eb7IdentIndexRefs(env, k);
+    const merged = Array.from(new Set(existing.concat(byKey[k]))).sort().slice(0, 300);
+    try { await env.LEADS.put('ident:' + k, JSON.stringify({ key: k, refs: merged, at: new Date().toISOString() })); written++; } catch (e) {}
+  }
+  return { ok: true, keys: Object.keys(byKey).length, written: written };
 }
 function eb7NormKeyOf(key) {
   const k = ebConsentKeyOf(key);
@@ -6762,7 +6988,8 @@ function eb7NormKeyOf(key) {
    writes ONLY the alias record eb:identity:<normKey>; source records
    are never rewritten. Unlink deletes the alias record only. */
 async function eb7IdentityClusters(env) {
-  const all = await eb7AllRecords(env);
+  const allC = await eb7AllRecordsC(env);
+  const all = allC.rows;
   const byKey = {};
   for (const row of all) {
     for (const e of row.keys.emails) { const k = 'email:' + e; (byKey[k] = byKey[k] || []).push(row.ref); }
@@ -6777,36 +7004,149 @@ async function eb7IdentityClusters(env) {
   const aliases = [];
   const arows = await eb7Scan(env, 'eb:identity:', 500);
   for (const row of arows) aliases.push({ key: row.key.slice('eb:identity:'.length), canonical: row.rec.canonical || null, linkedRefs: row.rec.linkedRefs || [], at: row.rec.at || null });
-  return { ok: true, generatedAt: new Date().toISOString(), clusters: clusters, aliases: aliases };
+  return { ok: true, generatedAt: new Date().toISOString(), clusters: clusters, aliases: aliases, coverage: { complete: allC.complete, incompleteStores: allC.incompleteStores, aliasScanCapped: arows.length >= 500 } }; /* aliasScanCapped (QC F10): the alias listing still rides the legacy 500-capped scan — the cap is now REPORTED instead of silent; the census coverage above is the fail-closed one privacy relies on */
 }
 /* Every record (full ref + record) whose normalized keys include the
    given normalized key, plus alias-linked refs. */
-async function eb7CollectRefs(env, normKey) {
-  const all = await eb7AllRecords(env);
-  const out = [];
-  const seen = {};
-  for (const row of all) {
-    if (row.keys.emails.indexOf(normKey) !== -1 || row.keys.phones.indexOf(normKey) !== -1) { out.push({ ref: row.ref, rec: row.rec, keys: row.keys }); seen[row.ref] = 1; }
+/* Identity by CLOSURE (Pack EB-7-FIX-P0, verdict §2): a person is
+   the transitive closure over ALL of their keys — seed with the
+   requested key, take every record carrying any known key, add
+   those records' keys, repeat to fixpoint. The old collector matched
+   ONE key only, so a lead known by email + a call known by phone
+   (linked only through a third record) silently split into two
+   half-identities, and a privacy delete on one half left the other
+   fully intact. The write-time ident: index and the owner's alias
+   links are merged in as extra edges — THROUGH THE SAME anchor
+   barrier as census edges (QC F1: the index is per-key, so under a
+   shared phone it legitimately names the NEIGHBOUR's lead; merging
+   it unclassified absorbed that lead into the delete set and even
+   flipped the genuinely shared call to delete). Returns
+   completeness so privacy/SLA callers can fail closed, plus an
+   ambiguity flag (QC F2): a PHONE seed carried by both a member
+   anchor and a neighbour anchor cannot say which person was meant,
+   and privacy callers refuse it rather than silently picking one. */
+async function eb7CollectRefsC(env, normKey, opts) {
+  opts = opts || {};
+  const census = await eb7AllRecordsC(env, { budget: opts.budget });
+  const byRef = {};
+  for (const row of census.rows) byRef[row.ref] = row;
+  const known = new Set([normKey]);
+  const member = new Set();
+  const neighbours = new Set();
+  /* ANCHOR BARRIER: a lead:/user: record is an identity ANCHOR. An
+     anchor that would join ONLY through a phone key, while carrying
+     an email that is not already known, is a NEIGHBOUR — a different
+     person who shares a number (household line, recycled number, or
+     the counterparty on a shared call) — never a member. Without
+     this barrier the closure absorbs the counterparty whole: on the
+     seeded shared-call case, Pia's delete would have taken Omar's
+     lead with it. Interaction records (call/sms/wa) are NOT anchors
+     and always traverse — that is the verdict's split-identity case
+     (lead by email, call by the person's second number, sms on that
+     number) and it still merges fully. Email links always merge
+     (two anchors sharing an email are the same person). Neighbour
+     refs are reported, never gathered. */
+  const isAnchor = function (ref) { return ref.indexOf('lead:') === 0 || ref.indexOf('user:') === 0; };
+  const classify = function (row) {
+    const ks = row.keys.emails.concat(row.keys.phones);
+    if (!ks.some(function (k) { return known.has(k); })) return null;
+    if (isAnchor(row.ref) && row.keys.emails.length && !row.keys.emails.some(function (e) { return known.has(e); })) {
+      const knownHasEmail = Array.from(known).some(function (k) { return k.indexOf('@') !== -1; });
+      if (knownHasEmail) return 'neighbour';
+    }
+    return 'member';
+  };
+  const admit = function (row, cls) {
+    if (cls === 'neighbour') { neighbours.add(row.ref); return; }
+    member.add(row.ref);
+    const ks = row.keys.emails.concat(row.keys.phones);
+    for (const k of ks) known.add(k);
+  };
+  let changed = true;
+  while (changed) {
+    changed = false;
+    let grew = true;
+    while (grew) {
+      grew = false;
+      for (const row of census.rows) {
+        if (member.has(row.ref) || neighbours.has(row.ref)) continue;
+        const cls = classify(row);
+        if (!cls) continue;
+        const before = known.size;
+        admit(row, cls);
+        if (cls === 'member' && known.size > before) grew = true;
+      }
+    }
+    /* merge edges: ident: index refs + alias linkedRefs for every
+       known key — classified by the SAME barrier before admission,
+       and a merged member's keys re-open the census fixpoint. */
+    const extra = new Set();
+    for (const k of Array.from(known)) {
+      const irefs = await eb7IdentIndexRefs(env, k);
+      for (const ref of irefs) extra.add(ref);
+      let al = null;
+      try { al = await env.LEADS.get('eb:identity:' + k, { type: 'json' }); } catch (e) {}
+      if (al && Array.isArray(al.linkedRefs)) for (const ref of al.linkedRefs) extra.add(ref);
+    }
+    for (const ref of Array.from(extra)) {
+      if (member.has(ref) || neighbours.has(ref)) continue;
+      let row = byRef[ref] || null;
+      if (!row) {
+        let rec = null;
+        try { rec = await env.LEADS.get(ref, { type: 'json' }); } catch (e) {}
+        if (!rec) continue;
+        row = { ref: ref, rec: rec, keys: eb7KeysOf(rec) };
+        byRef[ref] = row;
+        census.rows.push(row);
+      }
+      const cls = classify(row);
+      if (cls) { admit(row, cls); if (cls === 'member') changed = true; }
+    }
   }
   let alias = null;
   try { alias = await env.LEADS.get('eb:identity:' + normKey, { type: 'json' }); } catch (e) {}
-  if (alias && Array.isArray(alias.linkedRefs)) {
-    for (const ref of alias.linkedRefs) {
-      if (seen[ref]) continue;
-      let rec = null;
-      try { rec = await env.LEADS.get(ref, { type: 'json' }); } catch (e) {}
-      if (rec) { out.push({ ref: ref, rec: rec, keys: eb7KeysOf(rec) }); seen[ref] = 1; }
+  const out = Array.from(member).sort().map(function (ref) { return byRef[ref]; }).filter(Boolean);
+  let ambiguous = false;
+  if (normKey.indexOf('@') === -1) {
+    const seedIn = function (set) { return Array.from(set).some(function (ref) { const r = byRef[ref]; return r && isAnchor(ref) && r.keys.phones.indexOf(normKey) !== -1; }); };
+    ambiguous = seedIn(member) && seedIn(neighbours);
+    /* QC R2 N1 (the F2 variant): the seed phone reaches a shared
+       interaction whose OTHER key is a second person's email — that
+       email enters the known set, so the second person's anchor
+       passes the barrier as "email-linked" and BOTH anchors end up
+       members with no neighbour at all. A phone-only seed whose
+       closure holds two or more anchors with DISJOINT email sets
+       names two different people, whichever of them was meant —
+       ambiguous. (Anchors sharing an email are one person with
+       duplicate records and stay unambiguous.) */
+    if (!ambiguous) {
+      const anchorEmailSets = [];
+      for (const ref of Array.from(member)) {
+        if (!isAnchor(ref)) continue;
+        const r = byRef[ref];
+        anchorEmailSets.push(new Set(r ? r.keys.emails : []));
+      }
+      for (let i = 0; i < anchorEmailSets.length && !ambiguous; i++) {
+        for (let j = i + 1; j < anchorEmailSets.length; j++) {
+          const share = Array.from(anchorEmailSets[i]).some(function (e) { return anchorEmailSets[j].has(e); });
+          if (!share) { ambiguous = true; break; }
+        }
+      }
     }
   }
-  return { rows: out, alias: alias };
+  return { rows: out, alias: alias, complete: census.complete, incompleteStores: census.incompleteStores, keys: Array.from(known), neighbours: Array.from(neighbours), ambiguous: ambiguous };
+}
+async function eb7CollectRefs(env, normKey) {
+  const r = await eb7CollectRefsC(env, normKey);
+  return { rows: r.rows, alias: r.alias };
 }
 async function eb7ResolveIdentity(env, key) {
   const normKey = eb7NormKeyOf(key);
   if (!normKey) return { ok: false, error: 'validation', detail: 'key must be an email or phone' };
-  const got = await eb7CollectRefs(env, normKey);
+  const got = await eb7CollectRefsC(env, normKey);
   const refs = got.rows.map(function (r) { return r.ref; }).sort();
   const canonical = (got.alias && got.alias.canonical) || normKey;
-  return { ok: true, key: normKey, canonical: canonical, refs: refs, alias: got.alias || null };
+  return { ok: true, key: normKey, canonical: canonical, refs: refs, alias: got.alias || null, coverage: { complete: got.complete !== false, incompleteStores: got.incompleteStores || [] } };
 }
 
 /* ---------- 1b. SLA-lite for EB-7 cron/read paths ---------- */
@@ -6840,12 +7180,13 @@ async function eb7SlaLite(env, opts) {
   const nowMs = typeof opts.now === 'number' ? opts.now : Date.now();
   const clocks = [];
   const counts = { ok: 0, dueSoon: 0, breached: 0, touched: 0 };
+  const slaCov = { complete: true, incompleteStores: [] }; /* Pack EB-7-FIX-P0: SLA evidence completeness — any truncated store fails the whole compute closed (see the return) */
   const note = function (map, key, t) { if (!key || !isFinite(t)) return; if (map[key] === undefined || t < map[key]) map[key] = t; };
   const mailByRef = {}, mailByEmail = {}, smsByEmail = {}, smsByPhone = {}, waByEmail = {}, waByPhone = {}, callByEmail = {}, callByPhone = {};
-  try { const rows = await eb7Scan(env, 'mailq:', 2000); for (const r of rows) { if (!r.rec.sent) continue; const t = Date.parse(r.rec.sent_at || ''); note(mailByRef, String(r.rec.ref || ''), t); note(mailByEmail, normEmail(r.rec.to || ''), t); } } catch (e) {}
-  try { const rows = await eb7Scan(env, 'sms:', 2000); for (const r of rows) { if (r.rec.direction !== 'out') continue; const t = Date.parse(r.rec.at || ''); note(smsByEmail, normEmail(r.rec.matchedEmail || ''), t); note(smsByPhone, phoneLast10(r.rec.to || ''), t); } } catch (e) {}
-  try { const rows = await eb7Scan(env, 'wa:', 2000); for (const r of rows) { if (r.rec.kind === 'system' || r.rec.direction !== 'out') continue; const t = Date.parse(r.rec.at || ''); note(waByEmail, normEmail(r.rec.matchedEmail || ''), t); note(waByPhone, phoneLast10(r.rec.to || ''), t); } } catch (e) {}
-  try { const rows = await eb7Scan(env, 'call:', 2000); for (const r of rows) { if (r.key.indexOf(':') !== r.key.lastIndexOf(':')) continue; if (r.rec.direction !== 'out' && r.rec.direction !== 'outbound-portal') continue; const t = Date.parse(r.rec.startedAt || ''); note(callByEmail, normEmail(r.rec.matchedEmail || ''), t); note(callByPhone, phoneLast10(r.rec.to || ''), t); } } catch (e) {}
+  try { const rows = await eb7Scan(env, 'mailq:', 2000, { budget: opts.budget, cov: slaCov }); for (const r of rows) { if (!r.rec.sent) continue; const t = Date.parse(r.rec.sent_at || ''); note(mailByRef, String(r.rec.ref || ''), t); note(mailByEmail, normEmail(r.rec.to || ''), t); } } catch (e) {}
+  try { const rows = await eb7Scan(env, 'sms:', 2000, { budget: opts.budget, cov: slaCov }); for (const r of rows) { if (r.rec.direction !== 'out') continue; const t = Date.parse(r.rec.at || ''); note(smsByEmail, normEmail(r.rec.matchedEmail || ''), t); note(smsByPhone, phoneLast10(r.rec.to || ''), t); } } catch (e) {}
+  try { const rows = await eb7Scan(env, 'wa:', 2000, { budget: opts.budget, cov: slaCov }); for (const r of rows) { if (r.rec.kind === 'system' || r.rec.direction !== 'out') continue; const t = Date.parse(r.rec.at || ''); note(waByEmail, normEmail(r.rec.matchedEmail || ''), t); note(waByPhone, phoneLast10(r.rec.to || ''), t); } } catch (e) {}
+  try { const rows = await eb7Scan(env, 'call:', 2000, { budget: opts.budget, cov: slaCov }); for (const r of rows) { if (r.key.indexOf(':') !== r.key.lastIndexOf(':')) continue; if (r.rec.direction !== 'out' && r.rec.direction !== 'outbound-portal') continue; const t = Date.parse(r.rec.startedAt || ''); note(callByEmail, normEmail(r.rec.matchedEmail || ''), t); note(callByPhone, phoneLast10(r.rec.to || ''), t); } } catch (e) {}
   let ids = [];
   try { const raw = await env.LEADS.get('idx:leads', { type: 'json' }); if (Array.isArray(raw)) ids = raw; } catch (e) {} /* RAW index read only */
   const take = ids.slice(-1000); /* eb3Sla parity: only the last 1,000 index ids */
@@ -6891,7 +7232,12 @@ async function eb7SlaLite(env, opts) {
       clocks.push({ leadId: lead.id, name: lead.name || '', stage: stage, tier: tinfo.tier, state: state, ageMin: Math.max(0, Math.round(elapsed / 60000)), latencyMin: latencyMin, limitMin: Math.round(limit / 60000), createdAt: lead.created_at });
     }
   }
-  return { ok: true, clocks: clocks, counts: counts };
+  /* Pack EB-7-FIX-P0 FAIL-CLOSED: a breached-clock list built on a
+     truncated evidence scan is worse than none (it drives the radar
+     and the weekly insight) — on incomplete coverage the compute
+     reports ok:false with NO clocks, and callers must not assert. */
+  if (!slaCov.complete) return { ok: false, error: 'coverage_incomplete', incompleteStores: slaCov.incompleteStores, clocks: [], counts: counts };
+  return { ok: true, clocks: clocks, counts: counts, coverage: { complete: true } };
 }
 
 /* ---------- 2. Dossiers ---------- */
@@ -6921,7 +7267,8 @@ async function eb7Dossier(env, refParam) {
     normKey = eb7NormKeyOf(rp);
     if (!normKey) return { status: 400, body: { ok: false, error: 'validation', detail: 'ref must be a lead: ref or an email/phone identity key' } };
   }
-  const got = await eb7CollectRefs(env, normKey);
+  const got = await eb7CollectRefsC(env, normKey);
+  const dosCov = { complete: got.complete, incompleteStores: (got.incompleteStores || []).slice() }; /* Pack EB-7-FIX-P0: dossier coverage rides the response (see dossier.coverage below) */
   const refs = got.rows.map(function (r) { return r.ref; }).sort();
   const leadRows = got.rows.filter(function (r) { return r.ref.indexOf('lead:') === 0; });
   if (leadId && !leadRows.length) { const lr = got.rows.filter(function (r) { return r.ref === 'lead:' + leadId; }); for (const x of lr) leadRows.push(x); }
@@ -6934,13 +7281,13 @@ async function eb7Dossier(env, refParam) {
   for (const row of got.rows) timeline.push({ at: atOf(row.rec), kind: row.ref.slice(0, row.ref.indexOf(':')), ref: row.ref, summary: eb3SummaryOf(row.rec.summary || row.rec.body || row.rec.subject || row.rec.text || row.rec.name || '', 160) });
   /* decisions touching these refs */
   try {
-    const drows = await eb7Scan(env, 'eb:decision:', 2000);
+    const drows = await eb7Scan(env, 'eb:decision:', 2000, { cov: dosCov });
     for (const d of drows) if (d.rec.ref && refs.indexOf(d.rec.ref) !== -1) timeline.push({ at: d.rec.at || '', kind: 'decision', ref: 'eb:decision:' + (d.rec.id || d.key.slice('eb:decision:'.length)), summary: eb3SummaryOf((d.rec.surface || '') + ' ' + (d.rec.action || ''), 160) });
   } catch (e) {}
   /* promises for these leads / sources */
   const openPromises = [];
   try {
-    const prows = await eb7Scan(env, 'eb:promise:', 2000);
+    const prows = await eb7Scan(env, 'eb:promise:', 2000, { cov: dosCov });
     for (const p of prows) {
       const match = (p.rec.leadRef && leadIds.indexOf(String(p.rec.leadRef).replace(/^lead:/, '')) !== -1) || (p.rec.sourceRef && refs.indexOf(p.rec.sourceRef) !== -1);
       if (!match) continue;
@@ -6958,9 +7305,10 @@ async function eb7Dossier(env, refParam) {
   for (const row of got.rows) { for (const e of row.keys.emails) allKeys.add(e); for (const p of row.keys.phones) allKeys.add(p); }
   for (const k of allKeys) { const c = await ebConsentGet(env, k).catch(function () { return null; }); if (c) consent[k] = c; }
   const dossier = { ref: rp, identity: { key: normKey, canonical: (got.alias && got.alias.canonical) || normKey, refs: refs, alias: got.alias || null }, profile: profile, profileRef: profileRef, timeline: timeline, sla: sla, openPromises: openPromises, consent: consent, provenance: 'Every fact above is shown with the ref of the store record it was read from (identity refs, timeline refs, eb:promise: refs, eb:decision: refs); SLA rows come from eb3Sla() filtered to this identity\u2019s lead ids; consent rows are the EB-2 eb:consent: records themselves.', summary: null };
+  dossier.coverage = { complete: dosCov.complete, incompleteStores: dosCov.incompleteStores }; /* Pack EB-7-FIX-P0: on incomplete coverage the dossier says so instead of presenting a truncated census as the whole person */
   /* ONE optional model summary paragraph (shared EB-7 cap). */
   try {
-    const facts = { identity: dossier.identity, profile: profile ? { name: profile.name || '', stage: profile.stage || '', source: profile.source || '' } : null, timelineCount: timeline.length, slaStates: sla.map(function (c) { return c.state; }), openPromises: openPromises.length };
+    const facts = { identity: { refs: dossier.identity.refs }, profile: profile ? { stage: profile.stage || '', source: profile.source || '' } : null, timelineCount: timeline.length, slaStates: sla.map(function (c) { return c.state; }), openPromises: openPromises.length }; /* Pack EB-7-FIX-P0: model facts no longer carry the raw identity key, the canonical key, or profile.name — brainRedactPii (applied in the eb7ModelCall funnel) redacts emails/phones, but names are never redacted anywhere, so PII simply does not ride to the provider from this site */
     const r = await eb7ModelCall(env, { task: 'eb7_dossier', system: 'You write ONE short paragraph (at most 80 words) summarizing a real-estate client dossier for the advisor. Use ONLY the facts in the JSON provided — never invent names, figures or events. Plain, direct, in English unless the facts are Persian.', prompt: 'Dossier facts (JSON — the only source you may use):\n' + JSON.stringify(facts).slice(0, 4000), maxTokens: 220 });
     if (r && r.ok && r.text) dossier.summary = String(r.text).replace(/\s+/g, ' ').trim().slice(0, 1200);
     else if (r && r.dormant) dossier.summaryNote = 'model summary unavailable — Executive Brain pool is not configured; the dossier is complete without it'; /* Pack EB-RW2: the honest dormant marker (the EB-4 proseDormant parallel) */
@@ -6988,13 +7336,15 @@ async function eb7AskRetrieve(env, q) {
   const toks = eb7Tokens(q);
   const sources = [];
   if (!toks.length) return sources;
+  const cov = { complete: true, incompleteStores: [] }; /* Pack EB-7-FIX-P0: retrieval coverage — attached to the returned sources and surfaced by eb7Ask */
+  const scanC = async function (p, cap) { return await eb7Scan(env, p, cap, { cov: cov }); };
   const score = function (ref, hay) {
     const h = String(hay || '').toLowerCase();
     let s = 0;
     for (const t of toks) if (h.indexOf(t) !== -1) s++;
     if (s > 0) sources.push({ ref: ref, snippet: eb3SummaryOf(hay, 220), score: s });
   };
-  try { const rows = await eb7Scan(env, 'eb:decision:', 2000); for (const r of rows) score('eb:decision:' + (r.rec.id || r.key.slice('eb:decision:'.length)), [r.rec.ref, r.rec.surface, r.rec.action, r.rec.at, (r.rec.detail && (r.rec.detail.text || r.rec.detail.reason || '')) || ''].join(' ')); } catch (e) {}
+  try { const rows = await scanC('eb:decision:', 2000); for (const r of rows) score('eb:decision:' + (r.rec.id || r.key.slice('eb:decision:'.length)), [r.rec.ref, r.rec.surface, r.rec.action, r.rec.at, (r.rec.detail && (r.rec.detail.text || r.rec.detail.reason || '')) || ''].join(' ')); } catch (e) {}
   try {
     for (let i = 0; i < 7; i++) {
       const day = ebDayKey(new Date(Date.now() - i * 86400000));
@@ -7010,13 +7360,15 @@ async function eb7AskRetrieve(env, q) {
       for (const l of batch) if (l) score('lead:' + (l.id || ''), [l.name, l.email, l.phone, l.source, l.stage, l.city, l.notes].join(' '));
     }
   } catch (e) {}
-  try { const rows = await eb7Scan(env, 'call:', 1000); for (const r of rows) { if (r.key.indexOf(':') !== r.key.lastIndexOf(':')) continue; score(r.key, [r.rec.matchedEmail, r.rec.from, r.rec.to, typeof r.rec.summary === 'string' ? r.rec.summary : '', (r.rec.callSummary && r.rec.callSummary.oneLine) || '', String(r.rec.transcript || '').slice(0, 500)].join(' ')); } } catch (e) {}
-  try { const rows = await eb7Scan(env, 'eb:promise:', 1000); for (const r of rows) score('eb:promise:' + (r.rec.id || r.key.slice('eb:promise:'.length)), [r.rec.quote, r.rec.leadRef, r.rec.state, r.rec.dueAt].join(' ')); } catch (e) {}
-  try { const rows = await eb7Scan(env, 'eb:qa:', 60); for (const r of rows) score(r.key, JSON.stringify(r.rec).slice(0, 1500)); } catch (e) {}
+  try { const rows = await scanC('call:', 1000); for (const r of rows) { if (r.key.indexOf(':') !== r.key.lastIndexOf(':')) continue; score(r.key, [r.rec.matchedEmail, r.rec.from, r.rec.to, typeof r.rec.summary === 'string' ? r.rec.summary : '', (r.rec.callSummary && r.rec.callSummary.oneLine) || '', String(r.rec.transcript || '').slice(0, 500)].join(' ')); } } catch (e) {}
+  try { const rows = await scanC('eb:promise:', 1000); for (const r of rows) score('eb:promise:' + (r.rec.id || r.key.slice('eb:promise:'.length)), [r.rec.quote, r.rec.leadRef, r.rec.state, r.rec.dueAt].join(' ')); } catch (e) {}
+  try { const rows = await scanC('eb:qa:', 60); for (const r of rows) score(r.key, JSON.stringify(r.rec).slice(0, 1500)); } catch (e) {}
   try { const quota = await env.LEADS.get('eb:quota', { type: 'json' }); if (quota) score('eb:quota', JSON.stringify(quota).slice(0, 1500)); } catch (e) {}
-  try { const rows = await eb7Scan(env, 'eb:brief:', 40); for (const r of rows) score(r.key, (r.rec.sections || []).map(function (s) { return s.title + ' ' + s.body; }).join(' ')); } catch (e) {}
+  try { const rows = await scanC('eb:brief:', 40); for (const r of rows) score(r.key, (r.rec.sections || []).map(function (s) { return s.title + ' ' + s.body; }).join(' ')); } catch (e) {}
   sources.sort(function (a, b) { return (b.score - a.score) || String(a.ref).localeCompare(String(b.ref)); });
-  return sources.slice(0, 8);
+  const topSources = sources.slice(0, 8);
+  topSources.coverage = cov; /* carried on the array for eb7Ask; never serialized into the audit record (which maps refs only) */
+  return topSources;
 }
 const EB7_ASK_SEARCHED = ['eb:decision:', 'eb:e: ledger (last 7 days)', 'lead: (raw idx:leads)', 'call:', 'eb:promise:', 'eb:qa:', 'eb:quota', 'eb:brief:'];
 async function eb7Ask(env, q) {
@@ -7036,9 +7388,9 @@ async function eb7Ask(env, q) {
       answer = fa ? 'منابع مرتبط پیدا شد اما خلاصه‌سازی خودکار در دسترس نیست' + (capped ? ' (سقف روزانه مدل EB-7 پر شده است)' : '') + '. منابع: ' + sources.map(function (s) { return '[' + s.ref + ']'; }).join(' ') : 'Relevant sources were found but automatic summarization is unavailable' + (capped ? ' (the EB-7 daily model cap is reached)' : '') + '. Sources: ' + sources.map(function (s) { return '[' + s.ref + ']'; }).join(' ');
     }
   }
-  const rec = { id: id, at: new Date().toISOString(), q: question, answer: answer, sources: sources.map(function (s) { return s.ref; }), modelCalled: modelCalled, retrieval: 'keyword token-overlap over EB stores (not embeddings)' };
+  const rec = { id: id, at: new Date().toISOString(), q: question, answer: answer, sources: sources.map(function (s) { return s.ref; }), modelCalled: modelCalled, retrieval: 'keyword token-overlap over EB stores (not embeddings)', coverage: sources.coverage || null };
   if (!eb7Counted(env)) { try { await env.LEADS.put('eb:ask:' + id, JSON.stringify(rec)); } catch (e) {} }
-  return { status: 200, body: { ok: true, id: id, answer: answer, sources: rec.sources, modelCalled: modelCalled, capped: capped, searched: EB7_ASK_SEARCHED, retrieval: rec.retrieval } };
+  return { status: 200, body: { ok: true, id: id, answer: answer, sources: rec.sources, modelCalled: modelCalled, capped: capped, searched: EB7_ASK_SEARCHED, retrieval: rec.retrieval, coverage: rec.coverage } };
 }
 
 /* ---------- 4. Voice Command structuring ---------- */
@@ -7130,8 +7482,18 @@ async function eb7VoiceCmdExecute(env, rec) {
    catalog delta compares mergedCatalog() against last week's stored
    snapshot. ONE optional model paragraph rides the shared cap. */
 async function eb7CatalogSnapshot(env, ww) {
+  /* Pack EB-7-FIX-P0 (verdict §6): never snapshot a STALE catalog.
+     ensureCatalog loads/refreshes the module-level catalog;
+     catalogIsFresh() is the platform's own 90-second freshness
+     stamp. If the catalog cannot be proven fresh, the snapshot is
+     SKIPPED (null) — the old code snapshotted whatever happened to
+     be in memory, and a cold isolate's empty catalog produced a
+     delta of pure fiction (everything "removed"). */
+  try { await ensureCatalog(env); } catch (e) {}
+  if (!catalogIsFresh()) return null;
   const prices = {};
   for (const c of mergedCatalog()) if (c && c.mls) prices[c.mls] = Number(c.price) || 0;
+  if (!Object.keys(prices).length) return null;
   return { week: ww, at: new Date().toISOString(), prices: prices, count: Object.keys(prices).length };
 }
 function eb7CatalogDelta(cur, prev) {
@@ -7151,6 +7513,7 @@ async function eb7MarketRead(env, opts) {
   if (eb7Counted(env)) return { skipped: 'counted-env' };
   const nowMs = typeof opts.now === 'number' ? opts.now : Date.now();
   const wk = eb7IsoWeek(nowMs);
+  if (opts.budget && opts.budget.left <= 0) return { skipped: 'budget', week: wk.ww }; /* shared nightly budget (QC F5): an exhausted budget defers the read instead of spending unmetered ops */
   let ds = null;
   try { ds = await mpReadStatsSafe(env); } catch (e) {}
   const months = (ds && Array.isArray(ds.months)) ? ds.months : [];
@@ -7179,18 +7542,32 @@ async function eb7MarketRead(env, opts) {
     if (text) { const prov = await eb5ProvCheck(env, text); claims = prov.claims || []; }
   } catch (e) {}
   const snap = await eb7CatalogSnapshot(env, wk.ww);
+  if (opts.budget && snap && snap.prices) opts.budget.left -= Object.keys(snap.prices).length; /* the snapshot reads the whole catalog — charge its size to the shared budget */
+  /* Pack EB-7-FIX-P0 (verdict §6): the delta baseline is the PREVIOUS
+     WEEK's stored snapshot (eb:catsnap:<prevWw>) — never this week's
+     own record. The old code compared against eb:catsnap:last and
+     nulled it on a same-week re-run, so a second run in the same
+     week silently lost its baseline; and because the snapshot is
+     written AFTER the read, a first run of the week compared
+     against last week's `last` correctly only by accident of write
+     order. eb:catsnap:last remains only as a fallback when it names
+     an older week. When the catalog is not provably fresh, snap is
+     null and the read carries NO delta rather than a fictional one. */
   let prevSnap = null;
-  try { prevSnap = await env.LEADS.get('eb:catsnap:last', { type: 'json' }); } catch (e) {}
-  if (prevSnap && prevSnap.week === wk.ww) prevSnap = null; /* same-week re-run: no self-delta */
-  const delta = eb7CatalogDelta(snap, prevSnap);
+  if (snap) {
+    const prevWw = eb7IsoWeek(nowMs - 7 * 86400000).ww;
+    try { prevSnap = await env.LEADS.get('eb:catsnap:' + prevWw, { type: 'json' }); } catch (e) {}
+    if (!prevSnap) { try { const lastSnap = await env.LEADS.get('eb:catsnap:last', { type: 'json' }); if (lastSnap && lastSnap.week !== wk.ww) prevSnap = lastSnap; } catch (e) {} }
+  }
+  const delta = snap ? eb7CatalogDelta(snap, prevSnap) : null;
   let prose = null;
   try {
-    const r = await eb7ModelCall(env, { task: 'eb7_marketread', system: 'You write ONE short paragraph (at most 90 words) — the weekly market read for a BC real-estate advisor. Use ONLY the facts provided; never invent figures. State plainly that the board statistics come from the stored monthly dataset (not a live feed) with its observed date.', prompt: 'Facts (JSON):\n' + JSON.stringify({ latestMonth: entry ? entry.month : null, observedDate: observedDate, facts: facts.slice(0, 24), delta: { drops: delta.drops.length, rises: delta.rises.length, added: delta.added.length, removed: delta.removed.length } }).slice(0, 5000), maxTokens: 260 });
+    const r = await eb7ModelCall(env, { task: 'eb7_marketread', system: 'You write ONE short paragraph (at most 90 words) — the weekly market read for a BC real-estate advisor. Use ONLY the facts provided; never invent figures. State plainly that the board statistics come from the stored monthly dataset (not a live feed) with its observed date. When delta.baseline is false this is the FIRST catalog snapshot — say plainly that there is no previous snapshot to compare against and do NOT present the added count as growth.', prompt: 'Facts (JSON):\n' + JSON.stringify({ latestMonth: entry ? entry.month : null, observedDate: observedDate, facts: facts.slice(0, 24), delta: delta ? { baseline: delta.baseline, drops: delta.drops.length, rises: delta.rises.length, added: delta.added.length, removed: delta.removed.length } : null }).slice(0, 5000), maxTokens: 260 });
     if (r && r.ok && r.text) prose = String(r.text).replace(/\s+/g, ' ').trim().slice(0, 1500);
   } catch (e) {}
-  const rec = { week: wk.ww, generatedAt: new Date(nowMs).toISOString(), latestMonth: entry ? String(entry.month || '') : null, observedDate: observedDate, dataNature: 'stored-dataset-not-live — board statistics are the owner-entered monthly market:stats dataset (no live board API exists on this platform); observedDate is the newest sourceDate in that dataset', facts: facts, claims: claims, catalogDelta: delta, prose: prose };
-  try { await env.LEADS.put('eb:marketread:' + wk.ww, JSON.stringify(rec)); } catch (e) {}
-  try { await env.LEADS.put('eb:catsnap:' + wk.ww, JSON.stringify(snap)); await env.LEADS.put('eb:catsnap:last', JSON.stringify(snap)); } catch (e) {}
+  const rec = { week: wk.ww, generatedAt: new Date(nowMs).toISOString(), latestMonth: entry ? String(entry.month || '') : null, observedDate: observedDate, dataNature: 'stored-dataset-not-live — board statistics are the owner-entered monthly market:stats dataset (no live board API exists on this platform); observedDate is the newest sourceDate in that dataset', facts: facts, claims: claims, catalogDelta: delta, catalogNote: snap ? null : 'catalog snapshot skipped — the catalog could not be proven fresh (catalogIsFresh gate, Pack EB-7-FIX-P0); no delta is reported rather than a fictional one', prose: prose };
+  try { await env.LEADS.put('eb:marketread:' + wk.ww, JSON.stringify(rec)); await env.LEADS.put('eb:ptr:marketread', JSON.stringify({ week: wk.ww, key: 'eb:marketread:' + wk.ww, at: rec.generatedAt })); } catch (e) {}
+  if (snap) { try { await env.LEADS.put('eb:catsnap:' + wk.ww, JSON.stringify(snap)); await env.LEADS.put('eb:catsnap:last', JSON.stringify(snap)); } catch (e) {} }
   return rec;
 }
 
@@ -7207,71 +7584,323 @@ async function eb7MarketRead(env, opts) {
    to another identity). The tombstone and the ledger event carry
    COUNTS ONLY — no personal data ever enters the ledger. */
 const EB7_RETENTION = { 'eb:e (raw ledger events)': 14, 'eb:qa:': 365, 'eb:brief:': 365, 'eb:ask:': 180, 'eb:voicecmd:': 180, 'eb:flightsim:': 180, 'eb:privacy: (exports)': 30, 'eb:radar:': 90, 'eb:marketread:': 730, 'eb:insight:': 730, 'eb:catsnap:': 730 };
-async function eb7PrivacyGather(env, normKey) {
-  const got = await eb7CollectRefs(env, normKey);
+/* ---------- Privacy engine (Pack EB-7-FIX-P0 rebuild) ----------
+   The DATA MAP for this engine lives in the pack's DATA-MAP.md and
+   is summarized in the header of eb7PrivacyGatherC below. Design
+   rules (verdict §3): coverage is completeness-aware and FAILS
+   CLOSED — a delete or export built on a truncated census is a
+   409, never a partial erasure wearing a 'deleted' label. Deletes
+   run PREVIEW -> CONFIRM -> EXECUTE: the preview classifies every
+   gathered record (delete / retain-shared / anonymise / suppress),
+   the confirm must name the preview it covers (previewAt), and
+   execute re-gathers and refuses if reality moved since the
+   preview. Per-record results are stored on the request and the
+   final state is DERIVED from them ('deleted' only when nothing
+   failed). Consent records are never plain-deleted: each becomes a
+   hashed suppression record (eb:suppress:<sha256hex>) so the
+   opt-out survives the erasure. Exports are projected through an
+   allowlist/stripper — credential fields (passHash, salt, tokens)
+   never leave the store, even into an owner-only export. */
+/* Credential-shaped fields stripped from EVERY record in an export,
+   at any depth. */
+const EB7_EXPORT_STRIP = ['passHash', 'salt', 'password', 'passwordHash', 'token', 'secret', 'apiKey', 'authToken', 'sessionToken', 'refreshToken'];
+/* QC F7: exact names alone let compound credential fields through
+   (accessToken, clientSecret, pass_hash). Any field whose name is
+   credential-SHAPED is stripped too — for a privacy export, over-
+   stripping a content field is the safe direction. */
+const EB7_EXPORT_STRIP_RE = /(token|secret|pass|salt|hash|api[-_]?key|credential)/i;
+/* user: records export through a top-level ALLOWLIST instead (a
+   stored account carries credential material by design). */
+const EB7_USER_EXPORT_FIELDS = ['name', 'email', 'lang', 'created_at', 'lastLogin', 'profile', 'banned'];
+function eb7ExportProject(ref, rec) {
+  if (!rec || typeof rec !== 'object') return rec;
+  let base = rec;
+  if (ref.indexOf('user:') === 0) {
+    base = {};
+    for (const f of EB7_USER_EXPORT_FIELDS) if (rec[f] !== undefined) base[f] = rec[f];
+  }
+  const seen = new Set();
+  const walk = function (v) {
+    if (!v || typeof v !== 'object') return v;
+    if (seen.has(v)) return null;
+    seen.add(v);
+    if (Array.isArray(v)) return v.map(walk);
+    const o = {};
+    for (const k of Object.keys(v)) {
+      if (EB7_EXPORT_STRIP.indexOf(k) !== -1 || EB7_EXPORT_STRIP_RE.test(k)) continue;
+      o[k] = walk(v[k]);
+    }
+    return o;
+  };
+  try { return walk(JSON.parse(JSON.stringify(base))); } catch (e) { return base; }
+}
+/* The admin user-delete cascade, extracted VERBATIM from the
+   /api/admin/users/<email> DELETE route (Pack EB-7-FIX-P0) so the
+   route and the privacy engine run the SAME steps in the SAME
+   order with the SAME audit record: sessions purged first and
+   last, user-owned stores deleted, the user record last-but-one,
+   the users index cleaned. Leads, viewings and newsletter records
+   are NOT touched here — they are the business's own records (the
+   privacy engine handles the person's lead records separately,
+   through brainEraseLead + the records map). */
+async function eb7UserCascadeDelete(env, target, ip) {
+  const targetN = normEmail(target);
+  await purgeUserSessions(env, target);
+  await env.LEADS.delete('usaved:' + target);
+  await env.LEADS.delete('usavep:' + target);
+  await env.LEADS.delete('usearch:' + target);
+  await env.LEADS.delete('urecent:' + target);
+  await env.LEADS.delete('uvw:' + target); // the cycle-27 viewing index must not resurrect for a future re-registration
+  await siteKvDelete(env, 'uact:' + targetN);
+  for (const tt2 of await allTasks(env)) {
+    if (tt2 && tt2.email === targetN) await siteKvDelete(env, 'task:' + tt2.id);
+  }
+  await siteKvDelete(env, 'user:' + target);
+  await idxRemove(env, 'users', target);
+  await purgeUserSessions(env, target);
+  await acadAuditPut(env, JSON.stringify({ action: 'user_delete', target: target, ip: ip, at: new Date().toISOString() }));
+}
+/* Full-coverage gather. Coverage set (each store completeness-
+   tracked; ANY incomplete store makes the whole gather incomplete):
+   identity closure records (lead:/call:/sms:/wa:/user:), decisions
+   and promises touching them, the EB-2 consent ledger per key,
+   cmeta:<email> per email key, viewing: and mailq: matches,
+   eb:ask: / eb:voicecmd: / eb:flightsim: derived records, PRIOR
+   privacy exports for this key, and eb:radar: day records (handled
+   as anonymise targets — the radar day record is shared across
+   people, so the person's items are stripped, never the record). */
+async function eb7PrivacyGatherC(env, normKey, opts) {
+  opts = opts || {};
+  const got = await eb7CollectRefsC(env, normKey, { budget: opts.budget });
+  const cov = { complete: got.complete, incompleteStores: (got.incompleteStores || []).slice() };
   const records = {};
   for (const row of got.rows) records[row.ref] = row.rec;
   const leadIds = got.rows.filter(function (r) { return r.ref.indexOf('lead:') === 0; }).map(function (r) { return r.ref.slice(5); });
   const refs = Object.keys(records);
-  try { const rows = await eb7Scan(env, 'eb:decision:', 2000); for (const d of rows) if (d.rec.ref && refs.indexOf(d.rec.ref) !== -1) records['eb:decision:' + (d.rec.id || d.key.slice('eb:decision:'.length))] = d.rec; } catch (e) {}
-  try { const rows = await eb7Scan(env, 'eb:promise:', 2000); for (const p of rows) if ((p.rec.leadRef && leadIds.indexOf(String(p.rec.leadRef).replace(/^lead:/, '')) !== -1) || (p.rec.sourceRef && refs.indexOf(p.rec.sourceRef) !== -1)) records['eb:promise:' + (p.rec.id || p.key.slice('eb:promise:'.length))] = p.rec; } catch (e) {}
-  const allKeys = new Set([normKey]);
-  for (const row of got.rows) { for (const e of row.keys.emails) allKeys.add(e); for (const p of row.keys.phones) allKeys.add(p); }
-  for (const k of allKeys) { const c = await ebConsentGet(env, k).catch(function () { return null; }); if (c) records['eb:consent:' + k] = c; }
-  return { identity: { key: normKey, canonical: (got.alias && got.alias.canonical) || normKey, refs: refs }, records: records, rows: got.rows };
+  const scan = async function (prefix, cap) { return await eb7Scan(env, prefix, cap, { budget: opts.budget, cov: cov }); };
+  const drows = await scan('eb:decision:', 2000);
+  for (const d of drows) if (d.rec.ref && refs.indexOf(d.rec.ref) !== -1) records['eb:decision:' + (d.rec.id || d.key.slice('eb:decision:'.length))] = d.rec;
+  const prows = await scan('eb:promise:', 2000);
+  for (const p of prows) if ((p.rec.leadRef && leadIds.indexOf(String(p.rec.leadRef).replace(/^lead:/, '')) !== -1) || (p.rec.sourceRef && refs.indexOf(p.rec.sourceRef) !== -1)) records['eb:promise:' + (p.rec.id || p.key.slice('eb:promise:'.length))] = p.rec;
+  const allKeys = new Set(got.keys && got.keys.length ? got.keys : [normKey]);
+  allKeys.add(normKey);
+  const emails = Array.from(allKeys).filter(function (k) { return k.indexOf('@') !== -1; });
+  for (const k of Array.from(allKeys)) { const c = await ebConsentGet(env, k).catch(function () { return null; }); if (c) records['eb:consent:' + k] = c; }
+  for (const e of emails) { try { const cm = await env.LEADS.get('cmeta:' + e, { type: 'json' }); if (cm) records['cmeta:' + e] = cm; } catch (err) { cov.complete = false; if (cov.incompleteStores.indexOf('cmeta:') === -1) cov.incompleteStores.push('cmeta:'); } }
+  const vrows = await scan('viewing:', 2000);
+  for (const v of vrows) {
+    if (v.key.indexOf(':') !== v.key.lastIndexOf(':')) continue;
+    const ks = eb7KeysOf(v.rec);
+    if (ks.emails.some(function (x) { return allKeys.has(x); }) || ks.phones.some(function (x) { return allKeys.has(x); })) records[v.key] = v.rec;
+  }
+  const mrows = await scan('mailq:', 2000);
+  for (const m of mrows) {
+    const to = normEmail(m.rec.to || ''), from = normEmail(m.rec.from || '');
+    if ((to && allKeys.has(to)) || (from && allKeys.has(from)) || (m.rec.ref && leadIds.indexOf(String(m.rec.ref)) !== -1)) records[m.key] = m.rec;
+  }
+  const arows = await scan('eb:ask:', 2000);
+  for (const a of arows) {
+    const srcs = Array.isArray(a.rec.sources) ? a.rec.sources : [];
+    if (srcs.some(function (s) { return refs.indexOf(s) !== -1; }) || String(a.rec.q || '').indexOf(normKey) !== -1) records[a.key] = a.rec;
+  }
+  const vcrows = await scan('eb:voicecmd:', 2000);
+  for (const v of vcrows) { try { if (JSON.stringify(v.rec).indexOf(normKey) !== -1) records[v.key] = v.rec; } catch (e) {} }
+  const fsrows = await scan('eb:flightsim:', 2000);
+  for (const f of fsrows) { try { const s = JSON.stringify(f.rec); if (refs.some(function (r) { return s.indexOf(r) !== -1; })) records[f.key] = f.rec; } catch (e) {} }
+  /* prior exports for this key (a delete must not leave a full
+     export of the person sitting in the store) */
+  try {
+    const listed = await listAllKeysC(env, 'eb:privacy:', 1000);
+    if (!listed.complete) { cov.complete = false; cov.incompleteStores.push('eb:privacy:'); }
+    for (const k of listed.keys) {
+      const name = String((k && k.name) || k);
+      if (name.indexOf('.export') === -1) continue;
+      let exp = null;
+      try { exp = await env.LEADS.get(name, { type: 'json' }); } catch (e) { cov.complete = false; }
+      if (exp && exp.key === normKey && exp.id !== opts.excludeId) records[name] = exp;
+    }
+  } catch (e) { cov.complete = false; if (cov.incompleteStores.indexOf('eb:privacy:') === -1) cov.incompleteStores.push('eb:privacy:'); }
+  /* radar day records: anonymise targets, not record deletes */
+  const radarAnon = [];
+  const rrows = await scan('eb:radar:', 400);
+  for (const r of rrows) {
+    const items = Array.isArray(r.rec.items) ? r.rec.items : [];
+    const mine = items.filter(function (it) { return (it.ref && refs.indexOf(it.ref) !== -1) || (it.leadId && leadIds.indexOf(String(it.leadId)) !== -1); });
+    if (mine.length) radarAnon.push({ key: r.key, itemRefs: mine.map(function (it) { return it.ref || ('lead:' + it.leadId); }) });
+  }
+  const userEmails = [];
+  for (const row of got.rows) if (row.ref.indexOf('user:') === 0 && row.rec.email) userEmails.push(String(row.rec.email).trim().toLowerCase());
+  return { identity: { key: normKey, canonical: (got.alias && got.alias.canonical) || normKey, refs: Object.keys(records) }, records: records, rows: got.rows, allKeys: Array.from(allKeys), leadIds: leadIds, userEmails: Array.from(new Set(userEmails)), radarAnon: radarAnon, complete: cov.complete, incompleteStores: cov.incompleteStores, ambiguous: !!got.ambiguous, neighbours: got.neighbours || [] };
 }
-async function eb7PrivacyAct(env, body) {
-  body = body || {};
-  const id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
-  const action = String(body.action || '');
-  if (!id || ['assemble', 'execute-delete', 'cancel'].indexOf(action) === -1) return { status: 400, body: { ok: false, error: 'validation', detail: 'id and action (assemble|execute-delete|cancel) are required' } };
-  let req = null;
-  try { req = await env.LEADS.get('eb:privacy:' + id, { type: 'json' }); } catch (e) {}
-  if (!req) return { status: 404, body: { ok: false, error: 'not_found' } };
-  if (eb7Counted(env)) return { status: 200, body: { ok: true, skipped: 'counted-env', request: req } };
-  const save = async function () { try { await env.LEADS.put('eb:privacy:' + id, JSON.stringify(req)); } catch (e) {} };
-  if (action === 'cancel') {
-    req.state = 'cancelled'; req.history.push({ at: new Date().toISOString(), action: 'cancel' }); await save();
-    return { status: 200, body: { ok: true, request: req } };
-  }
-  if (action === 'assemble') {
-    if (req.type !== 'export') return { status: 400, body: { ok: false, error: 'validation', detail: 'assemble is for export requests' } };
-    const g = await eb7PrivacyGather(env, req.key);
-    const exp = { id: id, assembledAt: new Date().toISOString(), key: req.key, identity: g.identity, records: g.records, counts: { records: Object.keys(g.records).length } };
-    try { await env.LEADS.put('eb:privacy:' + id + '.export', JSON.stringify(exp)); } catch (e) { return { status: 500, body: { ok: false, error: 'store_failed' } }; }
-    req.state = 'assembled'; req.history.push({ at: new Date().toISOString(), action: 'assemble', records: exp.counts.records }); await save();
-    return { status: 200, body: { ok: true, request: req, exportCounts: exp.counts, note: 'The export is stored for owner download via GET /api/admin/eb/privacy/export — it is never sent anywhere.' } };
-  }
-  /* execute-delete */
-  if (req.type !== 'delete') return { status: 400, body: { ok: false, error: 'validation', detail: 'execute-delete is for delete requests' } };
-  if (String(body.confirm || '') !== id) return { status: 400, body: { ok: false, error: 'confirmation_required', detail: 'confirm must equal the request id (typed confirmation)' } };
-  const g = await eb7PrivacyGather(env, req.key);
-  /* cluster map for the shared-record rule */
-  const clusters = await eb7IdentityClusters(env).catch(function () { return { clusters: [] }; });
+async function eb7PrivacyGather(env, normKey) {
+  const g = await eb7PrivacyGatherC(env, normKey);
+  return { identity: g.identity, records: g.records, rows: g.rows };
+}
+/* Classification shared by preview and execute: every gathered ref
+   gets exactly one disposition. The shared-record rule is the
+   original EB-7 rule (a record whose keys reach a cluster with refs
+   outside this identity is retained, never deleted). */
+const EB7_PRIVACY_DELETE_LIMIT = 500;
+async function eb7PrivacyClassify(env, g) {
+  const clusters = await eb7IdentityClusters(env).catch(function () { return { clusters: [], coverage: { complete: false, incompleteStores: ['identity-clusters'] } }; });
   const keyToClusterRefs = {};
   for (const c of clusters.clusters) keyToClusterRefs[c.key] = c.refs;
-  const ownRefs = new Set(g.identity.refs);
-  const deleted = [], retainedShared = [];
-  const allRefs = Object.keys(g.records);
-  for (const ref of allRefs) {
-    if (ref.indexOf('eb:consent:') === 0) { try { await env.LEADS.delete(ref); deleted.push(ref); } catch (e) {} continue; }
-    const rec = g.records[ref];
-    const ks = eb7KeysOf(rec || {});
+  const ownRefs = new Set(g.rows.map(function (r) { return r.ref; }));
+  const wouldDelete = [], wouldRetain = [], wouldSuppress = [];
+  for (const ref of Object.keys(g.records)) {
+    if (ref.indexOf('eb:consent:') === 0) { wouldSuppress.push(ref); continue; }
+    const ks = eb7KeysOf(g.records[ref] || {});
     let shared = false;
     for (const k of ks.emails.concat(ks.phones)) {
       const cr = keyToClusterRefs[k];
       if (cr && cr.some(function (r) { return !ownRefs.has(r); })) { shared = true; break; }
     }
-    if (shared) { retainedShared.push(ref); continue; }
-    try { await env.LEADS.delete(ref); deleted.push(ref); if (ref.indexOf('lead:') === 0) { try { await idxRemove(env, 'leads', ref.slice(5)); } catch (e) {} } } catch (e) {}
+    if (shared) wouldRetain.push({ ref: ref, reason: 'shared-record' });
+    else wouldDelete.push(ref);
   }
-  try { await env.LEADS.delete('eb:identity:' + req.key); } catch (e) {}
-  const counts = { deleted: deleted.length, retainedShared: retainedShared.length };
-  try { await env.LEADS.put('eb:privacy-tomb:' + req.key, JSON.stringify({ at: new Date().toISOString(), requestId: id, counts: counts })); } catch (e) {}
-  await ebEmit(env, 'privacy.deleted', { deleted: counts.deleted, retainedShared: counts.retainedShared }, { source: 'eb7-privacy' }); /* COUNTS ONLY — no personal data in the ledger */
-  await eb3Decision(env, 'privacy:' + id, 'privacy', 'execute-delete', { outcome: 'ok', deleted: counts.deleted, retainedShared: counts.retainedShared });
-  req.state = 'deleted'; req.history.push({ at: new Date().toISOString(), action: 'execute-delete', counts: counts }); req.deletedRefs = deleted; req.retainedShared = retainedShared; await save();
-  return { status: 200, body: { ok: true, request: req, counts: counts, deletedRefs: deleted, retainedShared: retainedShared } };
+  return { wouldDelete: wouldDelete.sort(), wouldRetain: wouldRetain, wouldSuppress: wouldSuppress.sort(), wouldAnonymise: g.radarAnon.map(function (r) { return r.key; }), cascadeUsers: g.userEmails, clustersComplete: !clusters.coverage || clusters.coverage.complete !== false, clustersIncomplete: (clusters.coverage && clusters.coverage.incompleteStores) || [] };
+}
+async function eb7PrivacyAct(env, body) {
+  body = body || {};
+  const id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
+  const action = String(body.action || '');
+  if (!id || ['preview', 'assemble', 'execute-delete', 'cancel'].indexOf(action) === -1) return { status: 400, body: { ok: false, error: 'validation', detail: 'id and action (preview|assemble|execute-delete|cancel) are required' } };
+  let req = null;
+  try { req = await env.LEADS.get('eb:privacy:' + id, { type: 'json' }); } catch (e) {}
+  if (!req) return { status: 404, body: { ok: false, error: 'not_found' } };
+  if (eb7Counted(env)) return { status: 200, body: { ok: true, skipped: 'counted-env', request: req } };
+  const save = async function () { try { await env.LEADS.put('eb:privacy:' + id, JSON.stringify(req)); } catch (e) {} };
+  const audit = async function (outcome, extra) { try { await eb3Decision(env, 'privacy:' + id, 'privacy', action, Object.assign({ outcome: outcome }, extra || {})); } catch (e) {} };
+  const stateConflict = function () { return { status: 409, body: { ok: false, error: 'state_conflict', detail: 'request is ' + req.state + ' — this action is not available in that state', request: req } }; };
+  if (action === 'cancel') {
+    if (['cancelled', 'deleted', 'delete_incomplete'].indexOf(req.state) !== -1) return stateConflict();
+    req.state = 'cancelled'; req.history.push({ at: new Date().toISOString(), action: 'cancel' }); await save();
+    await audit('cancelled');
+    return { status: 200, body: { ok: true, request: req } };
+  }
+  if (action === 'preview') {
+    if (req.type !== 'delete') return { status: 400, body: { ok: false, error: 'validation', detail: 'preview is for delete requests (assemble is the export step)' } };
+    if (['cancelled', 'deleted'].indexOf(req.state) !== -1) return stateConflict(); /* delete_incomplete MAY re-preview: a partial delete must stay retryable */
+    const g = await eb7PrivacyGatherC(env, req.key, { excludeId: id });
+    if (!g.complete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'coverage could not be fully read — preview refused rather than built on a partial census', incompleteStores: g.incompleteStores, request: req } };
+    if (g.ambiguous) return { status: 409, body: { ok: false, error: 'identity_ambiguous', detail: 'the request key is a phone number shared by two different people — refusing to pick one; re-issue the request with the person’s email', neighbours: g.neighbours, request: req } };
+    const cls = await eb7PrivacyClassify(env, g);
+    if (!cls.clustersComplete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'identity clusters could not be fully read — the shared-record test would be unreliable', incompleteStores: cls.clustersIncomplete, request: req } };
+    const preview = { at: new Date().toISOString(), wouldDelete: cls.wouldDelete, wouldRetain: cls.wouldRetain, wouldSuppress: cls.wouldSuppress, wouldAnonymise: cls.wouldAnonymise, cascadeUsers: cls.cascadeUsers, counts: { wouldDelete: cls.wouldDelete.length, wouldRetain: cls.wouldRetain.length, wouldSuppress: cls.wouldSuppress.length, wouldAnonymise: cls.wouldAnonymise.length, cascadeUsers: cls.cascadeUsers.length }, overLimit: cls.wouldDelete.length > EB7_PRIVACY_DELETE_LIMIT, deleteLimit: EB7_PRIVACY_DELETE_LIMIT, coverage: { complete: true } };
+    req.preview = preview;
+    req.state = 'previewed';
+    req.history.push({ at: preview.at, action: 'preview', counts: preview.counts, overLimit: preview.overLimit }); await save();
+    await audit('previewed', { wouldDelete: preview.counts.wouldDelete, wouldRetain: preview.counts.wouldRetain });
+    return { status: 200, body: { ok: true, request: req, preview: preview } };
+  }
+  if (action === 'assemble') {
+    if (req.type !== 'export') return { status: 400, body: { ok: false, error: 'validation', detail: 'assemble is for export requests' } };
+    if (['cancelled', 'deleted', 'delete_incomplete'].indexOf(req.state) !== -1) return stateConflict();
+    const g = await eb7PrivacyGatherC(env, req.key, { excludeId: id });
+    if (!g.complete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'coverage could not be fully read — export refused rather than assembled from a partial census', incompleteStores: g.incompleteStores, request: req } };
+    if (g.ambiguous) return { status: 409, body: { ok: false, error: 'identity_ambiguous', detail: 'the request key is a phone number shared by two different people — refusing to pick one; re-issue the request with the person’s email', neighbours: g.neighbours, request: req } };
+    const projected = {};
+    for (const ref of Object.keys(g.records)) projected[ref] = eb7ExportProject(ref, g.records[ref]);
+    const exp = { id: id, assembledAt: new Date().toISOString(), key: req.key, identity: g.identity, records: projected, counts: { records: Object.keys(projected).length }, coverage: { complete: true }, projection: 'credential fields stripped at any depth (passHash/salt/password/token/secret/apiKey/authToken/sessionToken/refreshToken); user: records reduced to an allowlist — see DATA-MAP.md' };
+    try { await env.LEADS.put('eb:privacy:' + id + '.export', JSON.stringify(exp), { expirationTtl: 2592000 }); } catch (e) { return { status: 500, body: { ok: false, error: 'store_failed' } }; } /* 30-day TTL at write (verdict §3) */
+    req.state = 'assembled'; req.hasExport = true; req.history.push({ at: new Date().toISOString(), action: 'assemble', records: exp.counts.records }); await save();
+    await audit('assembled', { records: exp.counts.records });
+    return { status: 200, body: { ok: true, request: req, exportCounts: exp.counts, note: 'The export is stored for owner download via GET /api/admin/eb/privacy/export — it is never sent anywhere. It expires 30 days after assembly.' } };
+  }
+  /* execute-delete: state machine + preview coverage + per-record
+     results, state derived from the results. */
+  if (req.type !== 'delete') return { status: 400, body: { ok: false, error: 'validation', detail: 'execute-delete is for delete requests' } };
+  if (['cancelled', 'deleted'].indexOf(req.state) !== -1) return stateConflict();
+  if (String(body.confirm || '') !== id) return { status: 400, body: { ok: false, error: 'confirmation_required', detail: 'confirm must equal the request id (typed confirmation)' } };
+  if (req.state !== 'previewed' || !req.preview) return { status: 409, body: { ok: false, error: 'preview_required', detail: 'run action=preview first — execute-delete only runs against a stored preview', request: req } };
+  if (String(body.previewAt || '') !== String(req.preview.at || '')) return { status: 409, body: { ok: false, error: 'preview_stale', detail: 'confirm must name the preview it covers (previewAt) — re-preview and confirm the current preview', request: req } };
+  if (req.preview.overLimit) return { status: 409, body: { ok: false, error: 'sanity_limit', detail: 'the preview exceeds the delete sanity limit (' + EB7_PRIVACY_DELETE_LIMIT + ') — refused; split the request or review manually', request: req } };
+  const g = await eb7PrivacyGatherC(env, req.key, { excludeId: id });
+  if (!g.complete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'coverage could not be fully read at execute time — nothing was deleted', incompleteStores: g.incompleteStores, request: req } };
+  if (g.ambiguous) return { status: 409, body: { ok: false, error: 'identity_ambiguous', detail: 'the request key is a phone number shared by two different people — nothing was deleted; re-issue the request with the person’s email', neighbours: g.neighbours, request: req } };
+  const cls = await eb7PrivacyClassify(env, g);
+  if (!cls.clustersComplete) return { status: 409, body: { ok: false, error: 'coverage_incomplete', detail: 'identity clusters could not be fully read at execute time — nothing was deleted', incompleteStores: cls.clustersIncomplete, request: req } };
+  const sameSet = function (a, b) { const sa = new Set(a), sb = new Set(b); if (sa.size !== sb.size) return false; for (const x of sa) if (!sb.has(x)) return false; return true; };
+  if (!sameSet(cls.wouldDelete, req.preview.wouldDelete) || !sameSet(cls.wouldSuppress, req.preview.wouldSuppress) || !sameSet(cls.wouldAnonymise, req.preview.wouldAnonymise || []) || !sameSet(cls.cascadeUsers, req.preview.cascadeUsers || [])) return { status: 409, body: { ok: false, error: 'preview_stale', detail: 'the delete set changed since the preview — re-preview and confirm the new preview', request: req } };
+  /* QC F2 (second half): an execute whose delete set is empty while
+     records were retained-shared or neighbours excluded must never
+     derive a plain 'deleted' — that would attest an erasure that
+     did not happen. (A suppress-only or anonymise-only execute has
+     an empty wouldDelete too, but nothing retained and no
+     neighbours — it proceeds: suppression IS the erasure action.) */
+  if (!cls.wouldDelete.length && (cls.wouldRetain.length || (g.neighbours || []).length)) return { status: 409, body: { ok: false, error: (g.neighbours || []).length ? 'identity_ambiguous' : 'nothing_to_delete', detail: 'nothing in this identity is deletable outright (shared records are retained, neighbours are not gathered) — no erasure was performed and none is attested', request: req } };
+  if (cls.wouldDelete.length > EB7_PRIVACY_DELETE_LIMIT) return { status: 409, body: { ok: false, error: 'sanity_limit', detail: 'delete set exceeds the sanity limit (' + EB7_PRIVACY_DELETE_LIMIT + ') — refused', request: req } };
+  const results = { deleted: [], failed: [], retained: cls.wouldRetain, anonymised: [], suppressed: [], cascadeUsers: [] };
+  /* 1) registered-user cascade (the SAME steps as the admin route) */
+  for (const email of cls.cascadeUsers) {
+    try { await eb7UserCascadeDelete(env, email, 'privacy:' + id); results.cascadeUsers.push(email); }
+    catch (e) { results.failed.push({ ref: 'user:' + email, error: 'cascade_failed' }); }
+  }
+  /* 2) lead derived-data erase BEFORE the lead record itself goes */
+  for (const ref of cls.wouldDelete) {
+    if (ref.indexOf('lead:') !== 0) continue;
+    try { await brainEraseLead(env, g.records[ref]); } catch (e) { results.failed.push({ ref: ref, error: 'brain_erase_failed' }); }
+  }
+  /* 3) the records themselves, one by one — a failure is recorded,
+     never swallowed into a false 'deleted' */
+  for (const ref of cls.wouldDelete) {
+    if (results.failed.some(function (f) { return f.ref === ref; })) continue;
+    try {
+      if (ref.indexOf('lead:') === 0 || ref.indexOf('user:') === 0) await siteKvDelete(env, ref); else await env.LEADS.delete(ref);
+      results.deleted.push(ref);
+      if (ref.indexOf('lead:') === 0) { try { await idxRemove(env, 'leads', ref.slice(5)); } catch (e) {} }
+    } catch (e) { results.failed.push({ ref: ref, error: 'delete_failed' }); }
+  }
+  /* 4) consent -> hashed suppression (the opt-out survives) */
+  for (const ref of cls.wouldSuppress) {
+    const ckey = ref.slice('eb:consent:'.length);
+    try {
+      const rec = g.records[ref] || {};
+      const h = await sha256hex(ckey);
+      await env.LEADS.put('eb:suppress:' + h, JSON.stringify({ at: new Date().toISOString(), requestId: id, optout: true, channels: (rec && typeof rec === 'object' && rec.channels && typeof rec.channels === 'object') ? Object.keys(rec.channels) : [] }));
+      await env.LEADS.delete(ref);
+      results.suppressed.push(ref);
+    } catch (e) { results.failed.push({ ref: ref, error: 'suppress_failed' }); }
+  }
+  /* 4b) suppression for EVERY identity key form (QC F3): a send
+     path may meet this person under any of their keys (mail by
+     email, WhatsApp by phone) — the opt-out must answer there too.
+     ebConsentCheck/ebConsentSet consult these records via
+     ebSuppressed(). */
+  for (const k of g.allKeys) {
+    try { const h = await sha256hex(k); if (h) await env.LEADS.put('eb:suppress:' + h, JSON.stringify({ at: new Date().toISOString(), requestId: id, optout: true, via: 'privacy-delete' })); else results.failed.push({ ref: 'eb:suppress:(' + (k.indexOf('@') !== -1 ? 'email' : 'phone') + ' form)', error: 'hash_unavailable' }); }
+    catch (e) { results.failed.push({ ref: 'eb:suppress:(' + (k.indexOf('@') !== -1 ? 'email' : 'phone') + ' form)', error: 'suppress_failed' }); } /* QC R2 N2: a failed suppression write is recorded, never swallowed — the state derives delete_incomplete (the ref names the key FORM, never the raw key) */
+  }
+  /* 5) radar day records: strip the person's items, keep the day */
+  for (const ra of g.radarAnon) {
+    try {
+      const day = await env.LEADS.get(ra.key, { type: 'json' });
+      if (day && Array.isArray(day.items)) {
+        day.items = day.items.filter(function (it) { return !((it.ref && cls.wouldDelete.indexOf(it.ref) !== -1) || (it.leadId && g.leadIds.indexOf(String(it.leadId)) !== -1)); });
+        await env.LEADS.put(ra.key, JSON.stringify(day));
+      }
+      results.anonymised.push(ra.key);
+    } catch (e) { results.failed.push({ ref: ra.key, error: 'anonymise_failed' }); }
+  }
+  /* 6) alias + identity index cleanup for ALL of this person's
+     keys (QC F6: the alias store is eb:identity:<key> — deleting
+     only the request key's alias left the person's other keys'
+     aliases alive) */
+  for (const k of g.allKeys) { try { await env.LEADS.delete('eb:identity:' + k); } catch (e) {} try { await env.LEADS.delete('ident:' + k); } catch (e) {} }
+  /* Tombstone: hashed key ONLY (QC F9 — the old fallback wrote the
+     tombstone under the PLAINTEXT key when hashing failed; fail
+     closed instead: no tombstone, and the failure lands in the
+     per-record results so the state derives delete_incomplete). */
+  const tombHash = await sha256hex(req.key).catch(function () { return null; });
+  if (tombHash) { try { await env.LEADS.put('eb:privacy-tomb:' + tombHash, JSON.stringify({ at: new Date().toISOString(), requestId: id, counts: { deleted: results.deleted.length, suppressed: results.suppressed.length }, hashed: true })); } catch (e) { results.failed.push({ ref: 'tombstone', error: 'tombstone_failed' }); } }
+  else results.failed.push({ ref: 'tombstone', error: 'hash_unavailable' });
+  const counts = { deleted: results.deleted.length, failed: results.failed.length, retainedShared: results.retained.length, anonymised: results.anonymised.length, suppressed: results.suppressed.length, cascadeUsers: results.cascadeUsers.length };
+  await ebEmit(env, 'privacy.deleted', { deleted: counts.deleted, failed: counts.failed, retainedShared: counts.retainedShared }, { source: 'eb7-privacy' }); /* COUNTS ONLY — no personal data in the ledger */
+  req.state = results.failed.length ? 'delete_incomplete' : 'deleted';
+  req.results = results;
+  req.history.push({ at: new Date().toISOString(), action: 'execute-delete', counts: counts }); await save();
+  await audit(req.state, { deleted: counts.deleted, failed: counts.failed, retainedShared: counts.retainedShared });
+  return { status: 200, body: { ok: true, request: req, counts: counts, results: results } };
 }
 /* Retention: REPORT-ONLY for every EB-owned store (enforcement =
    none new; the one store EB-1 already prunes — raw ledger events at
@@ -7282,20 +7911,38 @@ async function eb7RetentionReport(env, opts) {
   const wk = eb7IsoWeek(nowMs);
   const wouldExpire = [];
   const scanPrefixes = { 'eb:qa:': EB7_RETENTION['eb:qa:'], 'eb:brief:': EB7_RETENTION['eb:brief:'], 'eb:ask:': EB7_RETENTION['eb:ask:'], 'eb:voicecmd:': EB7_RETENTION['eb:voicecmd:'], 'eb:flightsim:': EB7_RETENTION['eb:flightsim:'], 'eb:radar:': EB7_RETENTION['eb:radar:'], 'eb:marketread:': EB7_RETENTION['eb:marketread:'], 'eb:insight:': EB7_RETENTION['eb:insight:'], 'eb:catsnap:': EB7_RETENTION['eb:catsnap:'] };
-  for (const prefix of Object.keys(scanPrefixes)) {
+  /* Pack EB-7-FIX-P0: metered + resumable. Stores are scanned in a
+     fixed order under the shared op budget; when the budget runs
+     out mid-store the run reports partial (never a silent
+     truncation) and the NEXT run resumes at the store named by the
+     eb:retention:cursor:<ww> record (opts.resumeFrom overrides). */
+  const retCov = { complete: true, incompleteStores: [] };
+  const storeOrder = Object.keys(scanPrefixes);
+  let resumeFrom = (opts.resumeFrom && storeOrder.indexOf(opts.resumeFrom) !== -1) ? opts.resumeFrom : null;
+  if (!resumeFrom) { try { const cur = await env.LEADS.get('eb:retention:cursor:' + wk.ww, { type: 'json' }); if (cur && cur.store && storeOrder.indexOf(cur.store) !== -1) resumeFrom = cur.store; } catch (e) {} }
+  let retComplete = true;
+  const retIncomplete = [];
+  let budgetStoppedAt = null;
+  for (const prefix of storeOrder) {
     const days = scanPrefixes[prefix];
+    if (resumeFrom && storeOrder.indexOf(prefix) < storeOrder.indexOf(resumeFrom)) { wouldExpire.push({ store: prefix, policyDays: days, wouldExpire: null, note: 'deferred to the next run — resume cursor starts at ' + resumeFrom + ' (op budget, Pack EB-7-FIX-P0)' }); continue; }
+    if (budgetStoppedAt) { wouldExpire.push({ store: prefix, policyDays: days, wouldExpire: null, note: 'not scanned — op budget exhausted at ' + budgetStoppedAt }); retComplete = false; if (retIncomplete.indexOf(prefix) === -1) retIncomplete.push(prefix); continue; }
     const cutoff = nowMs - days * 86400000;
     let count = 0;
-    const rows = await eb7Scan(env, prefix, 2000);
-    for (const r of rows) { const t = Date.parse(r.rec.at || r.rec.generatedAt || r.rec.createdAt || r.rec.created_at || ''); if (isFinite(t) && t < cutoff) count++; }
-    wouldExpire.push({ store: prefix, policyDays: days, wouldExpire: count });
+    const r = await eb7Scan(env, prefix, 2000, { budget: opts.budget, cov: retCov });
+    if (!r.complete) { retComplete = false; if (retIncomplete.indexOf(prefix) === -1) retIncomplete.push(prefix); }
+    if (r.resumeAfter) budgetStoppedAt = prefix;
+    for (const row of r) { const t = Date.parse(row.rec.at || row.rec.generatedAt || row.rec.createdAt || row.rec.created_at || ''); if (isFinite(t) && t < cutoff) count++; }
+    wouldExpire.push({ store: prefix, policyDays: days, wouldExpire: count, coverageComplete: r.complete });
   }
   let privCount = 0;
-  const prows = await eb7Scan(env, 'eb:privacy:', 1000);
+  const prows = await eb7Scan(env, 'eb:privacy:', 1000, { budget: opts.budget, cov: retCov });
   for (const r of prows) { if (r.key.indexOf('.export') === -1) continue; const t = Date.parse(r.rec.assembledAt || ''); if (isFinite(t) && t < nowMs - EB7_RETENTION['eb:privacy: (exports)'] * 86400000) privCount++; }
   wouldExpire.push({ store: 'eb:privacy: (exports)', policyDays: EB7_RETENTION['eb:privacy: (exports)'], wouldExpire: privCount });
   wouldExpire.push({ store: 'eb:e (raw ledger events)', policyDays: EB7_RETENTION['eb:e (raw ledger events)'], wouldExpire: null, note: 'already pruned by EB-1\u2019s nightly fold — enforcement exists there and nowhere else' });
-  const rec = { week: wk.ww, generatedAt: new Date(nowMs).toISOString(), policy: EB7_RETENTION, wouldExpire: wouldExpire, enforcement: 'none-new (report-only; activation-gated)' };
+  if (!retCov.complete) { retComplete = false; for (const s of retCov.incompleteStores) if (retIncomplete.indexOf(s) === -1) retIncomplete.push(s); }
+  if (!eb7Counted(env)) { try { if (budgetStoppedAt) await env.LEADS.put('eb:retention:cursor:' + wk.ww, JSON.stringify({ store: budgetStoppedAt, at: new Date(nowMs).toISOString() })); else await env.LEADS.delete('eb:retention:cursor:' + wk.ww); } catch (e) {} }
+  const rec = { week: wk.ww, generatedAt: new Date(nowMs).toISOString(), policy: EB7_RETENTION, wouldExpire: wouldExpire, enforcement: 'none-new (report-only; activation-gated)', coverage: { complete: retComplete, incompleteStores: retIncomplete }, resumeFrom: budgetStoppedAt, budgetLeft: (opts.budget && typeof opts.budget.left === 'number') ? opts.budget.left : null };
   if (!eb7Counted(env)) { try { await env.LEADS.put('eb:retention:' + wk.ww, JSON.stringify(rec)); } catch (e) {} }
   return rec;
 }
@@ -7324,16 +7971,22 @@ async function eb7Insights(env, opts) {
   const insights = [];
   /* (a) latency vs tier */
   try {
-    const sla = await eb7SlaLite(env, { now: nowMs });
+    const sla = await eb7SlaLite(env, { now: nowMs, budget: opts.budget });
+    if (sla && sla.ok === false) insights.push(eb7LabelInsight('latency-vs-tier', 'SLA clocks could not be fully read this week (coverage incomplete: ' + ((sla.incompleteStores || []).join(', ') || 'unknown store') + ') — not reported', 0, ['eb7SlaLite() (EB-7) — FAIL-CLOSED on incomplete coverage (Pack EB-7-FIX-P0)']));
+    else {
     const byTier = {};
     let n = 0;
     for (const c of sla.clocks || []) { if (typeof c.latencyMin === 'number') { (byTier[c.tier] = byTier[c.tier] || []).push(c.latencyMin); n++; } }
     const parts = Object.keys(byTier).sort().map(function (t) { return t + ' median ' + eb7Median(byTier[t]) + ' min (n=' + byTier[t].length + ')'; });
     insights.push(eb7LabelInsight('latency-vs-tier', 'First-touch latency by lead tier — ' + (parts.length ? parts.join('; ') : 'no touched leads yet'), n, ['eb7SlaLite() clocks (EB-3 rules, RAW-index sourced)']));
+    }
   } catch (e) { insights.push(eb7LabelInsight('latency-vs-tier', 'SLA clocks could not be read this week', 0, ['eb7SlaLite() (EB-7)'])); }
   /* (b) channel mix vs hot rate */
   try {
-    const rows = await eb7Scan(env, 'call:', 2000);
+    const callScan = await eb7Scan(env, 'call:', 2000, { budget: opts.budget });
+    const rows = callScan;
+    if (!callScan.complete) insights.push(eb7LabelInsight('channel-vs-hot', 'Landed-call channel mix could not be fully read this week (coverage incomplete) — not reported', 0, ['call: (EB-6C) — FAIL-CLOSED on incomplete coverage (Pack EB-7-FIX-P0)']));
+    else {
     const byCh = {};
     let n = 0;
     for (const r of rows) {
@@ -7347,10 +8000,14 @@ async function eb7Insights(env, opts) {
     }
     const parts = Object.keys(byCh).sort().map(function (ch) { const b = byCh[ch]; return ch + ': ' + b.hot + '/' + b.total + ' hot (' + Math.round(100 * b.hot / Math.max(1, b.total)) + '%)'; });
     insights.push(eb7LabelInsight('channel-vs-hot', 'Landed-call channel mix vs hot rate — ' + (parts.length ? parts.join('; ') : 'no channel-stamped calls yet (EB-6C fields)'), n, ['call: channel/leadTier fields (EB-6C)']));
+    }
   } catch (e) { insights.push(eb7LabelInsight('channel-vs-hot', 'call records could not be read this week', 0, ['call: (EB-6C)'])); }
   /* (c) inbox decision latency */
   try {
-    const rows = await eb7Scan(env, 'eb:decision:', 2000);
+    const decScan = await eb7Scan(env, 'eb:decision:', 2000, { budget: opts.budget });
+    const rows = decScan;
+    if (!decScan.complete) insights.push(eb7LabelInsight('decision-latency', 'Inbox decision latency could not be fully read this week (coverage incomplete) — not reported', 0, ['eb:decision: (EB-3) — FAIL-CLOSED on incomplete coverage (Pack EB-7-FIX-P0)']));
+    else {
     const samples = [];
     for (const d of rows) {
       const at = Date.parse(d.rec.at || '');
@@ -7368,9 +8025,10 @@ async function eb7Insights(env, opts) {
       if (isFinite(created) && created <= at) samples.push(Math.round((at - created) / 60000));
     }
     insights.push(eb7LabelInsight('decision-latency', 'Inbox decision latency — median ' + (samples.length ? eb7Median(samples) + ' min across ' + samples.length + ' resolvable decisions' : 'no resolvable decision/item pairs yet'), samples.length, ['eb:decision: (EB-3) vs item creation times']));
+    }
   } catch (e) { insights.push(eb7LabelInsight('decision-latency', 'decision records could not be read this week', 0, ['eb:decision: (EB-3)'])); }
   const rec = { week: wk.ww, generatedAt: new Date(nowMs).toISOString(), insights: insights };
-  if (!eb7Counted(env)) { try { await env.LEADS.put('eb:insight:' + wk.ww, JSON.stringify(rec)); } catch (e) {} }
+  if (!eb7Counted(env)) { try { await env.LEADS.put('eb:insight:' + wk.ww, JSON.stringify(rec)); await env.LEADS.put('eb:ptr:insight', JSON.stringify({ week: wk.ww, key: 'eb:insight:' + wk.ww, at: rec.generatedAt })); } catch (e) {} }
   return rec;
 }
 
@@ -7388,16 +8046,18 @@ async function eb7RadarCompute(env, opts) {
   opts = opts || {};
   const nowMs = typeof opts.now === 'number' ? opts.now : Date.now();
   const items = [];
+  let slaIncomplete = null; /* QC F4: SLA coverage state rides the record — a radar built on truncated evidence is marked, never silent */
   try {
     let prevSnap = null;
     try { prevSnap = await env.LEADS.get('eb:catsnap:last', { type: 'json' }); } catch (e) {}
     const wk = eb7IsoWeek(nowMs);
     const cur = await eb7CatalogSnapshot(env, wk.ww);
-    const delta = eb7CatalogDelta(cur, prevSnap);
+    const delta = cur ? eb7CatalogDelta(cur, prevSnap) : { drops: [] }; /* Pack EB-7-FIX-P0: stale catalog -> no price-drop items, never a fictional delta */
     for (const d of delta.drops) items.push({ kind: 'price-drop', mls: d.mls, from: d.from, to: d.to, ref: 'catalog:' + d.mls, at: new Date(nowMs).toISOString(), detail: 'Price drop vs the stored catalog snapshot (' + (prevSnap ? prevSnap.week : 'none') + ')' });
   } catch (e) {}
   try {
-    const sla = await eb7SlaLite(env, { now: nowMs });
+    const sla = await eb7SlaLite(env, { now: nowMs, budget: opts.budget });
+    if (sla && sla.ok === false) slaIncomplete = sla.incompleteStores || []; /* QC F4: fail-closed SLA — the radar record must carry it */
     for (const c of sla.clocks || []) if (c.state === 'breached' && c.tier === 'hot' && c.ageMin > 1440) items.push({ kind: 'breached-hot', leadId: c.leadId, name: c.name || '', ageMin: c.ageMin, ref: 'lead:' + c.leadId, at: new Date(nowMs).toISOString(), detail: 'HOT lead breached its SLA more than 24h ago with no first touch' });
   } catch (e) {}
   try {
@@ -7407,7 +8067,7 @@ async function eb7RadarCompute(env, opts) {
       if (rec && rec.status === 'mismatch') items.push({ kind: 'manifest-mismatch', date: dstr, gaps: rec.gaps, ref: 'eb:manifest:' + dstr, at: new Date(nowMs).toISOString(), detail: 'Receptionist manifest mismatch unresolved for ' + dstr });
     }
   } catch (e) {}
-  return { ok: true, date: eb4VanYmd(nowMs), generatedAt: new Date(nowMs).toISOString(), items: items, mlsAdapter: 'none — radar reads mergedCatalog() (the existing listings abstraction); a live MLS feed slots into that abstraction later (dormant)', omittedSignals: ['per-listing repeated chat/lead interest — no such counter exists on this worker, so the signal is omitted rather than approximated'] };
+  return { ok: true, date: eb4VanYmd(nowMs), generatedAt: new Date(nowMs).toISOString(), items: items, coverageIncomplete: !!slaIncomplete, incompleteStores: slaIncomplete || [], mlsAdapter: 'none — radar reads mergedCatalog() (the existing listings abstraction); a live MLS feed slots into that abstraction later (dormant)', omittedSignals: ['per-listing repeated chat/lead interest — no such counter exists on this worker, so the signal is omitted rather than approximated'] };
 }
 
 /* ---------- 9. Day-1 Launch Control ---------- */
@@ -7491,8 +8151,10 @@ async function eb7FlightSim(env, callRef) {
   /* promise replay (agent lines) vs promises actually created */
   const replayQuotes = eb3PromiseSentences(agent.join(' '));
   let actualPromises = [];
-  try { const rows = await eb7Scan(env, 'eb:promise:', 2000); actualPromises = rows.filter(function (r) { return r.rec.sourceRef === key; }).map(function (r) { return r.rec.quote || ''; }); } catch (e) {}
-  if (replayQuotes.length !== actualPromises.length) divergences.push({ kind: 'promises', replayCount: replayQuotes.length, actualCount: actualPromises.length, replayQuotes: replayQuotes, actualQuotes: actualPromises, detail: 'Promise-extraction replay disagrees with the promises actually created from this call' });
+  const fsPromiseCov = { complete: true, incompleteStores: [] };
+  try { const rows = await eb7Scan(env, 'eb:promise:', 2000, { cov: fsPromiseCov }); actualPromises = rows.filter(function (r) { return r.rec.sourceRef === key; }).map(function (r) { return r.rec.quote || ''; }); } catch (e) { fsPromiseCov.complete = false; }
+  if (!fsPromiseCov.complete) divergences.push({ kind: 'coverage-incomplete', detail: 'Promise store scan was incomplete (cap or read error) — the promise divergence check was SKIPPED rather than asserted on partial evidence (Pack EB-7-FIX-P0 fail-closed)' });
+  else if (replayQuotes.length !== actualPromises.length) divergences.push({ kind: 'promises', replayCount: replayQuotes.length, actualCount: actualPromises.length, replayQuotes: replayQuotes, actualQuotes: actualPromises, detail: 'Promise-extraction replay disagrees with the promises actually created from this call' });
   /* lint replay (agent lines) vs a stamp on the record */
   try {
     const lint = ebLint(agent.join('\n'), { postLicense: await prPostLicense(env), record: {} });
@@ -7527,18 +8189,21 @@ async function eb7SellerIntent(env, identityKey) {
   if (valuations) { score += Math.min(6, valuations * 3); reasons.push(valuations + ' home-valuation request(s) (+' + Math.min(6, valuations * 3) + ')'); }
   if (contacts) { score += Math.min(3, contacts); reasons.push(contacts + ' repeat contact record(s) (+' + Math.min(3, contacts) + ')'); }
   let viewings = 0;
+  let viewScanComplete = true;
   try {
-    const vrows = await eb7Scan(env, 'viewing:', 1000);
-    for (const v of vrows) { if (v.key.indexOf(':') !== v.key.lastIndexOf(':')) continue; const ks = eb7KeysOf(v.rec); if (ks.emails.indexOf(resolved.key) !== -1 || ks.phones.indexOf(resolved.key) !== -1) viewings++; }
-  } catch (e) {}
+    const vscan = await eb7Scan(env, 'viewing:', 1000, {});
+    viewScanComplete = vscan.complete;
+    for (const v of vscan) { if (v.key.indexOf(':') !== v.key.lastIndexOf(':')) continue; const ks = eb7KeysOf(v.rec); if (ks.emails.indexOf(resolved.key) !== -1 || ks.phones.indexOf(resolved.key) !== -1) viewings++; }
+  } catch (e) { viewScanComplete = false; }
   if (viewings) { score += Math.min(3, viewings * 2); reasons.push(viewings + ' viewing booking(s) (+' + Math.min(3, viewings * 2) + ')'); }
-  return { ok: true, key: resolved.key, score: Math.min(10, score), reasons: reasons, signals: { valuations: valuations, contacts: contacts, viewings: viewings } };
+  return { ok: true, key: resolved.key, score: Math.min(10, score), reasons: reasons, signals: { valuations: valuations, contacts: contacts, viewings: viewings }, coverage: { complete: viewScanComplete } };
 }
 async function eb7TimeRoi(env, windowDays) {
   const days = Math.max(1, Math.min(365, parseInt(windowDays, 10) || 30));
   const list = await eb4Decisions(env, days, {});
   let tasksDone = 0;
-  try { const rows = await eb7Scan(env, 'task:', 2000); for (const r of rows) if (r.rec.done) tasksDone++; } catch (e) {}
+  let taskScanComplete = true;
+  try { const tscan = await eb7Scan(env, 'task:', 2000, {}); taskScanComplete = tscan.complete; for (const r of tscan) if (r.rec.done) tasksDone++; } catch (e) { taskScanComplete = false; }
   /* decision latency samples: decision at vs its ref item's creation */
   const samples = [];
   for (const d of list.slice(0, 200)) {
@@ -7555,13 +8220,13 @@ async function eb7TimeRoi(env, windowDays) {
     const at = Date.parse(d.at || '');
     if (isFinite(created) && isFinite(at) && created <= at) samples.push(Math.round((at - created) / 60000));
   }
-  return { ok: true, windowDays: days, decisions: list.length, medianDecisionLatencyMin: eb7Median(samples), latencySamples: samples.length, tasksDone: tasksDone };
+  return { ok: true, windowDays: days, decisions: list.length, medianDecisionLatencyMin: eb7Median(samples), latencySamples: samples.length, tasksDone: tasksDone, coverage: { complete: taskScanComplete } };
 }
 
 /* ---------- Weekly / nightly hook ---------- */
 /* Nightly: the radar is computed and stored for the Vancouver day.
-   Sunday (Vancouver): the market read, the insights and the
-   retention report run ONCE per ISO week (marker eb:weekly:<ww>).
+   Weekly (per ISO week): the market read, the insights and the
+   retention report run ONCE per ISO week (marker eb:weekly:<ww>);
    The owner's manual intelligence/run POST may force the weekly
    parts out of band (documented there). Counted env: everything
    here skips whole — suite crons stay inert. Fail-open per part. */
@@ -7570,27 +8235,80 @@ async function eb7Nightly(env, opts) {
   if (eb7Counted(env)) return { skipped: 'counted-env' };
   const nowMs = typeof opts.now === 'number' ? opts.now : Date.now();
   const out = { radar: false, weekly: false };
+  /* Pack EB-7-FIX-P0 (verdict §5): the night's EB work is METERED —
+     one shared op budget ({left}, decremented inside eb7Scan per
+     list/read) rides through the radar, the weekly legs and the
+     retention scan; a leg that runs out of budget reports partial
+     and the retention leg leaves a resume cursor for the next run
+     instead of silently truncating. (The counted-env __kvLeft hard
+     guard above remains the suite-side equivalent.) */
+  const budget = { left: typeof opts.opBudget === 'number' ? opts.opBudget : 25000 };
+  const day = eb4VanYmd(nowMs);
+  const dayDigits = day.replace(/-/g, '');
+  /* Radar: PER-DAY completion marker — a re-fired chain or a manual
+     intelligence/run on the same Vancouver day does not recompute
+     (the old code recomputed on EVERY call). opts.force recomputes. */
   try {
-    const radar = await eb7RadarCompute(env, { now: nowMs });
-    await env.LEADS.put('eb:radar:' + radar.date.replace(/-/g, ''), JSON.stringify(radar));
-    out.radar = true;
+    const doneKey = 'eb:radar:done:' + dayDigits;
+    let done = null;
+    try { done = await env.LEADS.get(doneKey); } catch (e) {}
+    if (!done || opts.force) {
+      const radar = await eb7RadarCompute(env, { now: nowMs, budget: budget });
+      await env.LEADS.put('eb:radar:' + radar.date.replace(/-/g, ''), JSON.stringify(radar));
+      /* QC F4: a radar computed on incomplete SLA coverage is
+         stored MARKED partial and does NOT earn the per-day done
+         marker — a later tick the same day retries it. */
+      if (radar.coverageIncomplete) out.radar = 'coverage-incomplete';
+      else {
+        try { await env.LEADS.put(doneKey, JSON.stringify({ at: new Date(nowMs).toISOString(), forced: !!opts.force })); } catch (e) {}
+        out.radar = true;
+      }
+    } else out.radar = 'already-done';
   } catch (e) {}
+  /* Identity index reconcile (write-time index, nightly leg). */
+  try { out.identRebuild = await eb7IdentRebuild(env, { budget: budget }); } catch (e) {}
+  /* Weekly legs: EACH IN ITS OWN try/catch with its OWN completion
+     flag inside eb:weekly:done:<ww> — the old code shared one
+     try/catch and wrote the once-marker only on total success, so
+     one failing leg silently blocked the other two for the whole
+     week. CADENCE (QC F11, stated plainly): parts run on the FIRST
+     nightly tick of the ISO week and CATCH UP on any later day of
+     the SAME week while still pending; a week whose parts never
+     complete is not revisited after rollover. opts.forceWeekly
+     re-runs all parts. */
   try {
     const wk = eb7IsoWeek(nowMs);
     const isSunday = eb4VanParts(nowMs).weekday === 'Sun';
-    if (isSunday || opts.forceWeekly) {
-      const mk = 'eb:weekly:' + wk.ww;
-      let seen = null;
-      try { seen = await env.LEADS.get(mk); } catch (e) {}
-      if (!seen || opts.forceWeekly) {
-        await eb7MarketRead(env, { now: nowMs });
-        await eb7Insights(env, { now: nowMs });
-        await eb7RetentionReport(env, { now: nowMs });
-        try { await env.LEADS.put(mk, JSON.stringify({ at: new Date(nowMs).toISOString(), week: wk.ww, forced: !!opts.forceWeekly })); } catch (e) {}
+    const doneWeeklyKey = 'eb:weekly:done:' + wk.ww;
+    let doneRec = null;
+    try { doneRec = await env.LEADS.get(doneWeeklyKey, { type: 'json' }); } catch (e) {}
+    const parts = (doneRec && doneRec.parts) || {};
+    const pending = ['marketread', 'insights', 'retention'].filter(function (p) { return !parts[p]; });
+    if (pending.length || opts.forceWeekly) { /* parts run on the first nightly tick of the ISO week; any later day with parts still pending is the catch-up */
+      const runPart = async function (name, fn) {
+        try {
+          const out1 = await fn();
+          /* QC F5: a leg that RETURNS a partial record (retention
+             signals budget exhaustion via coverage.complete=false +
+             resumeFrom instead of throwing) is NOT complete — the
+             part stays pending so a later tick resumes it, instead
+             of the completion flag orphaning the resume cursor. */
+          if (out1 && (out1.complete === false || (out1.coverage && out1.coverage.complete === false) || out1.resumeFrom || (out1.skipped && out1.skipped !== 'counted-env'))) { out['weekly_' + name] = 'incomplete'; return; }
+          parts[name] = new Date(nowMs).toISOString();
+        }
+        catch (e) { out['weekly_' + name] = 'failed'; }
+      };
+      if (opts.forceWeekly || !parts.marketread) await runPart('marketread', async function () { return await eb7MarketRead(env, { now: nowMs, budget: budget }); });
+      if (opts.forceWeekly || !parts.insights) await runPart('insights', async function () { return await eb7Insights(env, { now: nowMs, budget: budget }); });
+      if (opts.forceWeekly || !parts.retention) await runPart('retention', async function () { return await eb7RetentionReport(env, { now: nowMs, budget: budget }); });
+      try { await env.LEADS.put(doneWeeklyKey, JSON.stringify({ at: new Date(nowMs).toISOString(), week: wk.ww, parts: parts, forced: !!opts.forceWeekly })); } catch (e) {}
+      if (parts.marketread && parts.insights && parts.retention) {
+        try { await env.LEADS.put('eb:weekly:' + wk.ww, JSON.stringify({ at: new Date(nowMs).toISOString(), week: wk.ww, forced: !!opts.forceWeekly, via: 'eb:weekly:done' })); } catch (e) {}
         out.weekly = true;
-      }
+      } else out.weekly = 'partial';
     }
   } catch (e) {}
+  out.budgetLeft = budget.left;
   return out;
 }
 
@@ -15260,9 +15978,9 @@ async function siteSpillManifest(env, family, bypass) {
 }
 async function siteKvPut(env, key, value, opts) {
   const fam = siteSpillFamilyOf(key);
-  if (!fam) { await env.LEADS.put(key, value, opts); return; }
+  if (!fam) { await env.LEADS.put(key, value, opts); await eb7IdentIndexAfterPut(env, key, value); return; }
   const cfg = await siteSpillCfg(env);
-  if (!cfg) { await env.LEADS.put(key, value, opts); return; }
+  if (!cfg) { await env.LEADS.put(key, value, opts); await eb7IdentIndexAfterPut(env, key, value); return; }
   let kvErr = null;
   try { await env.LEADS.put(key, value, opts); } catch (e) { kvErr = e; }
   if (!kvErr) {
@@ -15272,12 +15990,14 @@ async function siteKvPut(env, key, value, opts) {
        no envelope exists — the healthy path creates no R2 objects. */
     try { await siteSpillCall(env, { op: 'mark', key: key, family: fam.family, id: fam.id }, 4000); } catch (e) {}
     const st = siteSpillState(env); if (st) st.hot.delete(key);
+    await eb7IdentIndexAfterPut(env, key, value);
     return;
   }
   const expMs = (opts && opts.expirationTtl) ? Date.now() + Number(opts.expirationTtl) * 1000 : null;
   const res = await siteSpillCall(env, { op: 'put', key: key, family: fam.family, id: fam.id, value: String(value), expMs: expMs, baseHash: (opts && opts.baseHash) || null }, 10000);
   if (res && typeof res.seq === 'number') {
     const st2 = siteSpillState(env); if (st2) st2.hot.add(key);
+    await eb7IdentIndexAfterPut(env, key, value);
     return;
   }
   throw kvErr; // bridge down too: the write fails exactly as it does today
@@ -28708,27 +29428,12 @@ async function handleRequest(request, env, ctx) {
         try { d = await request.json(); } catch (e) {}
         d = d || {};
         if (request.method === 'DELETE') {
-          // Delete the account + everything the account owns. Leads, viewings
-          // and newsletter records stay: they are the business's own records.
-          // NOTE: user-owned keys use the raw email, but uact:/tasks are keyed
-          // by the NORMALIZED email — cascade with targetN for those.
-          // Sessions are purged FIRST (a live session could recreate saved
-          // data mid-cascade) and again at the end; the user record goes last.
-          const targetN = normEmail(target);
-          await purgeUserSessions(env, target);
-          await env.LEADS.delete('usaved:' + target);
-          await env.LEADS.delete('usavep:' + target);
-          await env.LEADS.delete('usearch:' + target);
-          await env.LEADS.delete('urecent:' + target);
-          await env.LEADS.delete('uvw:' + target); // the cycle-27 viewing index must not resurrect for a future re-registration
-          await siteKvDelete(env, 'uact:' + targetN);
-          for (const tt2 of await allTasks(env)) {
-            if (tt2 && tt2.email === targetN) await siteKvDelete(env, 'task:' + tt2.id);
-          }
-          await siteKvDelete(env, 'user:' + target);
-          await idxRemove(env, 'users', target);
-          await purgeUserSessions(env, target);
-          await acadAuditPut(env, JSON.stringify({ action: 'user_delete', target: target, ip: ip, at: new Date().toISOString() }));
+          // Pack EB-7-FIX-P0: the cascade body now lives in
+          // eb7UserCascadeDelete (EB-7 privacy section) so the
+          // privacy engine's execute-delete reuses EXACTLY these
+          // steps in this order with this audit record — one
+          // implementation, two callers, no drift.
+          await eb7UserCascadeDelete(env, target, ip);
           return json({ ok: true }, 200, origin);
         }
         if (d.action === 'ban') {
@@ -31248,7 +31953,15 @@ async function handleRequest(request, env, ctx) {
         const wkQ = String(url.searchParams.get('week') || '').replace(/[^0-9]/g, '');
         try {
           if (/^\d{6}$/.test(wkQ)) rec = await env.LEADS.get('eb:marketread:' + wkQ, { type: 'json' });
-          else { const rows = await eb7Scan(env, 'eb:marketread:', 60); rows.sort(function (a, b) { return String(a.key).localeCompare(String(b.key)); }); if (rows.length) rec = rows[rows.length - 1].rec; }
+          else {
+            /* Pack EB-7-FIX-P0: "latest" resolves through the
+               write-time pointer, with a bounded step-back over
+               recent week keys — never a capped prefix scan (the
+               old eb7Scan(..., 60) form could only ever see the
+               OLDEST 60 weeks and silently missed the newest). */
+            try { const p = await env.LEADS.get('eb:ptr:marketread', { type: 'json' }); if (p && p.key) rec = await env.LEADS.get(p.key, { type: 'json' }); } catch (e) {}
+            for (let i = 0; i < 8 && !rec; i++) { const ww = eb7IsoWeek(Date.now() - i * 7 * 86400000).ww; try { rec = await env.LEADS.get('eb:marketread:' + ww, { type: 'json' }); } catch (e) {} }
+          }
         } catch (e) {}
         return json({ ok: true, marketread: rec }, 200, origin);
       }
@@ -31259,7 +31972,12 @@ async function handleRequest(request, env, ctx) {
       }
       if (path === '/api/admin/eb/insights' && request.method === 'GET') {
         let rec = null;
-        try { const rows = await eb7Scan(env, 'eb:insight:', 60); rows.sort(function (a, b) { return String(a.key).localeCompare(String(b.key)); }); if (rows.length) rec = rows[rows.length - 1].rec; } catch (e) {}
+        try {
+          /* Pack EB-7-FIX-P0: pointer + bounded step-back (see the
+             marketread route above) — no capped prefix scan. */
+          try { const p = await env.LEADS.get('eb:ptr:insight', { type: 'json' }); if (p && p.key) rec = await env.LEADS.get(p.key, { type: 'json' }); } catch (e) {}
+          for (let i = 0; i < 8 && !rec; i++) { const ww = eb7IsoWeek(Date.now() - i * 7 * 86400000).ww; try { rec = await env.LEADS.get('eb:insight:' + ww, { type: 'json' }); } catch (e) {} }
+        } catch (e) {}
         return json({ ok: true, insights: rec }, 200, origin);
       }
       if (path === '/api/admin/eb/radar' && request.method === 'GET') {
@@ -31289,10 +32007,15 @@ async function handleRequest(request, env, ctx) {
         if (['export', 'delete'].indexOf(d.type) === -1) return json({ ok: false, error: 'validation', detail: 'type must be export|delete' }, 400, origin);
         const normKey = eb7NormKeyOf(String(d.key || ''));
         if (!normKey) return json({ ok: false, error: 'validation', detail: 'key must be an email or phone' }, 400, origin);
+        /* Pack EB-7-FIX-P0: the business's own numbers can never be
+           a privacy subject — a paste error here would aim the
+           engine at the business line itself. */
+        if ((await eb7BusinessPhones(env)).has(normKey)) return json({ ok: false, error: 'validation', detail: 'key is a business number, not a person' }, 400, origin);
         if (eb7Counted(env)) return json({ ok: true, skipped: 'counted-env' }, 200, origin);
         const pid = 'pv_' + Date.now().toString(36) + '-' + randHex(6);
         const rec = { id: pid, type: d.type, key: normKey, state: 'recorded', at: new Date().toISOString(), history: [{ at: new Date().toISOString(), action: 'recorded' }] };
         await env.LEADS.put('eb:privacy:' + pid, JSON.stringify(rec));
+        try { await eb3Decision(env, 'privacy:' + pid, 'privacy', 'create', { outcome: 'recorded', type: d.type }); } catch (e) {} /* Pack EB-7-FIX-P0: create is audited like every other privacy transition (type + outcome only — the key itself never enters the ledger) */
         return json({ ok: true, request: rec }, 200, origin);
       }
       if (path === '/api/admin/eb/privacy/act' && request.method === 'POST') {
@@ -31304,13 +32027,25 @@ async function handleRequest(request, env, ctx) {
       if (path === '/api/admin/eb/privacy' && request.method === 'GET') {
         const pid = String(url.searchParams.get('id') || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
         if (!pid) {
-          const rows = await eb7Scan(env, 'eb:privacy:', 200);
-          const list = rows.filter(function (r) { return r.key.indexOf('.export') === -1; }).map(function (r) { return r.rec; });
+          /* Pack EB-7-FIX-P0: the list is built from a KEYS-ONLY
+             listing and fetches only request records — the old form
+             scan-fetched and JSON-parsed every .export blob (the
+             largest records in the store) merely to filter them
+             out, over a capped scan that could hide the newest
+             requests. Completeness rides the response. */
+          let listResult = { keys: [], complete: false };
+          try { listResult = await listAllKeysC(env, 'eb:privacy:', 5000); } catch (e) {}
+          const names = (listResult.keys || []).map(function (k) { return String((k && k.name) || k); }).filter(function (n) { return n.indexOf('.export') === -1; });
+          const list = [];
+          for (let i = 0; i < names.length; i += 20) {
+            const batch = await Promise.all(names.slice(i, i + 20).map(function (n) { return env.LEADS.get(n, { type: 'json' }).catch(function () { return null; }); }));
+            for (const r of batch) if (r) list.push(r);
+          }
           list.sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); });
-          return json({ ok: true, requests: list }, 200, origin);
+          return json({ ok: true, requests: list, coverage: { complete: !!listResult.complete } }, 200, origin);
         }
         let rec = null, hasExport = false;
-        try { rec = await env.LEADS.get('eb:privacy:' + pid, { type: 'json' }); hasExport = !!(await env.LEADS.get('eb:privacy:' + pid + '.export')); } catch (e) {}
+        try { rec = await env.LEADS.get('eb:privacy:' + pid, { type: 'json' }); hasExport = !!(rec && rec.hasExport); } catch (e) {}
         if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
         return json({ ok: true, request: rec, hasExport: hasExport }, 200, origin);
       }
@@ -32457,6 +33192,13 @@ export default {
       try { await siteSpillDrip(env); } catch (e) { console.error(e); }
     })()); return; }
     ctx.waitUntil((async function () {
+      /* Pack EB-7-FIX-P0 (verdict §5): the nightly heartbeat is
+         written FIRST, before any chain work — the old chain wrote
+         it last, after the heaviest steps, so a chain that died
+         mid-way was indistinguishable from a chain that never ran,
+         and the staleness watchdog could not tell a dead night from
+         a slow one. (The trailing tick write was removed.) */
+      try { await ebTickWrite(env, cronStr); } catch (e) { console.error(e); }
       if (heavyOk) {
         await runFullBackup(env, 'cron').catch(async function (e) { try { console.error(e); const bl = (await env.LEADS.get('backup:log', { type: 'json' })) || []; const fe = { at: new Date().toISOString(), day: vancouverDay(), ok: false, via: 'cron-catch', error: String((e && e.message) || e).slice(0, 160) }; const nb = bl[0]; if (!(nb && nb.day === fe.day && nb.ok === false && nb.error === fe.error && nb.via === 'cron-catch')) { bl.unshift(fe); await env.LEADS.put('backup:log', JSON.stringify(bl.slice(0, 40))); } } catch (e2) {} }); // Pack AdvisorKvFix (§3): failure entry write-on-change, same rule as runFullBackup // a rejected backup must still leave a failure entry the freshness alarm can see (cycle 30, Claude M7)
       }
@@ -32497,10 +33239,9 @@ export default {
          since the eb:promwm watermark for agent-side commitments. */
       try { await eb3PromiseScan(env); } catch (e) { console.error(e); }
       try { await eb5Nightly(env); } catch (e) { console.error(e); } /* Pack EB-5: nightly QA run (golden + planted + invariants + provenance + fairness; counted-env skips whole inside) */
-      try { await eb7Nightly(env); } catch (e) { console.error(e); } /* Pack EB-7: nightly radar + Sunday weekly (market read / insights / retention; counted-env skips whole inside) */
+      try { await eb7Nightly(env); } catch (e) { console.error(e); } /* Pack EB-7: nightly radar + weekly (market read / insights / retention; counted-env skips whole inside) */
       try { await eb8Nightly(env); } catch (e) { console.error(e); } /* Pack EB-8: weekly IT report + security audit, chaos/restore drills, red-team round, integrity sweep, runbook replay, health snapshot (cadence markers inside; site scope only) */
       try { await ebDigestMaybeWeekly(env); } catch (e) { console.error(e); } /* Pack BRAIN-MIGRATION-M5: weekly owner digest — the Vancouver-Monday gate + week marker live inside ebDigestMaybeWeekly, so this line is a no-op on other nights (and under a counted env); fail-open like every step in this chain */
-      try { await ebTickWrite(env, cronStr); } catch (e) { console.error(e); }
     })());
   }
 };
