@@ -7112,30 +7112,136 @@ async function eb7CollectRefsC(env, normKey, opts) {
      clusters view) keeps the inherited email-merge semantics
      byte-for-byte. A "split email" is an email carried by two or
      more anchors at least one pair of which is DIVERGENT: both
-     carry a given name, the given names differ, both carry at
-     least one phone, and the phone sets are disjoint. Anything
-     less (same given name, a shared phone, a missing name or
-     phone on either side) is NOT provably two people and merges
+     carry at least one phone, the phone sets are disjoint, and
+     the names are PROVABLY different — provable given names
+     differ, or (Pack EB-7-R1-FULLNAME-SPLIT) the full names are
+     provably different under the normalisation documented at
+     the eb7r1NameProfile block below. Anything less (same or
+     unprovable names, a shared phone, a missing name or phone
+     on either side) is NOT provably two people and merges
      exactly as before — no behaviour change for the one-person
      control case. */
   const splitMode = !!(opts && opts.privacySplit);
   const splitEmails = new Set();
   let splitAmbiguous = false;
-  const eb7r1Given = function (rec) {
-    if (!rec || typeof rec !== 'object') return '';
-    const fn = String(rec.firstName || '').trim().toLowerCase();
-    if (fn) return fn;
+  /* Pack EB-7-R1-FULLNAME-SPLIT (owner ruling 2026-11-30, option
+     «ب», follow-up widening of EB-7-R1-EMAIL-IDENTITY): the
+     divergence test compares FULL names, not only given names.
+     R-1 split only when the GIVEN names differed, so two people
+     with the same given name but different full names ("Ana
+     Ahmadi" vs "Ana Rahimi") sharing an inbox still merged; the
+     ruling counts different full names as different names, so
+     that shape is divergent too. The test stays conservative —
+     an anchor pair is divergent only on PROOF of two people:
+     both anchors carry at least one phone, the phone sets are
+     disjoint, AND the name tests below fire:
+       (a) GIVEN names: both sides carry a PROVABLE given name
+           and they differ. A provable given name is a normalised
+           first token of length >= 2; a single letter is an
+           INITIAL, not a name ("A." proves nothing about "Ana"),
+           so an initials-only given name can never fire this
+           test — R-1 fired it on the raw token, initials
+           included; that false-split shape is closed here.
+       (b) FULL names: both sides carry at least one FULL
+           (non-initial, length >= 2) name token, and the
+           full-token multisets are provably different — neither
+           is a sub-multiset of the other.
+     SUBSET GUARD (applies to BOTH tests): when the full-token
+     multisets are subset-related — one contains the other,
+     including equality, or either side has NO full token at
+     all — the name difference is explainable as two recordings
+     of ONE name (tokens added or dropped, surname-first order,
+     an honorific in the first-token seat), so test (b) cannot
+     fire and test (a) cannot fire either; the one exception is
+     both sides carrying NO full token (initials-only name
+     fields), where differing provable firstName values are
+     themselves the proof. The guard is what keeps "Dr Ana
+     Ahmadi" from splitting away from "Ana Ahmadi" through the
+     given-name seat, and "Ahmadi, Ana" from splitting away
+     from "Ana Ahmadi".
+     NAME SOURCE: the full name is the first non-empty of
+     name / fullName / displayName / contactName; failing that,
+     firstName + lastName composed; failing that, firstName or
+     lastName alone. The given name is firstName when present,
+     else the full name's first token (the R-1 precedence).
+     NORMALISATION (applied to every name string before any
+     comparison): case-fold (toLowerCase); diacritic marks are
+     folded away (NFD decomposition with combining marks
+     removed — "José" and "Jose" are the same name); every
+     character that
+     is not a Unicode letter, digit or whitespace is REMOVED
+     (periods, commas and apostrophes vanish — "A." -> "a",
+     "O'Brien" -> "obrien", "Ahmadi," -> "ahmadi"; hyphens join
+     — "Mary-Jane" -> "maryjane"); whitespace runs collapse by
+     tokenisation; token ORDER is ignored (multiset compare —
+     "Ahmadi, Ana" and "Ana Ahmadi" are the same name).
+     SHAPES THAT STILL MERGE (unprovable — fail-safe toward NOT
+     splitting, exactly as R-1 merged everything it could not
+     prove): subset-related full names of every kind — identical
+     multisets in any token order ("Ahmadi, Ana" is "Ana
+     Ahmadi" stored surname-first, not a second person), a
+     single-token name
+     against a fuller name that contains it ("Ana" vs "Ana
+     Ahmadi" — sub-multiset); initials-only variants ("A.
+     Ahmadi" vs "Ana Ahmadi", "A. R." vs "Ana Rahimi"); a name
+     that only ADDS tokens to the other (middle names, a second
+     surname — "Ana Ahmadi" vs "Ana Ahmadi Rahimi", "Ana M.
+     Ahmadi" vs "Ana Ahmadi": the initial drops out of the full
+     tokens and the rest is a sub-multiset); case / punctuation
+     / whitespace / token-order-only differences; any shared
+     phone; a missing phone on either side. Shapes that split
+     under (b) although the given names match: different full
+     surnames ("Ana Ahmadi" vs "Ana Rahimi", incl. the
+     surname-only form — lastName "Ahmadi" vs "Rahimi"), and
+     initial-given forms whose SURNAMES differ in full ("A.
+     Ahmadi" vs "A. Rahimi" — the surnames are genuinely
+     different names, not variants of one name). */
+  const eb7r1Tokens = function (s) {
+    return String(s || '').toLowerCase().normalize('NFD').replace(/\p{M}/gu, '').replace(/[^\p{L}\p{N}\s]/gu, '').split(/\s+/).filter(function (t) { return !!t; });
+  };
+  const eb7r1NameProfile = function (rec) {
+    const prof = { given: '', givenOk: false, full: [] };
+    if (!rec || typeof rec !== 'object') return prof;
+    let fullRaw = '';
     for (const f of ['name', 'fullName', 'displayName', 'contactName']) {
-      const v = String(rec[f] || '').trim().toLowerCase();
-      if (v) return v.split(/\s+/)[0];
+      const v = String(rec[f] || '').trim();
+      if (v) { fullRaw = v; break; }
     }
-    return '';
+    if (!fullRaw) {
+      const fn = String(rec.firstName || '').trim(), ln = String(rec.lastName || '').trim();
+      fullRaw = (fn && ln) ? (fn + ' ' + ln) : (fn || ln);
+    }
+    const toks = eb7r1Tokens(fullRaw);
+    prof.full = toks.filter(function (t) { return t.length >= 2; });
+    const gToks = eb7r1Tokens(String(rec.firstName || ''));
+    prof.given = gToks.length ? gToks[0] : (toks.length ? toks[0] : '');
+    prof.givenOk = prof.given.length >= 2;
+    return prof;
+  };
+  const eb7r1SubMultiset = function (small, big) {
+    const rest = big.slice();
+    for (const t of small) { const i = rest.indexOf(t); if (i === -1) return false; rest.splice(i, 1); }
+    return true;
   };
   const eb7r1Divergent = function (a, b) {
-    const ga = eb7r1Given(a.rec), gb = eb7r1Given(b.rec);
-    if (!ga || !gb || ga === gb) return false;
     if (!a.keys.phones.length || !b.keys.phones.length) return false;
-    return !a.keys.phones.some(function (p) { return b.keys.phones.indexOf(p) !== -1; });
+    if (a.keys.phones.some(function (p) { return b.keys.phones.indexOf(p) !== -1; })) return false;
+    const pa = eb7r1NameProfile(a.rec), pb = eb7r1NameProfile(b.rec);
+    /* Subset-related full names (either contains the other, or
+       either side has no full token) are explainable as two
+       recordings of one name: test (b) is then unprovable, and
+       test (a) is untrustworthy (the differing "given name" may
+       be an added token, an honorific, or a surname stored
+       first). */
+    const subsetRelated = !pa.full.length || !pb.full.length || eb7r1SubMultiset(pa.full, pb.full) || eb7r1SubMultiset(pb.full, pa.full);
+    if (pa.givenOk && pb.givenOk && pa.given !== pb.given) {
+      if (!subsetRelated) return true;
+      /* Both name fields initials-only (no full token either
+         side): the provable firstName values are the proof. */
+      if (!pa.full.length && !pb.full.length) return true;
+      return false;
+    }
+    return !subsetRelated;
   };
   if (splitMode) {
     const anchorRows0 = census.rows.filter(function (r) { return r.ref.indexOf('lead:') === 0 || r.ref.indexOf('user:') === 0; });
