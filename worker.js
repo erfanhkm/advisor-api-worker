@@ -116,7 +116,7 @@ const MSTATUSES = ['new', 'contacted', 'dismissed'];
 // an address that can carry markup or break out of an attribute has no
 // business being stored and rendered in the portal later.
 const EMAIL_RE = /^[^\s@<>"'`?&#%]+@[^\s@<>"'`?&#%]+\.[^\s@<>"'`?&#%]+$/; // Pack PMV1 (PM P10): ? & % # are now excluded too — jane@x.com?subject=… passed the old class and became a mailto: header-injection vector; intake routes also cap email length
-const CFG_KEYS = ['gcal', 'google', 'ingest', 'service', 'calls', 'platform', 'brain', 'apppush', 'push', 'stripe', 'mail', 'video', 'b2', 'tutor', 'media', 'ebrain', 'ebrain-backup']; // Pack EB-RW1 (2026-11-15): 'ebrain' + 'ebrain-backup' added — the Executive Brain's OWN provider configs {groqKey?, groqModel?, geminiKey?, geminiModel?, failoverToBackup?} (primary pool) and {groqKey?, groqModel?, geminiKey?, geminiModel?} (dedicated backup pool), written only via the admin-config path by the owner at deploy time; values are never returned or logged (the existence-probe posture of every cfg: key). // Pack SystemListingMedia (2026-11-12): 'media' added — cfg:media holds {elevenLabsNarration?, estCreditsPerVideo?} for the listing tour narration gate (Academy ElevenLabs pool; default OFF; read only via the whitelisted /api/admin/media/status route, never returned whole) // Pack Tutor (2026-11-11): 'tutor' added — cfg:tutor holds {providers:[{kind:'groq'|'gemini'|'workers-ai', model, apiKey?}], perStudentDaily?, globalDaily?, provisionedAt} for the Academy Learning Assistant's OWN free-provider chain — completely separate from the site Brain (its keys/budgets live in the ai-chat worker; nothing is shared); written ONLY via the one-shot session-gated /api/admin/academy/tutor-provision route (409 once set unless replace:true; values never returned or logged), the cfg:mail posture. Pack AcademyB2Video (2026-11-10): 'b2' added — cfg:b2 holds {keyId, appKey, bucket, endpoint, provisionedAt} for the Academy Backblaze B2 store; written ONLY via the one-shot bearer-carried /api/admin/academy/b2-provision route (refuses a part once set, never returned or logged), the cfg:stripe posture. Pack AcademyR2Video (2026-11-10): 'video' added — cfg:video holds {tokenSecret} for the Academy signed-HLS video tokens; written ONLY via the one-shot /api/admin/academy/video-provision route (refuses once set, never returned or logged), the cfg:brain posture. Pack MailSend (2026-11-10): 'mail' added — cfg:mail holds {provider:'resend', apiKey} for EH Realty's OWN Resend key (scoped to the ehrealtybc.com domain only; senders per the 2026-11-11 split: news@ehrealtybc.com default, academy@ehrealtybc.com for Academy mail; the retired hello@ identity must never be used); written ONLY via the one-shot /api/admin/mail/provision route (refuses once set, never returned or logged), the cfg:stripe posture verbatim. Pack AcademyStripe (2026-11-10): 'stripe' added — cfg:stripe holds {webhookSecret} for the Academy Stripe webhook; written ONLY via the one-shot /api/admin/academy/stripe-provision route (refuses once set, never returned or logged), exactly the cfg:brain posture. Pack PMV1: 'push' added — the VAPID pair moved out of cfg:platform into its own cfg:push document (PM P13); listed so the config GET existence probe recognises it (nothing writes cfg:push through the config route — puEnsurePushKeys owns it) // admin-writable cfg: keys — config POST validates against it, config GET probes only these ('platform' added 2026-11-01: holds {postLicense} — the single built-but-gated activation flag; see files/post-licensing-activation.md; 'brain' added 2026-11-01 for the portal brain: {secret?, dailyCap?, providers?} — the secret is only ever written via the admin-config path or the one-shot brain provision route, never logged or returned; 'apppush' added 2026-11-02 for the native-app push send credentials {fcmServerKey?, apns?...} — the send side reads it on plug-in day; nothing sends while it is absent)
+const CFG_KEYS = ['gcal', 'google', 'ingest', 'service', 'calls', 'platform', 'brain', 'apppush', 'push', 'stripe', 'mail', 'video', 'b2', 'r2', 'tutor', 'media', 'ebrain', 'ebrain-backup']; // Pack EB-RW1 (2026-11-15): 'ebrain' + 'ebrain-backup' added — the Executive Brain's OWN provider configs {groqKey?, groqModel?, geminiKey?, geminiModel?, failoverToBackup?} (primary pool) and {groqKey?, groqModel?, geminiKey?, geminiModel?} (dedicated backup pool), written only via the admin-config path by the owner at deploy time; values are never returned or logged (the existence-probe posture of every cfg: key). // Pack SystemListingMedia (2026-11-12): 'media' added — cfg:media holds {elevenLabsNarration?, estCreditsPerVideo?} for the listing tour narration gate (Academy ElevenLabs pool; default OFF; read only via the whitelisted /api/admin/media/status route, never returned whole) // Pack Tutor (2026-11-11): 'tutor' added — cfg:tutor holds {providers:[{kind:'groq'|'gemini'|'workers-ai', model, apiKey?}], perStudentDaily?, globalDaily?, provisionedAt} for the Academy Learning Assistant's OWN free-provider chain — completely separate from the site Brain (its keys/budgets live in the ai-chat worker; nothing is shared); written ONLY via the one-shot session-gated /api/admin/academy/tutor-provision route (409 once set unless replace:true; values never returned or logged), the cfg:mail posture. Pack AcademyB2Video (2026-11-10): 'b2' added — cfg:b2 holds {keyId, appKey, bucket, endpoint, provisionedAt} for the Academy Backblaze B2 store; written ONLY via the one-shot bearer-carried /api/admin/academy/b2-provision route (refuses a part once set, never returned or logged), the cfg:stripe posture. Pack AcademyR2Video (2026-11-10): 'video' added — cfg:video holds {tokenSecret} for the Academy signed-HLS video tokens; written ONLY via the one-shot /api/admin/academy/video-provision route (refuses once set, never returned or logged), the cfg:brain posture. Pack MailSend (2026-11-10): 'mail' added — cfg:mail holds {provider:'resend', apiKey} for EH Realty's OWN Resend key (scoped to the ehrealtybc.com domain only; senders per the 2026-11-11 split: news@ehrealtybc.com default, academy@ehrealtybc.com for Academy mail; the retired hello@ identity must never be used); written ONLY via the one-shot /api/admin/mail/provision route (refuses once set, never returned or logged), the cfg:stripe posture verbatim. Pack AcademyStripe (2026-11-10): 'stripe' added — cfg:stripe holds {webhookSecret} for the Academy Stripe webhook; written ONLY via the one-shot /api/admin/academy/stripe-provision route (refuses once set, never returned or logged), exactly the cfg:brain posture. Pack PMV1: 'push' added — the VAPID pair moved out of cfg:platform into its own cfg:push document (PM P13); listed so the config GET existence probe recognises it (nothing writes cfg:push through the config route — puEnsurePushKeys owns it) // admin-writable cfg: keys — config POST validates against it, config GET probes only these ('platform' added 2026-11-01: holds {postLicense} — the single built-but-gated activation flag; see files/post-licensing-activation.md; 'brain' added 2026-11-01 for the portal brain: {secret?, dailyCap?, providers?} — the secret is only ever written via the admin-config path or the one-shot brain provision route, never logged or returned; 'apppush' added 2026-11-02 for the native-app push send credentials {fcmServerKey?, apns?...} — the send side reads it on plug-in day; nothing sends while it is absent) Pack EB-8-R2-READLEG (2026-11-30): 'r2' added — cfg:r2 holds {keyId, appKey, bucket, endpoint, accountId, region, provisionedAt} for the Academy personal-account R2 store (the S3 read leg); written ONLY via the one-shot /api/admin/academy/r2-provision route (refuses a part once set, never returned or logged), the cfg:b2 posture.
 const TOKEN_TTL = 86400; // 24h
 const TS_HOSTS = ['real-estate-platform-0aei.onrender.com', 'ehrealtybc.com', 'www.ehrealtybc.com', 'muse.ai'];
 
@@ -242,6 +242,8 @@ const GEN_BUMP_EXEMPT = [
   ['POST', '/api/admin/academy/stripe-provision'],
   ['POST', '/api/admin/academy/stripe-clear'],
   ['POST', '/api/admin/academy/b2-clear'],
+  ['POST', '/api/admin/academy/r2-provision'],
+  ['POST', '/api/admin/academy/r2-clear'],
   ['POST', '/api/admin/academy/purge-student'],
   ['POST', '/api/internal/academy/student-delete'],
   ['POST', '/api/admin/academy/video-provision'],
@@ -1232,6 +1234,17 @@ async function scopedAuthed(request, env, path, method) {
     (method === 'PUT' && path === '/api/admin/academy/b2-object') ||
     (method === 'GET' && path === '/api/admin/academy/b2-object') ||
     (method === 'GET' && path === '/api/admin/academy/b2-list') ||
+    // Pack EB-8-R2-READLEG (2026-11-30): the R2-S3 trio joins the
+    // SERVICE set with the B2 posture — the booleans-only status,
+    // the one-shot provision (the route itself refuses a part
+    // once set, values never echoed) and the confirm-gated clear.
+    // (The B2 trio's own provision/clear are absent from this set
+    // in the base — a pre-existing inconsistency in that pack,
+    // left untouched here; the R2 routes deliver the documented
+    // pattern, and the portal flow uses the owner session anyway.)
+    (method === 'GET' && path === '/api/admin/academy/r2-status') ||
+    (method === 'POST' && path === '/api/admin/academy/r2-provision') ||
+    (method === 'POST' && path === '/api/admin/academy/r2-clear') ||
     // Pack R2VideoServe (2026-11-12): the R2 transfer pair + list
     // join the SERVICE set with the B2 posture — the migration
     // driver moves the packaged HLS set from local disk into the
@@ -15571,6 +15584,115 @@ async function academyB2List(env, prefix, maxKeys) {
   return { keys: keys, count: keys.length, bytes: bytes, truncated: /<IsTruncated>true<\/IsTruncated>/.test(xml) };
 }
 
+/* ---- Academy media store: personal-account R2 over S3 (Pack
+   EB-8-R2-READLEG, 2026-11-30) ----
+   The 17 newest lesson packages (the post-Phase-B sets) live in an
+   R2 bucket in the PERSONAL Cloudflare account (owner exception
+   to the platform identity law, 2026-11-30). R2 bindings are
+   account-local and the academy worker runs on the business
+   account, so the binding leg below can never reach that bucket;
+   this store reaches it over the S3 API instead, mirroring the B2
+   store above it. Credentials live ONLY in KV cfg:r2 {keyId,
+   appKey, bucket, endpoint, accountId, region, provisionedAt} —
+   written via the one-shot provision route (POST
+   /api/admin/academy/r2-provision, the b2-provision clone);
+   values are never echoed, logged or returned; r2-status is
+   booleans only. keyId is the R2 Access Key ID and appKey the
+   Secret Access Key — the same field names as cfg:b2, so
+   academyB2Sign is reused unchanged (the worker's read leg should
+   be provisioned with a READ-ONLY token; the store never writes).
+   LOAD-BEARING DIFFERENCE from academyB2Request: the SigV4
+   region is 'auto', stamped into cfg:r2 by the provision route
+   and read from the record — NEVER derived from the endpoint
+   host. academyB2Request derives its region as
+   host.split('.')[1], which for
+   '<account-id>.r2.cloudflarestorage.com' yields 'r2', and R2
+   rejects every credential scope whose region is not 'auto'.
+   Range travels sent-but-unsigned, the B2RangeSignFix posture.
+   The surface mirrors the B2 store exactly: academyR2S3Get →
+   {body, size, text()} | null; academyR2S3Head → {size} | null —
+   and both swallow every failure into null, so the read layer
+   below falls through to the next store on any S3-side error. */
+const ACADEMY_R2_BUCKET = 'eh-realty-academy-videos';
+const ACADEMY_R2_ACCOUNT_ID = '216209568308b78b6b59c701b4da03f1';
+const ACADEMY_R2_ENDPOINT = ACADEMY_R2_ACCOUNT_ID + '.r2.cloudflarestorage.com';
+const ACADEMY_R2_REGION = 'auto';
+async function academyR2Cfg(env) { try { return await env.LEADS.get('cfg:r2', { type: 'json' }); } catch (e) { return null; } }
+function academyR2Ready(cfg) { return !!(cfg && typeof cfg.keyId === 'string' && cfg.keyId && typeof cfg.appKey === 'string' && cfg.appKey); }
+async function academyR2Request(env, method, key, opts) {
+  // One signed R2 S3 call — academyB2Request's twin with the
+  // region taken from the cfg record's stamp ('auto'; see the
+  // header). Returns the raw fetch Response; callers own the
+  // status interpretation. Throws only when cfg:r2 is not
+  // provisioned.
+  const o = opts || {};
+  const cfg = await academyR2Cfg(env);
+  if (!academyR2Ready(cfg)) throw new Error('r2_not_configured');
+  const bucket = String(cfg.bucket || ACADEMY_R2_BUCKET);
+  const host = String(cfg.endpoint || ACADEMY_R2_ENDPOINT);
+  const region = String(cfg.region || ACADEMY_R2_REGION);
+  const path = '/' + bucket + (key ? '/' + key : '');
+  const body = o.body || null;
+  const payloadHash = o.payloadHash || (body ? await academyB2Sha256HexBytes(body) : await academyB2Sha256HexBytes(new Uint8Array(0)));
+  const dates = academyB2AmzDates(Date.now());
+  const signedHeaders = { 'host': host, 'x-amz-content-sha256': payloadHash, 'x-amz-date': dates.amz };
+  if (body && o.contentType) signedHeaders['content-type'] = o.contentType;
+  // Range is NEVER signed (the B2RangeSignFix posture, carried
+  // over verbatim): it is re-set on the fetch init below only.
+  const signed = await academyB2Sign(cfg, { method: method, host: host, region: region, path: path, query: o.query || [], signedHeaders: signedHeaders, payloadHash: payloadHash, nowMs: Date.now() });
+  const init = { method: method, headers: signed.headers };
+  if (body) init.body = body;
+  if (o.rangeHeader) init.headers['Range'] = o.rangeHeader;
+  return await fetch(signed.url, init);
+}
+async function academyR2S3Get(env, key, range) {
+  // academyB2Get's twin: range = {offset, length} → the same byte
+  // slice (R2 honours the Range header; a start past the end
+  // answers 416 → null, preserving the serve route's semantics).
+  let resp;
+  try {
+    resp = await academyR2Request(env, 'GET', key, range ? { rangeHeader: 'bytes=' + range.offset + '-' + (range.offset + range.length - 1) } : {});
+  } catch (e) { return null; }
+  if (!resp || resp.status === 404 || resp.status === 416) return null;
+  if (resp.status !== 200 && resp.status !== 206) return null;
+  const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
+  return {
+    body: resp.body,
+    size: isFinite(len) && len > 0 ? len : 0,
+    text: async function () { return await resp.clone().text(); }
+  };
+}
+async function academyR2S3Head(env, key) {
+  let resp;
+  try { resp = await academyR2Request(env, 'HEAD', key, {}); } catch (e) { return null; }
+  if (!resp || resp.status !== 200) return null;
+  const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
+  return { size: isFinite(len) ? len : 0 };
+}
+async function academyR2Probe(env) {
+  // The diagnostic behind the portal R2 card's "Test read"
+  // button — academyB2Probe's twin. academyR2S3Get swallows every
+  // upstream failure into null, so this performs ONE raw
+  // academyR2Request for a personal-R2 lesson's playlist with a
+  // 1-byte Range and reports ONLY {ok, status, code, message}:
+  // a credential failure reads 403 with its S3 code, a missing
+  // object reads 404 NoSuchKey — the two states the operator
+  // must tell apart. Never headers, credentials or the signed URL.
+  let resp;
+  try {
+    resp = await academyR2Request(env, 'GET', 'media/m0-l1/en/master.m3u8', { rangeHeader: 'bytes=0-0' });
+  } catch (e) { return { ok: false, status: 0, code: 'fetch_failed' }; }
+  if (!resp) return { ok: false, status: 0, code: 'fetch_failed' };
+  if (resp.status === 200 || resp.status === 206) return { ok: true, status: resp.status };
+  let body = '';
+  try { body = await resp.text(); } catch (e) {}
+  const cm = /<Code>([^<]*)<\/Code>/.exec(body);
+  if (!cm) return { ok: false, status: resp.status, code: 'unparsed' };
+  const mm = /<Message>([^<]*)<\/Message>/.exec(body);
+  const msg = mm ? mm[1].replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+  return { ok: false, status: resp.status, code: cm[1], message: msg };
+}
+
 /* ---- Academy media read layer (Pack R2VideoServe, 2026-11-12) ----
    The owner chose Cloudflare R2 for the Academy media store (the
    2026-11-10 B2 move was forced by R2's payment-method activation
@@ -15594,9 +15716,21 @@ async function academyB2List(env, prefix, maxKeys) {
    are the same media/<lesson>/<lang>/<file> keys on both stores. */
 async function academyVideoReady(env) {
   if (env && env.ACADEMY_VIDEO) return true;
+  // Pack EB-8-R2-READLEG (2026-11-30): the personal-R2 S3 store
+  // is a third satisfier — with ONLY cfg:r2 provisioned (no
+  // binding, no cfg:b2) the serve route must not 503.
+  if (academyR2Ready(await academyR2Cfg(env))) return true;
   return academyB2Ready(await academyB2Cfg(env));
 }
 async function academyVideoGet(env, key, range) {
+  // Pack EB-8-R2-READLEG (2026-11-30): the personal-R2 S3 leg
+  // runs FIRST when cfg:r2 is provisioned — the 17 newest
+  // packages exist only there. academyR2S3Get returns null on a
+  // miss, on any S3-side error and when cfg:r2 is absent, so an
+  // unprovisioned deployment behaves exactly as before this pack
+  // (binding → B2) and an R2 hiccup can never 500 the serve path.
+  const r2obj = await academyR2S3Get(env, key, range);
+  if (r2obj) return r2obj;
   const bucket = env && env.ACADEMY_VIDEO;
   if (bucket && typeof bucket.get === 'function') {
     try {
@@ -15618,6 +15752,11 @@ async function academyVideoGet(env, key, range) {
   return await academyB2Get(env, key, range);
 }
 async function academyVideoHead(env, key) {
+  // Pack EB-8-R2-READLEG (2026-11-30): the head leg of the same
+  // read order as academyVideoGet — personal-R2 S3 first when
+  // provisioned, then the binding, then B2.
+  const r2head = await academyR2S3Head(env, key);
+  if (r2head) return r2head;
   const bucket = env && env.ACADEMY_VIDEO;
   if (bucket && typeof bucket.head === 'function') {
     try {
@@ -28046,7 +28185,15 @@ async function handleRequest(request, env, ctx) {
          SERVICE credential, gated by the exact
          {"confirm":"clear-b2"} body — see the handler). The
          response is booleans only. */
-      if (!(path === '/api/admin/academy/b2-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-clear' && request.method === 'POST') && !(path === '/api/admin/academy/b2-clear' && request.method === 'POST') && !(await authed(request, env)) && !(await scopedAuthed(request, env, path, request.method))) {
+      /* Pack EB-8-R2-READLEG (2026-11-30): POST
+         /api/admin/academy/r2-provision and POST
+         /api/admin/academy/r2-clear join the exemption for the
+         same reason — each route re-runs admission in-handler
+         (owner session or the SERVICE credential; provision is
+         one-shot per part, clear is gated by the exact
+         {"confirm":"clear-r2"} body — see the handlers). The
+         responses are booleans only. */
+      if (!(path === '/api/admin/academy/b2-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-clear' && request.method === 'POST') && !(path === '/api/admin/academy/b2-clear' && request.method === 'POST') && !(path === '/api/admin/academy/r2-provision' && request.method === 'POST') && !(path === '/api/admin/academy/r2-clear' && request.method === 'POST') && !(await authed(request, env)) && !(await scopedAuthed(request, env, path, request.method))) {
         const admIp = ipKey(request.headers.get('CF-Connecting-IP') || 'unknown');
         if (limited('adm:' + admIp, 60, 3600000)) return json({ ok: false, error: 'rate_limited' }, 429, origin);
         return json({ ok: false, error: 'unauthorized' }, 401, origin);
@@ -30361,6 +30508,41 @@ async function handleRequest(request, env, ctx) {
         try { await acadAuditPut(env, JSON.stringify({ action: 'b2_clear', target: 'cfg:b2', ip: ip, at: new Date().toISOString(), detail: { via: viaClearB2 } })); } catch (e) {}
         return json({ ok: true, cleared: true }, 200, origin);
       }
+      if (path === '/api/admin/academy/r2-clear' && request.method === 'POST') {
+        // Pack EB-8-R2-READLEG (2026-11-30): the CLEAR half of
+        // the R2-S3 repair loop — the missing counterpart to
+        // stripe-clear above. The stored cfg:r2 pair on the
+        // ACADEMY deployment cannot read the bucket with it, and the one-shot r2-provision
+        // refuses a part once set, so without this route no
+        // admitted path could remove a bad record: the portal card
+        // hides its fields once configured and a fresh pair could never be entered. This
+        // route deletes cfg:r2 and nothing else. PRE-GATE
+        // OWNERSHIP: exempt from the generic admin gate above (see
+        // the gate comment); admission is re-run here and admits
+        // EITHER an owner session (authed — incl. the bridged
+        // session on the academy deployment; the portal path) OR
+        // the SERVICE credential (scopedAuthed). One control still
+        // narrows every admitted call: the body must be exactly
+        // {"confirm":"clear-r2"}, a deliberate-action token a stray
+        // or crawled POST will not carry — anything else is 400
+        // and the record is untouched. Idempotent, mirroring
+        // stripe-clear exactly: an absent record answers
+        // cleared:false and writes no audit; a real delete writes
+        // a r2_clear audit (via only, never any stored material)
+        // with the standard 730-day TTL.
+        let viaClearR2 = null;
+        if (await authed(request, env)) viaClearR2 = 'session';
+        else if (await scopedAuthed(request, env, path, request.method)) viaClearR2 = 'service';
+        else return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        let dr2 = null;
+        try { dr2 = await request.json(); } catch (e) {}
+        if (!dr2 || dr2.confirm !== 'clear-r2' || Object.keys(dr2).length !== 1) return json({ ok: false, error: 'validation' }, 400, origin);
+        const curR2 = await env.LEADS.get('cfg:r2');
+        if (curR2 === null) return json({ ok: true, cleared: false }, 200, origin);
+        await env.LEADS.delete('cfg:r2');
+        try { await acadAuditPut(env, JSON.stringify({ action: 'r2_clear', target: 'cfg:r2', ip: ip, at: new Date().toISOString(), detail: { via: viaClearR2 } })); } catch (e) {}
+        return json({ ok: true, cleared: true }, 200, origin);
+      }
       if (path === '/api/admin/academy/students' && request.method === 'POST') {
         let d = null;
         try { d = await request.json(); } catch (e) {}
@@ -31144,6 +31326,88 @@ async function handleRequest(request, env, ctx) {
         try { await acadAuditPut(env, JSON.stringify({ action: 'b2_provision', target: 'cfg:b2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(bearer) || !bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
         return json({ ok: true, part: part, complete: !!(cur.keyId && cur.appKey) }, 200, origin);
       }
+      // Pack EB-8-R2-READLEG (2026-11-30): POST
+      // /api/admin/academy/r2-provision — b2-provision's clone
+      // for cfg:r2, the personal-R2 S3 store's credential record
+      // (see the academyR2S3 store header). Identical discipline:
+      // EXEMPT from the generic admin gate (the route re-runs
+      // admission in-handler); a part refuses once set (rotation =
+      // r2-clear + provision); values are never echoed, logged or
+      // returned; every accepted part writes an r2_provision audit
+      // carrying the part name ONLY. The route stamps bucket /
+      // endpoint / accountId / region ('auto' — the load-bearing
+      // R2 region) from worker constants, never from the request.
+      if (path === '/api/admin/academy/r2-provision' && request.method === 'POST') {
+        // PRE-GATE OWNERSHIP (Pack EB-8-R2-READLEG fix, same turn): the
+        // generic admin gate above requires a session OR a scoped
+        // token in the Bearer slot — but the agent provision call
+        // carries the VALUE in that slot, so the gate would 401 the
+        // exact call this route exists for (the Stripe packs' lesson:
+        // a value carrier and the gate credential cannot share one
+        // slot). This route therefore repeats the gate's test with
+        // the value-shaped call admitted: session → authenticated;
+        // 48-hex service token → scoped (probe only, never stored);
+        // any other non-empty Bearer on THIS route → the value call,
+        // admitted to the handler, whose one-shot + shape validation
+        // + audit are the control. Every OTHER admin route keeps the
+        // generic gate untouched.
+        {
+          const authH0 = request.headers.get('Authorization') || '';
+          const b0 = (authH0.match(/^Bearer (.+)$/) || [])[1] || '';
+          // Pack AcademyBuildA (Scan L3-N6): admission is the owner
+          // SESSION or the SERVICE credential ONLY. The original
+          // third shape — any non-empty bearer admitted as a VALUE
+          // carrier — is closed: the portal's session+body flow is
+          // the only provisioning path.
+          const admitted = (await authed(request, env)) || (await scopedAuthed(request, env, path, request.method));
+          if (!admitted) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        }
+        let d = null;
+        try { d = await request.json(); } catch (e) {}
+        d = d || {};
+        const part = String(d.part || '');
+        if (part !== 'keyId' && part !== 'appKey') return json({ ok: false, error: 'validation' }, 400, origin);
+        const cur = (await env.LEADS.get('cfg:r2', { type: 'json' })) || {};
+        if (cur[part]) return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
+        const authH = request.headers.get('Authorization') || '';
+        const bm = authH.match(/^Bearer (.+)$/);
+        const bearer = bm ? bm[1] : '';
+        const viaService = await scopedAuthed(request, env, path, request.method);
+        let value = '';
+        if (/^[0-9a-f]{64}$/.test(bearer)) {
+          // An ADMIN SESSION occupies the Bearer slot (the route sits
+          // behind the admin gate, which has already authenticated the
+          // caller): the value rides the BODY — the owner path.
+          value = String(d.value || '');
+        } else if (bearer) {
+          // The Bearer IS the value (the agent path): how the vault
+          // surrogate reaches the worker in its REGISTERED placement.
+          // The scoped token itself (48 hex) must never be stored as a
+          // key part — a bare service call with no distinct value is a
+          // probe, not a provision.
+          if (/^[0-9a-f]{48}$/.test(bearer)) return json({ ok: false, error: 'validation' }, 400, origin);
+          // Pack AcademyBuildA (Scan L3-N6): the value-bearer shape
+          // is CLOSED — a bearer that is neither the owner session
+          // nor the service credential is not honoured here and can
+          // never become a stored key part. (Admission above
+          // already refuses it; this is the defence in depth.)
+          return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        } else {
+          value = String(d.value || '');
+        }
+        if (part === 'keyId' && !/^[0-9a-f]{12,64}$/.test(value)) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (part === 'appKey' && (value.length < 16 || value.length > 128)) return json({ ok: false, error: 'validation' }, 400, origin);
+        cur[part] = value;
+        cur.bucket = ACADEMY_R2_BUCKET;
+        cur.endpoint = ACADEMY_R2_ENDPOINT;
+        cur.accountId = ACADEMY_R2_ACCOUNT_ID;
+        cur.region = ACADEMY_R2_REGION;
+        if (cur.keyId && cur.appKey && !cur.provisionedAt) cur.provisionedAt = new Date().toISOString();
+        cur.updatedAt = new Date().toISOString();
+        await env.LEADS.put('cfg:r2', JSON.stringify(cur));
+        try { await acadAuditPut(env, JSON.stringify({ action: 'r2_provision', target: 'cfg:r2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(bearer) || !bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
+        return json({ ok: true, part: part, complete: !!(cur.keyId && cur.appKey) }, 200, origin);
+      }
       if (path === '/api/admin/academy/security-flags' && request.method === 'GET') {
         // Pack AcademyProtect (2026-11-11): today's harvest-anomaly
         // flags from the coalesced acsec counters. Owner-only by
@@ -31179,6 +31443,23 @@ async function handleRequest(request, env, ctx) {
         if (url.searchParams.get('probe') === '1') {
           const pv = url.searchParams.get('v');
           out.probe = (pv === '1' || pv === '2' || pv === '3' || pv === '4' || pv === '5' || pv === '6') ? await academyB2ProbeVariant(env, Number(pv)) : await academyB2Probe(env);
+        }
+        return json(out, 200, origin);
+      }
+      if (path === '/api/admin/academy/r2-status' && request.method === 'GET') {
+        // Pack EB-8-R2-READLEG (2026-11-30): b2-status's clone
+        // for cfg:r2 — booleans only, no secret material ever
+        // leaves this route. ?probe=1 additionally runs ONE raw
+        // signed read (academyR2Probe) and attaches its verdict
+        // as `probe` — upstream status + S3 error code/message
+        // only, so a stored-but-unreadable key shows its real
+        // failure here instead of surfacing as a silent playback
+        // 404. Admission is the generic admin gate (owner session
+        // or the SERVICE credential), exactly as b2-status.
+        const cfg = (await env.LEADS.get('cfg:r2', { type: 'json' })) || {};
+        const out = { ok: true, configured: !!(cfg.keyId && cfg.appKey), keyIdConfigured: !!cfg.keyId, appKeyConfigured: !!cfg.appKey, bucket: cfg.bucket || null, endpoint: cfg.endpoint || null, accountId: cfg.accountId || null, region: cfg.region || null, provisionedAt: cfg.provisionedAt || null };
+        if (url.searchParams.get('probe') === '1') {
+          out.probe = await academyR2Probe(env);
         }
         return json(out, 200, origin);
       }
