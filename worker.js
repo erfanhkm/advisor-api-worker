@@ -2638,7 +2638,20 @@ async function runUsageAlertWatchdog(env, opts) {
      is overwritten — the watchdog's own history is its only input. */
   let ebPrevSnap = null;
   try { ebPrevSnap = await env.LEADS.get('usagealert:lastmetrics', { type: 'json' }); } catch (e) {}
-  try { await env.LEADS.put('usagealert:lastmetrics', JSON.stringify({ at: now.toISOString(), metrics: metrics.map(function (m) { return { key: m.key, pct: (typeof m.pct === 'number' ? m.pct : null), state: m.state || 'ok' }; }) })); } catch (e) {}
+  /* Pack SmallUsageAlertGate: usagealert:lastmetrics is WRITE-ON-CHANGE —
+     the put fires only when the metrics projection (key/pct/state — the
+     stored shape minus the `at` stamp) differs from the previous snapshot
+     the EB-2 read above already fetched (zero extra reads, no side hash
+     key), or once per UTC day as a liveness floor so `at` never goes more
+     than a day stale (the same rule as the B7 lastcheck gate below).
+     Academy scope keeps the legacy unconditional put (the watchdog never
+     runs there; defence in depth). Fail-open throughout. */
+  try {
+    const lmMetrics = metrics.map(function (m) { return { key: m.key, pct: (typeof m.pct === 'number' ? m.pct : null), state: m.state || 'ok' }; });
+    const lmSame = !!ebPrevSnap && Array.isArray(ebPrevSnap.metrics) && JSON.stringify(ebPrevSnap.metrics) === JSON.stringify(lmMetrics);
+    const lmSameDay = !!ebPrevSnap && String(ebPrevSnap.at || '').slice(0, 10) === now.toISOString().slice(0, 10);
+    if (scopeOf(env) === 'academy' || !lmSame || !lmSameDay) await env.LEADS.put('usagealert:lastmetrics', JSON.stringify({ at: now.toISOString(), metrics: lmMetrics }));
+  } catch (e) {}
   try { await ebQuotaUpdate(env, ebPrevSnap, { at: now.toISOString(), metrics: metrics }, now); } catch (e) {}
   if (payload) {
     const seenDeg = {};
