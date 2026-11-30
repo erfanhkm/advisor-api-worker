@@ -5486,7 +5486,7 @@ async function ebDigestGenerate(env, opts) {
   const notes = {};
   for (const n of rec.leadNotes) notes[n.leadId] = n.note;
   try { await env.LEADS.put('eb:digest:leadnotes:latest', JSON.stringify({ date: eb4VanYmd(nowMs), generatedAt: generatedAt, digestId: id, notes: notes })); } catch (e) {}
-  try { await env.LEADS.put('eb:digest:state', JSON.stringify({ lastRunAt: generatedAt, lastDigestId: id, lastMode: rec.mode, lastWeekMarker: state.lastWeekMarker || null })); } catch (e) {}
+  try { await env.LEADS.put('eb:digest:state', JSON.stringify({ lastRunAt: generatedAt, lastDigestId: id, lastMode: rec.mode, lastWeekMarker: eb4VanYmd(nowMs) })); } catch (e) {}
   try { await ebEmit(env, 'portal.digest', { digestId: id, mode: rec.mode, reason: rec.reason, decisions: rec.decisions.length, leadNotes: rec.leadNotes.length, newLeads: rec.counts.newLeads }, { source: 'portal-digest' }); } catch (e) {}
   return rec;
 }
@@ -7723,7 +7723,7 @@ async function eb7Nightly(env, opts) {
    itsupport.restoredrill / itsupport.replay / itsupport.integrity /
    itsupport.redteam / itsupport.extstatus / itsupport.silence /
    itsupport.escalation.push / itsupport.golden.captured. */
-const EB8_DAILY_MODEL_CALLS = 40;
+const EB8_DAILY_MODEL_CALLS = 150; /* LINE4 D-EB8 (02-L8, owner redefinition 2026-11-29): shared daily EB-8 model-call cap raised 40 -> 150, kept SHARED across chat + panel + proactive tick, no owner carve-out. The Brain per-consumer cap for eb8-judge (BRAIN_SVC_CONSUMERS, 240/day) sits behind this and stays non-binding. */
 const EB8_CAP_TTL_SEC = 172800; /* EB8-P2-CAP: 48 h TTL on every eb8:cap* and eb8:twin: key (02-L3 / 02-L1 TTL half) */
 const EB8_MAX_PROBES = 6;
 const EB8_AUTO_MIN_SUCCESSES = 5;
@@ -9274,6 +9274,154 @@ function eb8DeterministicReply(probes, dormantReason) {
   else if (dormantReason) head = 'The Brain pool is unavailable right now (' + dormantReason + '), so I am answering deterministically from live probes:';
   return head + '\n' + lines.join('\n');
 }
+/* ---------- LINE4 D-EB8 (02-M12): rules-first diagnoser ----------
+   A deterministic diagnoser that PROPOSES fixes through the existing
+   path — same fix-record shape, state 'proposed', flowing through
+   eb8ValidateFix + the Digital-Twin shadow test + the existing
+   approve/execute machinery. NO auto-execution and NO new execution
+   path: a rules proposal is executed only by the owner's approve tap
+   (or a later tick only if it re-enters through eb8ProposeFix's own
+   model path — the rules path itself never executes).
+   WHY IT EXISTS: today, when the model cap is spent or the pool is
+   down, eb8DeterministicReply can only NARRATE probe state. The
+   conditions below have deterministic signals whose cure is
+   unambiguous, so they can be proposed with ZERO model calls — that
+   is the point: proposals must be creatable exactly when the model
+   cap is exhausted. This block therefore never calls eb8ModelCall,
+   brainServiceCall, eb8Critic or eb8Panel. (eb8ProposeFix is NOT
+   reused: it convenes the Critic/panel, which are model calls. The
+   rules proposer below mirrors its record creation — validate,
+   itops gate, shadow, dedupe, store, ledger — minus the model
+   stages; the critic field records that explicitly.)
+   BUILT RULES (signal -> fix; see SURVEY.md for the full census):
+     R1 expired non-auth Brain-leg park -> clear_breaker {leg}
+        (the triage example: expired quota park -> clear_breaker;
+        an AUTH park NEVER fires — its cure is a config change via
+        provisioning, and the executor + shadow refuse it anyway;
+        a park that has not expired NEVER fires — the executor
+        refuses park_not_expired and the shadow fails it).
+     R2 manifest reconciliation status 'mismatch' for a concrete
+        date -> reconcile {date} (read-only shadow = the reconcile
+        itself; execution only re-runs it and writes the marker).
+     R3 briefing missing past its generation hour (AM by 09:00
+        Vancouver, the eb8Signals briefing_missing bar; PM by 19:00,
+        the eb4Generate pm job hour) -> regen_briefing {kind}.
+     R4 usage watchdog stale: usagealert:lastcheck EXISTS and is
+        older than 75 minutes (the eb8ExpectedSignals overdue bar)
+        -> watchdog_tick {}. An ABSENT lastcheck never fires: the
+        watchdog may simply be unprovisioned on a deployment, which
+        is unproven, not a diagnosed failure.
+   EXCLUDED (named in SURVEY.md): clear_record (no deterministic
+   signal names an exact key whose deletion is the unambiguous
+   cure), restore_golden (drift can be a legitimate state change;
+   restoring is a judgement call, tier 2), and every L3 type
+   (cache purge: no deterministic stale-cache signal; render
+   restart: a failed health probe is ambiguous — cold start mimics
+   outage; github patch: patch content cannot be produced
+   deterministically; ip block: no deterministic signal identifies
+   an address to block; ip unblock: loosening, harden-only rule —
+   the Security-view owner path is its only proposer).
+   DE-DUPLICATION: before creating, the rules path checks for an
+   open (proposed + still claimable) proposal of the same
+   (type, eb8FixParamClass) — one open rules proposal per
+   (type, params-class) at most, from ANY via, so the rules path
+   cannot spam duplicates of a model proposal either. (02-M7's
+   residual no-dup gap is another pack's scope and is not fixed
+   here; this check is strictly additive for rules-created records.)
+   Records are marked distinctly: via (the caller's via, default
+   'rules'), source:'rules', diagnoser:'rules', rule:<signal id>,
+   and the itsupport.fix.proposed ledger event carries
+   source:'rules' + diagnoser:'rules' + rule; a dedicated
+   itsupport.fix.rules_proposed event is emitted alongside. */
+async function eb8RulesCandidates(env, probes) {
+  const out = [];
+  if (eb8Counted(env)) return out;
+  probes = Array.isArray(probes) ? probes : [];
+  const probeData = function (name) { const p = probes.find(function (x) { return x && x.probe === name; }); return p ? p.data : null; };
+  /* R1 — expired non-auth breaker parks (direct KV read is the
+     authoritative signal; the brain_breakers probe carries the same
+     records). */
+  for (const leg of EB8_LEGS) {
+    let b = null; try { b = await ebBrainBrkGet(env, leg); } catch (e) {}
+    if (!b || b.kind === 'auth') continue;
+    const until = Date.parse(b.parkedUntil || '');
+    if (!isFinite(until) || until > Date.now()) continue;
+    out.push({ rule: 'expired_quota_park', type: 'clear_breaker', params: { leg: leg }, scope: 'site', diagnosis: 'Rules diagnoser (site): the Brain leg ' + leg + ' has a ' + (b.kind || 'legacy') + ' breaker park (reason ' + (b.reason || 'n/a') + ') that EXPIRED at ' + b.parkedUntil + '. An expired non-auth park is cleared by deleting the eb:brainbrk:' + leg + ' record; the next Brain call then trials the leg. No model call was used for this diagnosis.' });
+  }
+  /* R2 — manifest mismatch (probe first; direct read-only reconcile
+     for yesterday + today when no manifest probe ran). */
+  const manDates = [];
+  const man = probeData('manifest');
+  if (man) { for (const k of ['yesterday', 'today']) { const e = man[k]; if (e && e.status === 'mismatch' && /^\d{4}-\d{2}-\d{2}$/.test(String(e.date || ''))) manDates.push({ date: e.date, gaps: e.gaps || [] }); } }
+  if (!manDates.length && !man) {
+    for (const d of [eb4VanYmd(Date.now() - 86400000), eb4VanYmd(Date.now())]) {
+      let r = null; try { r = await eb6Reconcile(env, d, { emit: false }); } catch (e) {}
+      if (r && r.status === 'mismatch') manDates.push({ date: d, gaps: r.gaps || [] });
+    }
+  }
+  for (const md of manDates) out.push({ rule: 'manifest_mismatch', type: 'reconcile', params: { date: md.date }, scope: 'site', diagnosis: 'Rules diagnoser (site): receptionist manifest reconciliation for ' + md.date + ' is MISMATCH (gaps: ' + (md.gaps.join(', ') || 'n/a') + '). Re-running reconciliation for that date re-checks manifest vs landed counts and writes the mismatch marker if the gap is real. No model call was used for this diagnosis.' });
+  /* R3 — briefing missing past its generation hour. */
+  try {
+    const van = eb4VanParts(Date.now());
+    const hour = parseInt(van.hour || '0', 10);
+    const wh = probeData('worker_health');
+    let briefAm = wh ? !!wh.briefAm : null, briefPm = wh ? !!wh.briefPm : null;
+    if (briefAm === null) { try { briefAm = !!(await env.LEADS.get('eb:brief:' + eb5YmdDigits() + ':am')); } catch (e) { briefAm = true; } }
+    if (briefPm === null) { try { briefPm = !!(await env.LEADS.get('eb:brief:' + eb5YmdDigits() + ':pm')); } catch (e) { briefPm = true; } }
+    if (hour >= 9 && !briefAm) out.push({ rule: 'briefing_missing_am', type: 'regen_briefing', params: { kind: 'am' }, scope: 'site', diagnosis: 'Rules diagnoser (site): no AM briefing is stored for today and it is past 09:00 Vancouver (the briefing_missing signal bar). Regenerating the AM briefing recomputes its facts and stores eb:brief:<' + 'today>:am. No model call was used for this diagnosis (the regeneration itself spends one capped model call only if the owner approves it).' });
+    if (hour >= 19 && !briefPm) out.push({ rule: 'briefing_missing_pm', type: 'regen_briefing', params: { kind: 'pm' }, scope: 'site', diagnosis: 'Rules diagnoser (site): no PM briefing is stored for today and it is past 19:00 Vancouver (the PM generation hour). Regenerating the PM briefing recomputes its facts and stores eb:brief:<' + 'today>:pm. No model call was used for this diagnosis (the regeneration itself spends one capped model call only if the owner approves it).' });
+  } catch (e) {}
+  /* R4 — stale usage watchdog (record must exist; absence is unproven). */
+  try {
+    const lc = await env.LEADS.get('usagealert:lastcheck', { type: 'json' });
+    const at = lc && lc.at ? Date.parse(lc.at) : NaN;
+    if (isFinite(at) && (Date.now() - at > 75 * 60000)) out.push({ rule: 'watchdog_stale', type: 'watchdog_tick', params: {}, scope: 'site', diagnosis: 'Rules diagnoser (site): the hourly usage watchdog last checked at ' + lc.at + ' — more than 75 minutes ago (the expected-signals overdue bar), so the usage split, usagealert:lastmetrics and the eb:quota snapshot are stale. Re-running the watchdog tick refreshes them; alert dedupe markers still apply. No model call was used for this diagnosis.' });
+  } catch (e) {}
+  return out;
+}
+/* One open proposal per (type, params-class) for the rules path:
+   scans open proposals of ANY via (a model proposal for the same
+   class already covers the condition). */
+async function eb8RulesOpenExists(env, type, params) {
+  const cls = eb8FixParamClass(type, params);
+  const rows = await eb7Scan(env, 'eb8:fix:', 200);
+  for (const row of rows) {
+    const rec = row.rec;
+    if (!rec || rec.state !== 'proposed' || rec.type !== type) continue;
+    if (!eb8FixClaimable(rec)) continue;
+    if (eb8FixParamClass(rec.type, rec.params) === cls) return rec;
+  }
+  return null;
+}
+async function eb8RulesPropose(env, probes, via) {
+  if (eb8Counted(env)) return { skipped: 'counted-env', proposals: [], candidates: 0 };
+  const cands = await eb8RulesCandidates(env, probes);
+  const proposals = [];
+  for (const cand of cands) {
+    const v = eb8ValidateFix(cand.type, cand.params);
+    if (!v.ok) continue;
+    const gate0 = await eb8ItopsGateFor(env, cand.type, v.params);
+    if (!gate0.ok) continue;
+    const open = await eb8RulesOpenExists(env, cand.type, v.params).catch(function () { return null; });
+    if (open) continue;
+    const shadow = await eb8ShadowTest(env, cand.type, v.params);
+    if (!shadow.ok) continue;
+    const fix = {
+      id: eb8Id(), at: new Date().toISOString(), type: cand.type, params: v.params,
+      scope: eb8FixScope(cand.type, Object.assign({}, v.params, { scope: cand.scope })),
+      diagnosis: cand.diagnosis, dryRun: await eb8DryRun(env, cand.type, v.params),
+      critic: { agree: null, unavailable: true, source: 'rules', note: 'Rules diagnoser proposal — no model Critic was convened (the rules path makes zero model calls, so it also works when the daily cap is spent). The deterministic signal, the validator and the Digital-Twin shadow test are the gates; the decision is the owner\'s.' },
+      shadow: shadow, panel: null, state: 'proposed', via: via || 'rules', source: 'rules', diagnoser: 'rules', rule: cand.rule,
+      probeSummary: (Array.isArray(probes) ? probes : []).map(function (p) { return { probe: p.probe, scope: p.scope, ok: p.ok }; })
+    };
+    try { await env.LEADS.put('eb8:fix:' + fix.id, JSON.stringify(fix), { expirationTtl: EB8_FIX_TTL_SEC }); } catch (e) { continue; }
+    await eb8Emit(env, 'itsupport.fix.proposed', { fixId: fix.id, type: fix.type, scope: fix.scope, via: fix.via, source: 'rules', diagnoser: 'rules', rule: cand.rule, criticAgree: null });
+    await eb8Emit(env, 'itsupport.fix.rules_proposed', { fixId: fix.id, type: fix.type, scope: fix.scope, via: fix.via, rule: cand.rule });
+    proposals.push(fix);
+  }
+  return { proposals: proposals, candidates: cands.length };
+}
+
 async function eb8Chat(env, body) {
   body = body || {};
   const message = String(body.message || '').slice(0, 2000).trim();
@@ -9318,6 +9466,20 @@ async function eb8Chat(env, body) {
     const diag = await eb8Diagnose(env, message, probes, sources);
     if (!diag.ok) {
       base.dormant = diag.reason;
+      /* LINE4 D-EB8 (02-M12): model diagnosis is dormant/failed — the
+         rules diagnoser still runs (zero model calls, so it works
+         exactly when the cap is spent or the pool is down) and its
+         proposals ride the normal approve path. */
+      const rules = await eb8RulesPropose(env, probes, 'rules').catch(function () { return { proposals: [] }; });
+      if (rules.proposals && rules.proposals.length) {
+        const rf = rules.proposals[0];
+        base.fixProposal = { id: rf.id, type: rf.type, params: rf.params, scope: rf.scope, diagnosis: rf.diagnosis, dryRun: rf.dryRun, critic: rf.critic, shadow: rf.shadow || null, panel: null, state: rf.state, via: rf.via, source: 'rules' };
+        let rr = eb8DeterministicReply(probes, diag.reason) + '\n\nDiagnosis unavailable: ' + diag.reason + '.\n\nRules diagnoser (deterministic, no model call): ' + rf.diagnosis + '\n\nProposed fix: ' + rf.type + ' (surface: ' + rf.scope + ').\nDry run: ' + rf.dryRun;
+        if (rf.shadow) rr += '\n🧪 Digital-Twin shadow test: ' + (rf.shadow.ok ? 'PASSED' : 'FAILED') + ' — ' + (rf.shadow.note || '');
+        if (rules.proposals.length > 1) rr += '\nAlso proposed by the rules diagnoser: ' + rules.proposals.slice(1).map(function (x) { return x.type + ' (' + x.id + ')'; }).join(', ') + '.';
+        rr += '\nNothing has been executed — approve or reject the proposal.';
+        return finish(rr);
+      }
       return finish(eb8DeterministicReply(probes, diag.reason) + '\n\nDiagnosis unavailable: ' + diag.reason + '.');
     }
     base.modelCalled = true;
@@ -9347,6 +9509,20 @@ async function eb8Chat(env, body) {
   const r = await eb8ModelCall(env, { task: 'eb8_answer', system: sys, prompt: 'QUESTION: ' + message + '\n\nPROBE EVIDENCE + SOURCES:\n' + eb8EvidenceText(probes, sources), maxTokens: 450 });
   if (r && r.ok) { base.modelCalled = true; base.provider = r.provider || null; return finish(String(r.text).slice(0, 3000)); }
   base.dormant = (r && (r.dormantReason || r.error)) || 'model_failed';
+  /* LINE4 D-EB8 (02-M12): the answer model is dormant/capped — run
+     the rules diagnoser before the purely narrative fallback, so a
+     deterministically diagnosable condition is proposed, not just
+     described. Zero model calls. */
+  const rulesA = await eb8RulesPropose(env, probes, 'rules').catch(function () { return { proposals: [] }; });
+  if (rulesA.proposals && rulesA.proposals.length) {
+    const rfA = rulesA.proposals[0];
+    base.fixProposal = { id: rfA.id, type: rfA.type, params: rfA.params, scope: rfA.scope, diagnosis: rfA.diagnosis, dryRun: rfA.dryRun, critic: rfA.critic, shadow: rfA.shadow || null, panel: null, state: rfA.state, via: rfA.via, source: 'rules' };
+    let ra = eb8DeterministicReply(probes, base.dormant) + '\n\nRules diagnoser (deterministic, no model call): ' + rfA.diagnosis + '\n\nProposed fix: ' + rfA.type + ' (surface: ' + rfA.scope + ').\nDry run: ' + rfA.dryRun;
+    if (rfA.shadow) ra += '\n🧪 Digital-Twin shadow test: ' + (rfA.shadow.ok ? 'PASSED' : 'FAILED') + ' — ' + (rfA.shadow.note || '');
+    if (rulesA.proposals.length > 1) ra += '\nAlso proposed by the rules diagnoser: ' + rulesA.proposals.slice(1).map(function (x) { return x.type + ' (' + x.id + ')'; }).join(', ') + '.';
+    ra += '\nNothing has been executed — approve or reject the proposal.';
+    return finish(ra);
+  }
   return finish(eb8DeterministicReply(probes, base.dormant));
 }
 
@@ -9411,6 +9587,19 @@ async function eb8ProactiveTick(env, opts) {
     const probes = await eb8RunProbes(env, ['worker_health', 'brain_breakers', 'quota', 'manifest', 'receptionist_health'], { quiet: false });
     const diag = await eb8Diagnose(env, 'Proactive pre-diagnosis for signal ' + sig.signal + ': ' + sig.detail, probes, []);
     let card = { signal: sig.signal, detail: sig.detail, diagnosis: diag.ok ? diag.diagnosis : ('Deterministic signal (diagnosis unavailable: ' + (diag.reason || 'n/a') + '): ' + sig.detail), scope: 'site', probes: probes.map(function (p) { return { probe: p.probe, ok: p.ok }; }) };
+    /* LINE4 D-EB8 (02-M12): diagnosis unavailable (cap spent / pool
+       down) — the rules diagnoser proposes through the normal path
+       and the card carries the proposal. Rules proposals are NEVER
+       auto-executed by the tick: the auto branch below stays gated
+       on a model diagnosis (diag.ok), by design. */
+    if (!diag.ok) {
+      const rulesT = await eb8RulesPropose(env, probes, 'rules-proactive').catch(function () { return { proposals: [] }; });
+      if (rulesT.proposals && rulesT.proposals.length) {
+        const rfT = rulesT.proposals[0];
+        card.fixId = rfT.id; card.fixType = rfT.type; card.fixParams = rfT.params; card.dryRun = rfT.dryRun; card.critic = rfT.critic; card.scope = rfT.scope; card.rulesProposal = true;
+        card.diagnosis = card.diagnosis + ' Rules diagnoser proposed ' + rfT.type + ' (proposal ' + rfT.id + ') — awaiting owner approval; rules proposals are never auto-executed.';
+      }
+    }
     if (diag.ok && diag.fixType) {
       const prop = await eb8ProposeFix(env, diag, probes, 'proactive');
       if (prop.ok) {
@@ -11022,12 +11211,15 @@ async function userSession(request, env) {
   // live session no longer shadows a valid Bearer — the Bearer
   // candidate is tried next, and the dead cookie is marked so the
   // fetch funnel can clear it on the 401.
-  const cm = /(?:^|; )ehsess=(u_[0-9a-f]{32})/.exec(request.headers.get('Cookie') || '');
+  const cookieHdr = request.headers.get('Cookie') || '';
+  const cmH = /(?:^|; )__Host-ehsess=(u_[0-9a-f]{32})/.exec(cookieHdr); // Pack LINE4-B (03-L2): first-party-host cookie name
+  const cm = /(?:^|; )ehsess=(u_[0-9a-f]{32})/.exec(cookieHdr);
   const bh = request.headers.get('Authorization') || '';
   const bm = bh.match(/^Bearer (u_[0-9a-f]{32})$/);
   const candidates = [];
-  if (cm) candidates.push({ token: cm[1], via: 'cookie' });
-  if (bm && (!cm || bm[1] !== cm[1])) candidates.push({ token: bm[1], via: 'bearer' });
+  if (cmH) candidates.push({ token: cmH[1], via: 'cookie' });
+  if (cm && (!cmH || cm[1] !== cmH[1])) candidates.push({ token: cm[1], via: 'cookie' });
+  if (bm && !candidates.some(function (c) { return c.token === bm[1]; })) candidates.push({ token: bm[1], via: 'bearer' });
   for (const cand of candidates) {
     const s = await userSessionForToken(env, cand.token, cand.via);
     if (s) return s;
@@ -11064,21 +11256,42 @@ async function userAuth(request, env) {
 const USESS_COOKIE = 'ehsess';
 const CSRF_COOKIE = 'ehcsrf';
 const SESSION_COOKIE_MAXAGE = 30 * 86400;
-function sessionCookieStrings(token, csrf, expMs) {
+// Pack LINE4-B (03-L2): __Host- cookie prefixes, HOST-CONDITIONAL.
+// Browsers reject __Host- cookies set from a public-suffix host
+// (every *.workers.dev host, incl. today's live advisor-api host and
+// the advisor-academy deployment's host), so the prefixed names are
+// used ONLY when the request arrived on a first-party API host;
+// everywhere else the emitted strings stay byte-identical to the
+// pre-pack legacy names. The attributes already satisfy every
+// __Host- requirement (Secure, Path=/, no Domain). Readers
+// (userSession, csrfCookieValue) accept BOTH names on every host,
+// so a browser holding a legacy cookie keeps working across the
+// cutover and clearing on a first-party host clears both pairs.
+const FIRST_PARTY_API_HOSTS = ['api.ehrealtybc.com'];
+function hostOf(request) { try { return new URL(request.url).hostname || ''; } catch (e) { return ''; } }
+function sessionCookieNames(host) { return FIRST_PARTY_API_HOSTS.indexOf(String(host || '')) !== -1 ? { sess: '__Host-' + USESS_COOKIE, csrf: '__Host-' + CSRF_COOKIE } : { sess: USESS_COOKIE, csrf: CSRF_COOKIE }; }
+function sessionCookieStrings(token, csrf, expMs, host) {
   // Pack DP12-P2-SERVER (03-L3): Max-Age is the session's REMAINING
   // lifetime, not a blanket 30 days — a cookie must not outlive
   // the record it names. Callers without an exp keep the cap.
   let maxAge = SESSION_COOKIE_MAXAGE;
   if (expMs) maxAge = Math.max(0, Math.min(SESSION_COOKIE_MAXAGE, Math.floor((expMs - Date.now()) / 1000)));
   const base = '; Max-Age=' + maxAge + '; Path=/; Secure; SameSite=None';
-  return [USESS_COOKIE + '=' + token + '; HttpOnly' + base, CSRF_COOKIE + '=' + csrf + base];
+  const names = sessionCookieNames(host);
+  return [names.sess + '=' + token + '; HttpOnly' + base, names.csrf + '=' + csrf + base];
 }
-function clearSessionCookieStrings() {
-  return [USESS_COOKIE + '=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=None', CSRF_COOKIE + '=; Max-Age=0; Path=/; Secure; SameSite=None'];
+function clearSessionCookieStrings(host) {
+  const legacy = [USESS_COOKIE + '=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=None', CSRF_COOKIE + '=; Max-Age=0; Path=/; Secure; SameSite=None'];
+  const names = sessionCookieNames(host);
+  if (names.sess === USESS_COOKIE) return legacy;
+  // First-party host: clear the __Host- pair AND the legacy pair, so a
+  // pre-cutover legacy cookie on this host dies too instead of
+  // shadowing as a dead cookie forever.
+  return [names.sess + '=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=None', names.csrf + '=; Max-Age=0; Path=/; Secure; SameSite=None'].concat(legacy);
 }
 function appendSetCookies(headers, strings) { for (const s of strings) headers.append('Set-Cookie', s); }
 function csrfCookieValue(request) {
-  const m = /(?:^|; )ehcsrf=([0-9a-f]{32})/.exec(request.headers.get('Cookie') || '');
+  const m = /(?:^|; )(?:__Host-)?ehcsrf=([0-9a-f]{32})/.exec(request.headers.get('Cookie') || ''); // Pack LINE4-B (03-L2): either cookie name
   return m ? m[1] : '';
 }
 function csrfOk(request, sess) {
@@ -24022,7 +24235,7 @@ async function handleRequest(request, env, ctx) {
         await siteKvPut(env, await usessKey(gtok), JSON.stringify({ email: gEmail, exp: gexp, csrf: gcsrf }), { expirationTtl: 30 * 86400 }); // Pack PMV1: hashed key
         const grr = json({ ok: true, token: gtok, csrf: gcsrf }, 200, origin); // Pack DP12-P2-SERVER (03-H1): csrf in the body
         grr.headers.set('Cache-Control', 'no-store');
-        appendSetCookies(grr.headers, sessionCookieStrings(gtok, gcsrf, gexp)); // Pack DP12: httpOnly session cookie
+        appendSetCookies(grr.headers, sessionCookieStrings(gtok, gcsrf, gexp, hostOf(request))); // Pack DP12: httpOnly session cookie
         return grr;
       }
       // ---- visitor accounts (public) ----
@@ -24051,7 +24264,7 @@ async function handleRequest(request, env, ctx) {
         const csrf = await deriveCsrf(env, token); // Pack DP12-P2-SERVER (03-M3): derived, not minted
         await siteKvPut(env, await usessKey(token), JSON.stringify({ email: email, exp: rexp, csrf: csrf }), { expirationTtl: 30 * 86400 }); // Pack PMV1: hashed key
         const rr = json({ ok: true, token: token, csrf: csrf, user: { name: name, email: email, lang: ulang } }, 200, origin); // Pack DP12-P2-SERVER (03-H1): csrf in the body
-        appendSetCookies(rr.headers, sessionCookieStrings(token, csrf, rexp)); // Pack DP12: httpOnly session cookie
+        appendSetCookies(rr.headers, sessionCookieStrings(token, csrf, rexp, hostOf(request))); // Pack DP12: httpOnly session cookie
         return rr;
       }
       if (path === '/api/user/verify' && request.method === 'GET') {
@@ -24099,7 +24312,7 @@ async function handleRequest(request, env, ctx) {
         const csrf = await deriveCsrf(env, token); // Pack DP12-P2-SERVER (03-M3): derived, not minted
         await siteKvPut(env, await usessKey(token), JSON.stringify({ email: email, exp: lexp, csrf: csrf }), { expirationTtl: 30 * 86400 }); // Pack PMV1: hashed key
         const rr = json({ ok: true, token: token, csrf: csrf, user: { name: user.name, email: user.email, lang: user.lang } }, 200, origin); // Pack DP12-P2-SERVER (03-H1): csrf in the body
-        appendSetCookies(rr.headers, sessionCookieStrings(token, csrf, lexp)); // Pack DP12: httpOnly session cookie
+        appendSetCookies(rr.headers, sessionCookieStrings(token, csrf, lexp, hostOf(request))); // Pack DP12: httpOnly session cookie
         return rr;
       }
       // ---- Pack DP12 (F-048): cookie migration endpoints ----
@@ -24113,24 +24326,29 @@ async function handleRequest(request, env, ctx) {
         if (!/^Bearer (u_[0-9a-f]{32})$/.test(bh)) return json({ ok: false, error: 'auth' }, 401, origin);
         const sess = await userSession(request, env);
         if (!sess || sess.via !== 'bearer') return json({ ok: false, error: 'auth' }, 401, origin);
-        // Pack DP12-P2-SERVER (03-M3): sess.csrf is DERIVED from
-        // the token — there is no mint race and no cache window.
-        // A record still carrying a pre-pack (random) or missing
-        // csrf is backfilled with the SAME derived value:
-        // concurrent exchanges write identical bytes, so the
-        // write converges instead of racing. (03-M2 rotation is
-        // NOT done here — OWNER DECISION PENDING, DESIGN S8.)
-        const csrf = sess.csrf;
-        if (sess.csrfStored !== csrf) {
-          let rec = null;
-          const rraw = await siteKvGet(env, await usessKey(sess.token));
-          if (rraw) { try { rec = JSON.parse(rraw); } catch (e) {} }
-          if (!rec) { const lraw = await siteKvGet(env, 'usess:' + sess.token); if (lraw) { try { rec = JSON.parse(lraw); } catch (e) {} } }
-          if (rec && rec.email) { rec.csrf = csrf; await siteKvPut(env, await usessKey(sess.token), JSON.stringify(rec), { expirationTtl: Math.max(60, Math.floor((rec.exp - Date.now()) / 1000)) }); }
-          sessCache.delete('usess:' + sess.token); // next read sees the record's csrf
-        }
-        const xr = json({ ok: true, csrf: csrf }, 200, origin); // Pack DP12-P2-SERVER (03-H1): csrf in the body
-        appendSetCookies(xr.headers, sessionCookieStrings(sess.token, csrf, sess.exp));
+        // Pack LINE4-B (03-M2, owner decision 2026-11-29): ROTATE at
+        // exchange. A fresh token is minted exactly as at login
+        // ('u_' + randHex(16)); its record is written FIRST under the
+        // hashed key with the SAME email/exp and the csrf derived
+        // from the NEW token, then BOTH old records — the hashed one
+        // and the legacy raw 'usess:'+oldToken — are deleted through
+        // the spill-aware accessor (the 03-M4 shape), and the isolate
+        // cache is invalidated for both tokens. Every other live copy
+        // of the old token is signed out once (owner-accepted). The
+        // body mirrors login's shape so the client can adopt the new
+        // token: { ok:true, token, csrf }. (Supersedes the DP12-P2
+        // backfill-only behaviour and its DESIGN S8 deferral.)
+        const oldToken = sess.token;
+        const exp = sess.exp || (Date.now() + 30 * 86400000);
+        const newToken = 'u_' + randHex(16);
+        const newCsrf = await deriveCsrf(env, newToken);
+        await siteKvPut(env, await usessKey(newToken), JSON.stringify({ email: sess.email, exp: exp, csrf: newCsrf }), { expirationTtl: Math.max(60, Math.floor((exp - Date.now()) / 1000)) });
+        try { await siteKvDelete(env, await usessKey(oldToken)); } catch (e) {}
+        try { await siteKvDelete(env, 'usess:' + oldToken); } catch (e) {} // legacy raw key (03-M2)
+        sessCache.delete('usess:' + oldToken);
+        sessCache.delete('usess:' + newToken);
+        const xr = json({ ok: true, token: newToken, csrf: newCsrf }, 200, origin); // Pack LINE4-B (03-M2): the client adopts the rotated token
+        appendSetCookies(xr.headers, sessionCookieStrings(newToken, newCsrf, exp, hostOf(request)));
         return xr;
       }
       if (path === '/api/user/logout' && request.method === 'POST') {
@@ -24145,7 +24363,7 @@ async function handleRequest(request, env, ctx) {
           sessCache.delete('usess:' + sess.token);
         }
         const lr = json({ ok: true }, 200, origin);
-        appendSetCookies(lr.headers, clearSessionCookieStrings());
+        appendSetCookies(lr.headers, clearSessionCookieStrings(hostOf(request)));
         return lr;
       }
       if (path === '/api/user/me' && request.method === 'GET') {
@@ -32166,7 +32384,7 @@ export default {
     // Pack DP12-P2-SERVER (03-M1): a /api/user/* 401 for a request
     // that presented a dead ehsess cookie clears both session
     // cookies, so the stale cookie stops shadowing the client.
-    try { if (resp && resp.status === 401 && deadCookieReqs.has(request) && new URL(request.url).pathname.startsWith('/api/user/')) appendSetCookies(resp.headers, clearSessionCookieStrings()); } catch (e) {}
+    try { if (resp && resp.status === 401 && deadCookieReqs.has(request) && new URL(request.url).pathname.startsWith('/api/user/')) appendSetCookies(resp.headers, clearSessionCookieStrings(hostOf(request))); } catch (e) {}
     // Cycle 26 (Claude H1): this bump used to run pre-routing on EVERY
     // non-GET request, so an unauthenticated junk POST burned a KV write and
     // cold-cleared every admin cache. It now fires only after a mutating
