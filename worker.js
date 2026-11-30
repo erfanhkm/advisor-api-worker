@@ -11987,8 +11987,8 @@ const MAIL_TTL_DEFAULT = 30 * 86400;
 // Pack PMV1: queueMail's recipient-policy tables (see queueMail).
 // Pack UsageAlertNative (2026-11-13): 'usage-alert' added to the transactional set below — the native usage watchdog's held alert to the owner's own business inbox is an operations notice, not marketing; the DNC gate must never silently drop it.
 // Transactional kinds are exempt from the queue-level DNC drop.
-const MAIL_POLICY_TRANSACTIONAL = new Set(['verify', 'viewing', 'alert', 'reminder', 'reminder_unconfirmed', 'academy_invite', 'usage-alert', 'eb-alert']); // Pack EB-1 (2026-11-14): 'eb-alert' added — the Executive Brain dead-man alert is an operations notice to the owner's own inbox, exactly the 'usage-alert' posture; the DNC gate must never silently drop it. // Pack MailSend (2026-11-10): 'academy_invite' added — an enrolment invite is transactional by nature (the student paid for access), the same posture as 'verify'; without it queueMail's DNC gate would silently drop invites to any previously-DNC'd address and resend-invite could never send.
-const MAIL_CONSENT_BY_KIND = { verify: 'account', viewing: 'booking', reminder: 'booking', reminder_unconfirmed: 'booking', alert: 'saved_search' };
+const MAIL_POLICY_TRANSACTIONAL = new Set(['verify', 'viewing', 'alert', 'reminder', 'reminder_unconfirmed', 'academy_invite', 'usage-alert', 'eb-alert', 'privacy_delete']); // Pack PA2-ADVISOR-SEC (SEC-106): 'privacy_delete' added — the two-step valuation-deletion confirmation is the requester's own transactional mail, the 'verify' posture // Pack EB-1 (2026-11-14): 'eb-alert' added — the Executive Brain dead-man alert is an operations notice to the owner's own inbox, exactly the 'usage-alert' posture; the DNC gate must never silently drop it. // Pack MailSend (2026-11-10): 'academy_invite' added — an enrolment invite is transactional by nature (the student paid for access), the same posture as 'verify'; without it queueMail's DNC gate would silently drop invites to any previously-DNC'd address and resend-invite could never send.
+const MAIL_CONSENT_BY_KIND = { verify: 'account', viewing: 'booking', reminder: 'booking', reminder_unconfirmed: 'booking', alert: 'saved_search', privacy_delete: 'privacy_request' };
 async function queueMail(env, item, opts) {
   opts = opts || {};
   // Pack K (PU-01 #11): the recipient is validated at the queue
@@ -12209,6 +12209,7 @@ function mailSubjectFor(rec) {
     case 'alert': return 'New homes matching "' + String(rec.searchName || 'your saved search').slice(0, 80) + '" — EH Realty';
     case 'reminder': case 'reminder_unconfirmed': return 'Reminder: your viewing' + (rec.date ? ' on ' + rec.date : '') + ' — EH Realty';
     case 'academy_invite': return 'Your EH Realty Academy access';
+    case 'privacy_delete': return 'Confirm your EH Realty privacy deletion request';
     default: return '';
   }
 }
@@ -12223,6 +12224,8 @@ function mailBodyFor(rec, postLic) {
   const L = [];
   if (rec.kind === 'verify') {
     L.push('Hi ' + first + ',', '', 'Welcome to EH Realty. Confirm your email address to finish setting up your account:', '', 'https://ehrealtybc.com/listings.html?verify=' + String(rec.token || ''), '', 'If you did not create this account, you can ignore this email.', '', signOff);
+  } else if (rec.kind === 'privacy_delete') {
+    L.push('Hi ' + first + ',', '', 'We received a request to delete the home-valuation record for your property from EH Realty. If this was you, confirm the deletion here (this link works once and expires in 1 hour):', '', 'https://api.ehrealtybc.com/api/privacy/delete-valuation/confirm?t=' + String(rec.token || ''), '', 'If you did not request this, you can ignore this email — nothing will be deleted.', '', signOff);
   } else if (rec.kind === 'viewing') {
     L.push('Hi ' + first + ',', '', rec.confirmed ? 'Your viewing is confirmed:' : 'We received your viewing request:', '');
     if (rec.listing) L.push('Home: ' + (rec.listing.street || '') + (rec.listing.city ? ', ' + rec.listing.city : '') + (rec.listing.mls ? ' (MLS® ' + rec.listing.mls + ')' : ''));
@@ -12424,7 +12427,7 @@ async function userSessionForToken(env, token, via) {
     return c.email ? { email: c.email, token: token, via: via, exp: c.exp || 0, csrf: c.csrf || '', csrfStored: c.csrfStored || '' } : null;
   }
   let raw = await siteKvGet(env, await usessKey(token));
-  if (!raw) raw = await siteKvGet(env, 'usess:' + token); // legacy pre-hash session (Pack DP12-P2-SERVER, 03-M4: read through the same accessor as writes/deletes)
+  // Pack PA2-ADVISOR-SEC (SEC-104): the legacy raw-key fallback read ('usess:' + token) is DELETED — sessions are resolved ONLY under the hashed key. Any surviving raw-key record was a bearer token whose value WAS its KV key; it is no longer honoured (bounded by its original <=30-day TTL in any case).
   let email = null;
   let exp = 0;
   let csrfStored = '';
@@ -12671,6 +12674,21 @@ async function isBanned(env, email) {
   if (banCache.size > 5000) { let nEv = 0; for (const kk of banCache.keys()) { banCache.delete(kk); if (++nEv >= 1000) break; } }
   banCache.set(ne, { t: Date.now(), banned: banned });
   return banned;
+}
+// Pack PA2-ADVISOR-SEC (SEC-106): the valuation-lead deletion itself,
+// extracted so BOTH redemption paths (GET confirm link + POST
+// confirmToken) execute exactly the match the request step verified.
+async function pdelExecute(env, email, addrNorm) {
+  const ids = await idxGet(env, 'leads', 'lead:', 2000);
+  for (const lid of ids) {
+    const l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }).catch(function () { return null; });
+    if (!l || l.source !== 'home-valuation' || !l.valuation) continue;
+    if (String(l.email || '').trim().toLowerCase() !== email) continue;
+    const la = String(l.valuation.address || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+    if (la !== addrNorm) continue;
+    await siteKvDelete(env, 'lead:' + lid);
+    await idxRemove(env, 'leads', lid);
+  }
 }
 async function purgeUserSessions(env, email) {
   const target = normEmail(email);
@@ -13944,8 +13962,18 @@ async function vmTranscribeAndStore(env, callId) {
     vm.state = 'processing'; rec.voicemail = vm; rec.updated_at = new Date().toISOString();
     await siteKvPut(env, 'call:' + callId, JSON.stringify(rec));
     const ccfg = await getCallsCfg(env);
+    // Pack PA2-ADVISOR-SEC (SEC-103): the sibling gate copied from
+    // callTranscribeRun — https-only, and the Twilio Authorization
+    // header is attached ONLY for twilio.com hosts. Previously the
+    // credentials were sent to ANY stored recordingUrl (a field
+    // plantable via the shared-secret ingest path): credential
+    // exfiltration + SSRF. A non-https / unparseable URL is refused
+    // outright (no fetch at all).
+    let vcu = null;
+    try { vcu = new URL(rec.recordingUrl); } catch (e) {}
+    if (!vcu || vcu.protocol !== 'https:') { vm.state = 'failed'; rec.voicemail = vm; rec.updated_at = new Date().toISOString(); await siteKvPut(env, 'call:' + callId, JSON.stringify(rec)); return; }
     const rheaders = {};
-    if (ccfg && ccfg.twilioAccountSid && ccfg.twilioAuthToken) rheaders.Authorization = 'Basic ' + btoa(ccfg.twilioAccountSid + ':' + ccfg.twilioAuthToken);
+    if (ccfg && ccfg.provider === 'twilio' && ccfg.twilioAccountSid && ccfg.twilioAuthToken && /(^|\.)twilio\.com$/.test(vcu.hostname)) rheaders.Authorization = 'Basic ' + btoa(ccfg.twilioAccountSid + ':' + ccfg.twilioAuthToken);
     const up = await fetch(rec.recordingUrl, { headers: rheaders, signal: AbortSignal.timeout(20000) });
     if (!up.ok) { vm.state = 'failed'; rec.voicemail = vm; rec.updated_at = new Date().toISOString(); await siteKvPut(env, 'call:' + callId, JSON.stringify(rec)); return; }
     const buf = await up.arrayBuffer();
@@ -25321,21 +25349,62 @@ async function handleRequest(request, env, ctx) {
         if (String(d.hp || '') !== '') return json({ ok: true }, 200, origin);
         const email = String(d.email || '').trim().toLowerCase().slice(0, 160);
         const addrNorm = String(d.address || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+        // Pack PA2-ADVISOR-SEC (SEC-106): TWO-STEP flow. This POST no
+        // longer deletes anything. (a) A body carrying confirmToken
+        // redeems a previously minted token: the token record is
+        // burned (single-use) and the deletion executes ONLY from the
+        // token's stored email+address. (b) A plain request that
+        // matches a stored valuation lead mints a single-use
+        // confirmation token (pdel:, 1 h TTL — the uverify: pattern)
+        // and emails it via queueMail; a non-matching request mints
+        // nothing and sends nothing. The response stays the uniform
+        // {ok:true} in every case — no existence oracle.
+        const confirmToken = String(d.confirmToken || '');
+        if (/^[0-9a-f]{32}$/.test(confirmToken)) {
+          try {
+            const prec = await env.LEADS.get('pdel:' + confirmToken, { type: 'json' });
+            await env.LEADS.delete('pdel:' + confirmToken); // single-use: burn regardless of outcome
+            if (prec && prec.email && prec.addrNorm) await pdelExecute(env, String(prec.email), String(prec.addrNorm));
+          } catch (e) {}
+          return json({ ok: true }, 200, origin);
+        }
         if (email && EMAIL_RE.test(email) && addrNorm.length >= 6) {
           try {
             const ids = await idxGet(env, 'leads', 'lead:', 2000);
+            let matched = false;
             for (const lid of ids) {
               const l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }).catch(function () { return null; });
               if (!l || l.source !== 'home-valuation' || !l.valuation) continue;
               if (String(l.email || '').trim().toLowerCase() !== email) continue;
               const la = String(l.valuation.address || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
               if (la !== addrNorm) continue;
-              await siteKvDelete(env, 'lead:' + lid);
-              await idxRemove(env, 'leads', lid);
+              matched = true; break;
+            }
+            if (matched) {
+              const pt = randHex(16);
+              await env.LEADS.put('pdel:' + pt, JSON.stringify({ email: email, addrNorm: addrNorm, at: Date.now() }), { expirationTtl: 3600 });
+              try { await queueMail(env, { kind: 'privacy_delete', to: email, lang: 'en', name: '', token: pt }); } catch (e) {}
             }
           } catch (e) {}
         }
         return json({ ok: true }, 200, origin);
+      }
+
+      if (path === '/api/privacy/delete-valuation/confirm' && request.method === 'GET') {
+        // Pack PA2-ADVISOR-SEC (SEC-106): the emailed link's redemption.
+        // The token is burned on ANY redemption attempt (single-use);
+        // deletion executes only for a live token, from the token's own
+        // stored email+address — the link itself is the mailbox proof.
+        // The redirect is identical whether or not anything matched.
+        const pt = String(url.searchParams.get('t') || '');
+        if (/^[0-9a-f]{32}$/.test(pt)) {
+          try {
+            const prec = await env.LEADS.get('pdel:' + pt, { type: 'json' });
+            await env.LEADS.delete('pdel:' + pt);
+            if (prec && prec.email && prec.addrNorm) await pdelExecute(env, String(prec.email), String(prec.addrNorm));
+          } catch (e) {}
+        }
+        return Response.redirect('https://ehrealtybc.com/listings.html#privacy=done', 302);
       }
 
       // ---- public: lightweight site-traffic beacon (aggregates only, no raw logs) ----
@@ -25632,7 +25701,7 @@ async function handleRequest(request, env, ctx) {
         await siteKvPut(env, 'user:' + email, JSON.stringify(user));
         await idxAdd(env, 'users', email);
         const vt = randHex(16);
-        await env.LEADS.put('uverify:' + vt, email, { expirationTtl: 7 * 86400 });
+        await env.LEADS.put('uverify:' + vt, email, { expirationTtl: 2 * 86400 }); // Pack PA2-ADVISOR-SEC (SEC-105): TTL shortened 7 days -> 48 h (token still not burned on use — the mail-scanner prefetch trade-off documented at /api/user/verify stands)
         await queueMail(env, { kind: 'verify', to: email, lang: ulang, name: name, token: vt });
         const token = 'u_' + randHex(16);
         const rexp = Date.now() + 30 * 86400000;
@@ -25675,6 +25744,7 @@ async function handleRequest(request, env, ctx) {
           return json({ ok: false, error: 'credentials' }, 401, origin);
         }
         await env.LEADS.delete(lfK);
+        try { await purgeUserSessions(env, email); } catch (e) {} // Pack PA2-ADVISOR-SEC (SEC-102): single-session posture at login (the Academy posture) — a successful password login revokes every OTHER live session BEFORE the fresh one below is minted. Runs only AFTER the password verifies, so it is not a list-quota lever for strangers (the banned-check note above stands).
         const hashUpgraded = String(user.passHash || '').indexOf('pbkdf2$') !== 0;
         if (hashUpgraded) {
           user.passHash = await makePassHash(pass); user.salt = '';
@@ -25688,6 +25758,42 @@ async function handleRequest(request, env, ctx) {
         await siteKvPut(env, await usessKey(token), JSON.stringify({ email: email, exp: lexp, csrf: csrf }), { expirationTtl: 30 * 86400 }); // Pack PMV1: hashed key
         const rr = json({ ok: true, token: token, csrf: csrf, user: { name: user.name, email: user.email, lang: user.lang } }, 200, origin); // Pack DP12-P2-SERVER (03-H1): csrf in the body
         appendSetCookies(rr.headers, sessionCookieStrings(token, csrf, lexp, hostOf(request))); // Pack DP12: httpOnly session cookie
+        return rr;
+      }
+      if (path === '/api/user/change-password' && request.method === 'POST') {
+        // Pack PA2-ADVISOR-SEC (SEC-102): the site-user family's missing
+        // password rotation. Session + csrfOk (the /api/user/save
+        // convention) + current-password verify -> rehash ->
+        // purgeUserSessions (EVERY session dies, this one included) ->
+        // one fresh session, minted exactly as at login. Google-only
+        // accounts have no password credential and are refused with the
+        // login route's own 'credentials' shape.
+        if (limited('chpw:' + ip, 20, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
+        const sess = await userSession(request, env);
+        if (!sess) return json({ ok: false, error: 'auth' }, 401, origin);
+        if (!csrfOk(request, sess)) return json({ ok: false, error: 'csrf' }, 403, origin);
+        let d = null;
+        try { d = await request.json(); } catch (e) {}
+        d = d || {};
+        const curPass = String(d.currentPassword || '').slice(0, 256);
+        const newPass = String(d.newPassword || '').slice(0, 256);
+        if (newPass.length < 8) return json({ ok: false, error: 'validation' }, 400, origin);
+        const email = sess.email;
+        const raw = await siteKvGet(env, 'user:' + email);
+        let user = null;
+        try { user = raw ? JSON.parse(raw) : null; } catch (e) {}
+        if (!user || user.viaGoogle || user.passHash === 'google') return json({ ok: false, error: 'credentials' }, 401, origin);
+        if (!(await verifyUserPass(user, curPass))) return json({ ok: false, error: 'credentials' }, 401, origin);
+        user.passHash = await makePassHash(newPass); user.salt = '';
+        await siteKvPut(env, 'user:' + email, JSON.stringify(user));
+        try { await purgeUserSessions(env, email); } catch (e) {}
+        sessCache.delete('usess:' + sess.token); // the CURRENT session's isolate cache entry is evicted by its known raw token; other sessions' entries expire on the pre-existing <=60 s sessCache TTL (the PM8b bound purgeUserSessions documents — their KV records are already gone)
+        const token = 'u_' + randHex(16);
+        const cexp = Date.now() + 30 * 86400000;
+        const csrf = await deriveCsrf(env, token);
+        await siteKvPut(env, await usessKey(token), JSON.stringify({ email: email, exp: cexp, csrf: csrf }), { expirationTtl: 30 * 86400 });
+        const rr = json({ ok: true, token: token, csrf: csrf }, 200, origin);
+        appendSetCookies(rr.headers, sessionCookieStrings(token, csrf, cexp, hostOf(request)));
         return rr;
       }
       // ---- Pack DP12 (F-048): cookie migration endpoints ----
@@ -30363,8 +30469,7 @@ async function handleRequest(request, env, ctx) {
           // header was NOT swapped and stored the literal surrogate,
           // pack record §22). The handler below takes the secret
           // from the Bearer in this mode, first provision ONLY.
-          const bearerAdm = ((request.headers.get('X-Stripe-Webhook-Secret') || '').length === 0) && /^Bearer whsec_\S+$/.test(request.headers.get('Authorization') || '');
-          const admitted = (await authed(request, env)) || (await scopedAuthed(request, env, path, request.method)) || (request.headers.get('X-Stripe-Webhook-Secret') || '').length > 0 || bearerAdm;
+          const admitted = (await authed(request, env)) || (await scopedAuthed(request, env, path, request.method)); // Pack PA2-ADVISOR-SEC (SEC-101): admission is the owner session OR the SERVICE credential ONLY — the X-Stripe-Webhook-Secret header-presence leg and the Bearer whsec_-shape leg are DELETED (credential-value-as-auth; the b2/r2 siblings closed this exact shape). The secret value still rides the header/body AFTER admission, and the handler's one-shot 409 + repair rule below are unchanged.
           if (!admitted) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         }
         /* Pack StripeProv2 (2026-11-10): the two values are ALSO
@@ -33395,7 +33500,8 @@ async function handleRequest(request, env, ctx) {
           rheaders.Authorization = 'Basic ' + btoa(ccfg.twilioAccountSid + ':' + ccfg.twilioAuthToken);
         }
         if (cu.protocol !== 'https:') return json({ ok: false, error: 'bad_url' }, 400, origin); // never proxy plain-http or non-web schemes (cycle 30, Claude M6)
-        const up = await fetch(call.recordingUrl, { headers: rheaders });
+        if (!/(^|\.)twilio\.com$/.test(cu.hostname)) return json({ ok: false, error: 'bad_url' }, 400, origin); // Pack PA2-ADVISOR-SEC (SEC-108): host restricted to the twilio.com gate — a stored URL plantable via the ingest path must not turn this proxy into a general fetcher
+        const up = await fetch(call.recordingUrl, { headers: rheaders, signal: AbortSignal.timeout(20000) }); // Pack PA2-ADVISOR-SEC (SEC-108): bounded fetch
         if (!up.ok) return json({ ok: false, error: 'fetch_failed', status: up.status }, 502, origin);
         const upCt = up.headers.get('Content-Type') || '';
         const safeCt = /^audio\//i.test(upCt) ? upCt : 'audio/mpeg'; // only audio types are ever served from this origin, whatever the upstream claims
@@ -33916,6 +34022,12 @@ export default {
     // Pack DP12-P2-SERVER (03-M1): a /api/user/* 401 for a request
     // that presented a dead ehsess cookie clears both session
     // cookies, so the stale cookie stops shadowing the client.
+    // Pack PA2-ADVISOR-SEC (SEC-402, worker part): every response the
+    // central wrapper returns gains HSTS + nosniff when the handler
+    // did not already set them. If-absent per header, so responses
+    // that set their own (the media/file responses carry nosniff
+    // already) are never double-headed or overwritten.
+    try { if (resp && resp.headers) { if (!resp.headers.get('Strict-Transport-Security')) resp.headers.set('Strict-Transport-Security', 'max-age=31536000'); if (!resp.headers.get('X-Content-Type-Options')) resp.headers.set('X-Content-Type-Options', 'nosniff'); } } catch (e) {}
     try { if (resp && resp.status === 401 && deadCookieReqs.has(request) && new URL(request.url).pathname.startsWith('/api/user/')) appendSetCookies(resp.headers, clearSessionCookieStrings(hostOf(request))); } catch (e) {}
     // Cycle 26 (Claude H1): this bump used to run pre-routing on EVERY
     // non-GET request, so an unauthenticated junk POST burned a KV write and
