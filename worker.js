@@ -7101,6 +7101,58 @@ async function eb7CollectRefsC(env, normKey, opts) {
   const census = await eb7AllRecordsC(env, { budget: opts.budget });
   const byRef = {};
   for (const row of census.rows) byRef[row.ref] = row;
+  /* Pack EB-7-R1-EMAIL-IDENTITY (owner ruling 2026-11-30, option
+     «ب»): PRIVACY-ONLY split of the email-merge rule. Two anchors
+     that share an email but carry DISTINCT given names AND disjoint
+     phone sets are TWO people, not one person with duplicate
+     records. This block runs ONLY when the caller passes
+     opts.privacySplit (eb7PrivacyGatherC — delete preview/execute
+     and export assemble); every other consumer of this closure
+     (dossier, SLA-lite, seller intent, identity resolution, the
+     clusters view) keeps the inherited email-merge semantics
+     byte-for-byte. A "split email" is an email carried by two or
+     more anchors at least one pair of which is DIVERGENT: both
+     carry a given name, the given names differ, both carry at
+     least one phone, and the phone sets are disjoint. Anything
+     less (same given name, a shared phone, a missing name or
+     phone on either side) is NOT provably two people and merges
+     exactly as before — no behaviour change for the one-person
+     control case. */
+  const splitMode = !!(opts && opts.privacySplit);
+  const splitEmails = new Set();
+  let splitAmbiguous = false;
+  const eb7r1Given = function (rec) {
+    if (!rec || typeof rec !== 'object') return '';
+    const fn = String(rec.firstName || '').trim().toLowerCase();
+    if (fn) return fn;
+    for (const f of ['name', 'fullName', 'displayName', 'contactName']) {
+      const v = String(rec[f] || '').trim().toLowerCase();
+      if (v) return v.split(/\s+/)[0];
+    }
+    return '';
+  };
+  const eb7r1Divergent = function (a, b) {
+    const ga = eb7r1Given(a.rec), gb = eb7r1Given(b.rec);
+    if (!ga || !gb || ga === gb) return false;
+    if (!a.keys.phones.length || !b.keys.phones.length) return false;
+    return !a.keys.phones.some(function (p) { return b.keys.phones.indexOf(p) !== -1; });
+  };
+  if (splitMode) {
+    const anchorRows0 = census.rows.filter(function (r) { return r.ref.indexOf('lead:') === 0 || r.ref.indexOf('user:') === 0; });
+    const byEmail0 = {};
+    for (const r of anchorRows0) for (const e of r.keys.emails) (byEmail0[e] = byEmail0[e] || []).push(r);
+    for (const e of Object.keys(byEmail0)) {
+      const carriers = byEmail0[e];
+      let split = false;
+      for (let i = 0; i < carriers.length && !split; i++) for (let j = i + 1; j < carriers.length; j++) if (eb7r1Divergent(carriers[i], carriers[j])) { split = true; break; }
+      if (split) splitEmails.add(e);
+    }
+    /* A request seeded by the split email ALONE cannot say which
+       of the two people made it — fail closed exactly like the
+       shared-phone seed (the caller re-issues with the person's
+       own phone, which IS distinguishing). */
+    if (normKey.indexOf('@') !== -1 && splitEmails.has(normKey)) splitAmbiguous = true;
+  }
   const known = new Set([normKey]);
   const member = new Set();
   const neighbours = new Set();
@@ -7124,6 +7176,26 @@ async function eb7CollectRefsC(env, normKey, opts) {
     if (isAnchor(row.ref) && row.keys.emails.length && !row.keys.emails.some(function (e) { return known.has(e); })) {
       const knownHasEmail = Array.from(known).some(function (k) { return k.indexOf('@') !== -1; });
       if (knownHasEmail) return 'neighbour';
+    }
+    if (splitMode && isAnchor(row.ref) && splitEmails.size) {
+      /* R1: an anchor DIVERGENT from every member anchor is the
+         OTHER person on a shared email — a neighbour, never a
+         member, no matter which of its keys the closure has
+         absorbed (the shared email itself, or its phone via a
+         shared interaction record). Its keys therefore never
+         enter the known set through this anchor. */
+      const memAnchors = census.rows.filter(function (r) { return member.has(r.ref) && isAnchor(r.ref); });
+      if (memAnchors.length) {
+        if (memAnchors.every(function (ma) { return eb7r1Divergent(row, ma); })) return 'neighbour';
+      } else if (row.keys.emails.some(function (e) { return splitEmails.has(e) && known.has(e); })) {
+        /* No member anchor yet and this anchor would join only
+           through a split email: admit it ONLY if it carries the
+           seed through a NON-split key (its own phone, or an
+           email nobody divergent shares). Otherwise it cannot be
+           proven to be the requester — neighbour. */
+        const seedViaNonSplit = ks.some(function (k) { return k === normKey && !splitEmails.has(k); });
+        if (!seedViaNonSplit) return 'neighbour';
+      }
     }
     return 'member';
   };
@@ -7205,7 +7277,24 @@ async function eb7CollectRefsC(env, normKey, opts) {
       }
     }
   }
-  return { rows: out, alias: alias, complete: census.complete, incompleteStores: census.incompleteStores, keys: Array.from(known), neighbours: Array.from(neighbours), ambiguous: ambiguous };
+  /* R1: the other party's EXCLUSIVE keys (their phones / other
+     emails — never the shared email, which is also the
+     requester's own key) so the privacy gather can keep records
+     matching ONLY those keys out of the requester's delete set
+     and export. Empty unless splitMode found neighbours. */
+  const foreignKeys = [];
+  if (splitMode) {
+    const fk = new Set(), ownK = new Set();
+    /* ownK = member ANCHOR keys only: a member interaction record
+       can carry the other party's phone (the shared call does) —
+       counting it as the requester's own would empty this set. */
+    for (const ref of Array.from(member)) { const r = byRef[ref]; if (r && isAnchor(ref)) for (const k of r.keys.emails.concat(r.keys.phones)) ownK.add(k); }
+    ownK.add(normKey);
+    for (const ref of Array.from(neighbours)) { const r = byRef[ref]; if (r && isAnchor(ref)) for (const k of r.keys.emails.concat(r.keys.phones)) if (!ownK.has(k)) fk.add(k); }
+    for (const k of Array.from(fk)) foreignKeys.push(k);
+    foreignKeys.sort();
+  }
+  return { rows: out, alias: alias, complete: census.complete, incompleteStores: census.incompleteStores, keys: Array.from(known), neighbours: Array.from(neighbours), ambiguous: ambiguous || splitAmbiguous, splitEmails: Array.from(splitEmails).sort(), foreignKeys: foreignKeys };
 }
 async function eb7CollectRefs(env, normKey) {
   const r = await eb7CollectRefsC(env, normKey);
@@ -7746,10 +7835,28 @@ async function eb7UserCascadeDelete(env, target, ip) {
    people, so the person's items are stripped, never the record). */
 async function eb7PrivacyGatherC(env, normKey, opts) {
   opts = opts || {};
-  const got = await eb7CollectRefsC(env, normKey, { budget: opts.budget });
+  const got = await eb7CollectRefsC(env, normKey, { budget: opts.budget, privacySplit: true }); /* Pack EB-7-R1-EMAIL-IDENTITY: the privacy gather is the ONLY caller that asks for the shared-email split — personhood for privacy purposes (owner ruling 2026-11-30) */
   const cov = { complete: got.complete, incompleteStores: (got.incompleteStores || []).slice() };
   const records = {};
   for (const row of got.rows) records[row.ref] = row.rec;
+  /* Pack EB-7-R1-EMAIL-IDENTITY: a non-anchor record whose keys
+     are ALL the other party's exclusive keys (it reached the
+     closure only because a shared record carried one of those
+     keys into the known set) is that party's SOLE record — it is
+     removed from this gather entirely: never deleted, never
+     redacted, never exported for the requester. Records carrying
+     the shared email or any requester key stay and follow the
+     SHARED-RECORD-B semantics in classify/redact. Active only
+     when a split email exists, so all other shapes are
+     byte-identical to before. */
+  if (got.splitEmails && got.splitEmails.length) {
+    const fkSet = new Set(got.foreignKeys || []);
+    if (fkSet.size) for (const row of got.rows) {
+      if (row.ref.indexOf('lead:') === 0 || row.ref.indexOf('user:') === 0) continue;
+      const ks2 = row.keys.emails.concat(row.keys.phones);
+      if (ks2.length && ks2.every(function (k) { return fkSet.has(k); })) delete records[row.ref];
+    }
+  }
   const leadIds = got.rows.filter(function (r) { return r.ref.indexOf('lead:') === 0; }).map(function (r) { return r.ref.slice(5); });
   const refs = Object.keys(records);
   const scan = async function (prefix, cap) { return await eb7Scan(env, prefix, cap, { budget: opts.budget, cov: cov }); };
@@ -7759,6 +7866,14 @@ async function eb7PrivacyGatherC(env, normKey, opts) {
   for (const p of prows) if ((p.rec.leadRef && leadIds.indexOf(String(p.rec.leadRef).replace(/^lead:/, '')) !== -1) || (p.rec.sourceRef && refs.indexOf(p.rec.sourceRef) !== -1)) records['eb:promise:' + (p.rec.id || p.key.slice('eb:promise:'.length))] = p.rec;
   const allKeys = new Set(got.keys && got.keys.length ? got.keys : [normKey]);
   allKeys.add(normKey);
+  /* Pack EB-7-R1-EMAIL-IDENTITY: the side-store scans below
+     (viewing:/mailq:) must not match on the other party's
+     exclusive keys — a viewing or queued mail carrying ONLY
+     Bob's phone is Bob's, even though the closure absorbed that
+     phone through a shared record. The shared email stays in
+     the set (it is the requester's own key too); records that
+     match on it are handled by the shared-record classify. */
+  if (got.splitEmails && got.splitEmails.length) for (const fk2 of (got.foreignKeys || [])) allKeys.delete(fk2);
   const emails = Array.from(allKeys).filter(function (k) { return k.indexOf('@') !== -1; });
   for (const k of eb7OwnKeys({ rows: got.rows, identity: { key: normKey } })) { const c = await ebConsentGet(env, k).catch(function () { return null; }); if (c) records['eb:consent:' + k] = c; } /* Pack EB-7-SHARED-RECORD-B (QC F1): consent is gathered for the requester's OWN keys only — the closure key set (allKeys) can carry the counterparty's keys, absorbed through shared interaction records, and gathering their consent record would feed it into this identity's suppression pipeline */
   for (const e of eb7OwnKeys({ rows: got.rows, identity: { key: normKey } }).filter(function (k) { return k.indexOf('@') !== -1; })) { try { const cm = await env.LEADS.get('cmeta:' + e, { type: 'json' }); if (cm) records['cmeta:' + e] = cm; } catch (err) { cov.complete = false; if (cov.incompleteStores.indexOf('cmeta:') === -1) cov.incompleteStores.push('cmeta:'); } } /* Pack EB-7-SHARED-RECORD-B (QC F1): cmeta is per-person metadata — gathered for the requester's own emails only, never for a counterparty email the closure absorbed */
