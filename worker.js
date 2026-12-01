@@ -450,7 +450,8 @@ async function statFold(env) {
      lock (TTL-only release; the fold is idempotent, so a skipped fold
      loses nothing and retries next tick/read) serialises folds across
      isolates, complementing Guard 1 + the foldSeq re-reads below. */
-  try { const lkS = await env.LEADS.get('statfold:lock'); if (lkS) return { ok: false, aborted: 'fold_overlap' }; await env.LEADS.put('statfold:lock', String(Date.now()), { expirationTtl: 120 }); } catch (e) {}
+  let foldLockToken = null; // Pack W2 (RC-05): owner token — the lock value is a random token, released early in the finally below ONLY when the stored value is still ours; the 120 s TTL stays as the death backstop
+  try { const lkS = await env.LEADS.get('statfold:lock'); if (lkS) return { ok: false, aborted: 'fold_overlap' }; foldLockToken = randHex(8); await env.LEADS.put('statfold:lock', foldLockToken, { expirationTtl: 120 }); } catch (e) {}
   statFoldRunning = true;
   try {
     const days = new Set([vancouverDay()]);
@@ -526,7 +527,39 @@ async function statFold(env) {
       }
     }
     return { ok: true, folded: foldedTotal };
-  } catch (e) { return { ok: false }; } finally { statFoldRunning = false; }
+  } catch (e) { return { ok: false }; } finally { statFoldRunning = false; if (foldLockToken) { try { const lkNow = await env.LEADS.get('statfold:lock'); if (lkNow === foldLockToken) await env.LEADS.delete('statfold:lock'); } catch (e) {} } }
+}
+/* Pack W2 (RD-10): pre-listed variant of statReadMerged — the caller
+   (adminStatsPayload) lists 'stat:d:' ONCE per call and hands each
+   day its delta names, instead of every day re-listing its own
+   prefix; the day's delta reads run in parallel. Semantics mirror
+   statReadMerged exactly (folded names skipped, throwing gets count
+   as _deltaErrors, base/list failure flags _readFailed); _truncated
+   reports the single shared list hitting its page bound.
+   Pack W2-fix (RD-10/D4): when that shared bound IS hit, the caller
+   no longer uses this fast path at all — it falls back to the legacy
+   per-day reader (statReadMerged) for the whole payload, so totals
+   are never short by deltas past the shared cap (see
+   adminStatsPayload). This variant is used only under the bound. */
+async function statReadMergedPre(env, day, names, listTruncated) {
+  let base = null, baseFailed = false;
+  try { base = await env.LEADS.get('stat:' + day, { type: 'json' }); } catch (e) { baseFailed = true; }
+  const doc = (base && typeof base === 'object' && !Array.isArray(base)) ? base : statEmptyDoc();
+  for (const sec of ['pv', 'ev', 'li', 'lang', 'ref', 'src']) if (!doc[sec] || typeof doc[sec] !== 'object') doc[sec] = {};
+  if (!doc.uv || typeof doc.uv !== 'object') doc.uv = {};
+  const foldedMap = (doc.folded && typeof doc.folded === 'object' && !Array.isArray(doc.folded)) ? doc.folded : {};
+  let deltaErrors = 0;
+  const todo = (names || []).filter(function (n) { return !Object.hasOwn(foldedMap, n); });
+  const got = await Promise.all(todo.map(async function (n) {
+    try { return { d: await env.LEADS.get(n, { type: 'json' }), failed: false }; } catch (e) { return { d: null, failed: true }; }
+  }));
+  for (const g of got) { if (g.failed) deltaErrors++; else if (g.d) statAddInto(doc, g.d); }
+  delete doc.folded; delete doc.foldSeq;
+  doc._readFailed = baseFailed;
+  doc._truncated = !!listTruncated;
+  doc._deltaErrors = deltaErrors;
+  doc._deltaFailed = deltaErrors > 0;
+  return doc;
 }
 /* Read one day's traffic doc MERGED with any outstanding deltas (the
    stats route's view: totals + unfolded tails, skipping deltas the
@@ -632,9 +665,35 @@ async function adminStatsPayload(env, daysParam) {
   const readDays = Math.max(days, 30);
   const seriesAll = [];
   let anyFailed = false, anyTruncated = false, anyDeltaErrors = 0;
-  for (let i = readDays - 1; i >= 0; i--) {
-    const dk = addDaysYmd(todayVancouver(), -i);
-    const doc = await statReadMerged(env, dk);
+  // Pack W2 (RD-10): the old loop cost ~6.4 s cold on near-empty data:
+  // 30 SEQUENTIAL day reads, each re-listing its own 'stat:d:<day>:'
+  // prefix and getting deltas one-by-one. Now: ONE paginated list of
+  // 'stat:d:' per call grouped by day, then all day reads in parallel
+  // (each day's delta gets also parallel inside statReadMergedPre).
+  // Pack W2-fix (RD-10/D4): if that shared list hits its page bound
+  // (statsListTrunc), the fast path would DROP deltas past the cap
+  // from the totals — not just flag them. In that case we fall back
+  // to the original per-day reader (statReadMerged, own 5-page bound
+  // PER DAY) for the WHOLE payload: correctness over speed in the
+  // heavy case. Under the bound the fast path is unchanged.
+  const rdDays = [];
+  for (let i = readDays - 1; i >= 0; i--) rdDays.push(addDaysYmd(todayVancouver(), -i));
+  const deltaByDay = {}; let statsListOk = true, statsListTrunc = false;
+  try {
+    let cursor; let pages = 0;
+    do {
+      const page = await kvList(env, { prefix: 'stat:d:', limit: 1000, cursor: cursor });
+      pages++;
+      for (const k of page.keys) { const m = /^stat:d:(\d{4}-\d{2}-\d{2}):/.exec(k.name); if (m) { (deltaByDay[m[1]] = deltaByDay[m[1]] || []).push(k.name); } }
+      cursor = page.list_complete ? undefined : page.cursor;
+      if (cursor && pages >= 5) statsListTrunc = true;
+    } while (cursor && pages < 5);
+  } catch (e) { statsListOk = false; }
+  const statsUseFast = statsListOk && !statsListTrunc;
+  const rdDocs = await Promise.all(rdDays.map(function (dk) { return statsUseFast ? statReadMergedPre(env, dk, deltaByDay[dk] || [], statsListTrunc) : statReadMerged(env, dk); }));
+  for (let i = 0; i < rdDays.length; i++) {
+    const dk = rdDays[i];
+    const doc = rdDocs[i];
     if (doc && doc._readFailed) anyFailed = true;
     if (doc && doc._truncated) anyTruncated = true;
     if (doc && typeof doc._deltaErrors === 'number') anyDeltaErrors += doc._deltaErrors; // W-TRUTH-FIX Defect 2
@@ -644,7 +703,7 @@ async function adminStatsPayload(env, daysParam) {
       uniques = Object.keys(doc.uv || {}).length;
     }
     seriesAll.push({ day: dk, views: views, uniques: uniques, doc: doc });
-  }
+  } // Pack W2 (RD-10): end of the parallel day-read loop
   // W-TRUTH D-01: mirror the perf route's honesty pattern — when KV
   // reads failed, refuse to fabricate zeros. The portal's loadStats
   // checks d.ok and keeps the previous render; the Traffic card's
@@ -1037,12 +1096,12 @@ async function wsafCfgBackup(env, fullKey, prevRaw, why) {
   const prevStr = String(prevRaw);
   const ts = Date.now();
   const prevHash = await sha256hex(prevStr);
-  const bk = 'cfgbackup:' + fullKey + ':' + ts;
+  const bk = 'cfgbackup:' + fullKey + ':' + ts + '-' + randHex(3); // Pack W2 (RC-13): random suffix (ms + 6 hex) — parallel writes in the same millisecond can no longer collide and lose one backup
   try { await env.LEADS.put(bk, JSON.stringify({ key: fullKey, at: new Date(ts).toISOString(), why: why || '', prevHash: prevHash, prevLen: prevStr.length, value: prevStr }), { expirationTtl: WSAF_CFG_BACKUP_TTL }); } catch (e) { return null; }
   try {
     const page = await kvList(env, { prefix: 'cfgbackup:' + fullKey + ':', limit: 100 });
     const names = page.keys.map(function (k) { return k.name; }).sort();
-    for (let i = 0; i < names.length - WSAF_CFG_BACKUP_CAP; i++) { try { await env.LEADS.delete(names[i]); } catch (e) {} }
+    for (let i = 0; i < names.length - 4; i++) { try { await env.LEADS.delete(names[i]); } catch (e) {} } // Pack W2 (RC-03): trim at write time to the newest 4 by name order (one under the cap of 5, leaving headroom so a lagging trim list cannot leave the family over cap after the next write)
   } catch (e) {}
   return { backupKey: bk, prevHash: prevHash, prevLen: prevStr.length };
 }
@@ -1121,6 +1180,45 @@ async function wsafSendGuard(env, kind, toLast10, text) {
 }
 async function wsafSendRelease(env, kind, toLast10, text) {
   try { await env.LEADS.delete(await wsafSendKey(kind, toLast10, text)); } catch (e) {}
+}
+/* Pack W2 (RA-02/RC-02 — guard-window class): short single-flight KV
+   lock serialising a read-check-write sequence across isolates (the
+   sendflight pattern). Acquired BEFORE the existence/rev read and
+   released in a finally by every caller. The lock value is a random
+   owner token; release deletes only when the stored value is still
+   ours (a TTL-expired lock re-acquired by someone else is never
+   deleted from under them). RESIDUAL (honest): KV offers no CAS and
+   the lock READ itself rides eventual consistency, so two isolates
+   can both observe the lock absent inside the propagation window
+   (~0.5 s). This narrows the guard window from the whole
+   check+write sequence to lock-propagation only; it does not
+   eliminate it. A lock-store error fails OPEN (token 'open'), the
+   wsafSendGuard philosophy: a safety net must not block the owner. */
+async function wsafGuardAcquire(env, name, ttlSec) {
+  try {
+    const k = 'guardlock:' + name;
+    const ex = await env.LEADS.get(k);
+    if (ex) return null;
+    const tok = randHex(8);
+    await env.LEADS.put(k, tok, { expirationTtl: ttlSec || 15 });
+    return tok;
+  } catch (e) { return 'open'; }
+}
+async function wsafGuardRelease(env, name, tok) {
+  if (!tok || tok === 'open') return;
+  try { const k = 'guardlock:' + name; const cur = await env.LEADS.get(k); if (cur === tok) await env.LEADS.delete(k); } catch (e) {}
+}
+/* Pack W2 (RA-03): reserved/undeliverable recipient domain test,
+   shared by queueMail, the mailq route and mailReleaseSend. The R1
+   regex anchored the reserved word at the domain END (a reserved
+   TLD), so example.com itself — and its subdomains — slipped
+   through. The reserved EXAMPLE domains are now matched anchored
+   at the domain START after '@' (optionally behind a subdomain
+   label): example.com / example.org / example.net and any
+   subdomain of them are rejected, exactly like the reserved TLDs. */
+function wsafReservedDomain(dom) {
+  const d = String(dom || '').toLowerCase();
+  return /\.(local|internal|invalid|test|example)$/.test(d) || /(^|\.)example\.(com|org|net)$/.test(d);
 }
 /* C-12: idempotency for the EB/brain "run" endpoints. A caller MAY
    send an Idempotency-Key header; the admin gate (post-auth) records
@@ -1540,7 +1638,6 @@ async function scopedAuthed(request, env, path, method) {
     // pattern, and the portal flow uses the owner session anyway.)
     (method === 'GET' && path === '/api/admin/academy/r2-status') ||
     (method === 'POST' && path === '/api/admin/academy/r2-provision') ||
-    (method === 'POST' && path === '/api/admin/academy/r2-clear') ||
     // Pack R2VideoServe (2026-11-12): the R2 transfer pair + list
     // join the SERVICE set with the B2 posture — the migration
     // driver moves the packaged HLS set from local disk into the
@@ -12395,7 +12492,7 @@ async function queueMail(env, item, opts) {
      consentBasis so the outbox (and a future sender) can show WHY
      this mail may go out. */
   const mdom = mto.slice(mto.lastIndexOf('@') + 1).toLowerCase();
-  if (/\.(local|internal|invalid|test|example)$/.test(mdom) || !/\.[a-z]{2,}$/.test(mdom)) throw new Error('queueMail: reserved recipient domain');
+  if (wsafReservedDomain(mdom) || !/\.[a-z]{2,}$/.test(mdom)) throw new Error('queueMail: reserved recipient domain'); // Pack W2 (RA-03): shared guard — example.com itself now rejected
   const kind0 = String((item && item.kind) || '');
   if (await isBanned(env, mto)) return null;
   if (!MAIL_POLICY_TRANSACTIONAL.has(kind0)) {
@@ -12680,7 +12777,7 @@ async function mailReleaseSend(env, mid, ip) {
   const to = String(rec.to || '');
   if (!to || /[\r\n]/.test(to) || !EMAIL_RE.test(to) || to.length > 254) return hold('invalid_recipient');
   const dom = to.slice(to.lastIndexOf('@') + 1).toLowerCase();
-  if (/\.(local|internal|invalid|test|example)$/.test(dom) || !/\.[a-z]{2,}$/.test(dom)) return hold('reserved_domain');
+  if (wsafReservedDomain(dom) || !/\.[a-z]{2,}$/.test(dom)) return hold('reserved_domain'); // Pack W2 (RA-03)
   if (await isBanned(env, to)) return hold('banned');
   if (!MAIL_POLICY_TRANSACTIONAL.has(String(rec.kind || ''))) {
     const cm = await getCMeta(env, normEmail(to));
@@ -12729,8 +12826,15 @@ async function mailReleaseSend(env, mid, ip) {
     rec.sendState = { state: 'released', at: new Date().toISOString(), by: 'owner', attempts: attempts };
     await siteKvPut(env, 'mailq:' + mid, JSON.stringify(rec));
   }
-  rec.sendState = { state: 'sending', at: new Date().toISOString(), by: 'owner', attempts: attempts };
+  const relClaim = randHex(8); // Pack W2 (RC-06): the 'sending' stamp carries a claim token — only the token holder proceeds to send
+  rec.sendState = { state: 'sending', at: new Date().toISOString(), by: 'owner', attempts: attempts, claim: relClaim };
   await env.LEADS.put('mailq:' + mid, JSON.stringify(rec)); // Pack SiteKvSpillway: 'sending' stays RAW by design (audit §5.6) — a capped KV fails the release BEFORE Resend is called
+  /* Pack W2 (RC-06): verify the claim landed as OURS — a parallel
+     release that stamped after us overwrote the token, and this call
+     must skip as already-sending instead of double-sending. (The
+     academy two-stamp path above is unchanged; this check reads the
+     final 'sending' stamp either way.) */
+  try { const chkRawR = await env.LEADS.get('mailq:' + mid); const chkR = chkRawR ? JSON.parse(chkRawR) : null; if (!chkR || !chkR.sendState || chkR.sendState.claim !== relClaim) return { status: 200, body: { ok: true, deduped: true, sending: true } }; } catch (e) {}
   const out = await mailSend(env, { from: mailFromFor(rec), to: to, subject: subject, text: text, html: mailHtmlFor(rec, text, pnaPostLic) });
   if (!out.ok && out.error === 'not_configured') { // cfg vanished between the check and the call — unwind to plain held-queue state
     rec.sendState = { state: 'held', at: new Date().toISOString(), reason: 'not_configured' };
@@ -15362,6 +15466,82 @@ async function idxGet(env, name, prefix, cap) {
   if (ids.length || !Array.isArray(raw)) { try { await env.LEADS.put('idx:' + name, JSON.stringify(ids)); } catch (e) {} }
   return ids;
 }
+/* Pack W2 (RD-11): lead email index maintenance, funnelled through
+   idxAdd/idxRemove because EVERY lead writer maintains idx:leads
+   through them (verified by grep: public intake, viewing, call,
+   manual create, canary). The old admin-create dup check scanned
+   every lead record (~1.6 s/POST at n=120); it now reads this index,
+   with a one-time lazy backfill scan (see the create route) for
+   records written before the index existed.
+   Pack W2-fix (RD-11/D3): 'leadix:email:<normEmail>' now stores a
+   SET of lead ids (a JSON array), not a single id — pre-existing
+   duplicate leads can share one email, and a single-id index
+   diverged from scan semantics on exactly that data (deleting the
+   indexed twin dropped the entry while the other twin still
+   existed, so a later create wrongly succeeded). Create adds the
+   id, delete removes JUST that id (an empty set deletes the key),
+   and an email update moves the id's membership between sets.
+   Legacy single-id values written by the W2 build are read as a
+   one-element set and rewritten as JSON arrays on the next touch. */
+function leadixParseSet(raw) {
+  if (raw === null || raw === undefined || raw === '') return [];
+  const s = String(raw);
+  if (s.charAt(0) === '[') { try { const a = JSON.parse(s); if (Array.isArray(a)) return a.map(function (x) { return String(x); }).filter(Boolean); } catch (e) {} return []; }
+  return [s];
+}
+async function leadixSetAdd(env, normedEmail, id) {
+  if (!normedEmail || !id) return;
+  const k = 'leadix:email:' + normedEmail;
+  const cur = leadixParseSet(await env.LEADS.get(k).catch(function () { return null; }));
+  if (cur.indexOf(id) === -1) cur.push(id);
+  await env.LEADS.put(k, JSON.stringify(cur));
+}
+async function leadixSetRemove(env, normedEmail, id) {
+  if (!normedEmail || !id) return;
+  const k = 'leadix:email:' + normedEmail;
+  const cur = leadixParseSet(await env.LEADS.get(k).catch(function () { return null; }));
+  const next = cur.filter(function (x) { return x !== id; });
+  if (next.length === cur.length) return;
+  if (!next.length) await env.LEADS.delete(k); else await env.LEADS.put(k, JSON.stringify(next));
+}
+async function leadixPut(env, id) {
+  try { const rec = await siteKvGet(env, 'lead:' + id, { type: 'json' }); if (rec && rec.email) await leadixSetAdd(env, normEmail(rec.email), id); } catch (e) {}
+}
+async function leadixRemove(env, id, knownEmail) {
+  try {
+    let em = knownEmail || '';
+    if (!em) { const rec = await siteKvGet(env, 'lead:' + id, { type: 'json' }); if (rec && rec.email) em = rec.email; }
+    if (em) await leadixSetRemove(env, normEmail(em), id);
+  } catch (e) {}
+}
+async function leadixMove(env, id, oldEmail, newEmail) {
+  try {
+    const o = oldEmail ? normEmail(oldEmail) : '', n = newEmail ? normEmail(newEmail) : '';
+    if (o && o !== n) await leadixSetRemove(env, o, id);
+    if (n) await leadixSetAdd(env, n, id);
+  } catch (e) {}
+}
+/* Pack W2-fix2 (RD-11/D3): the create route's one-time lazy backfill,
+   factored for reuse: gated by the 'leadix:backfilled' marker, it
+   scans the merged lead index once, builds the per-email id SETS
+   (twins included, pre-existing set members unioned in, never
+   dropped) and stamps the marker. The lead PATCH route runs this
+   before its email dup check (see there) so a fresh, never-backfilled
+   index cannot recreate twin divergence through PATCH. */
+async function leadixEnsureBackfilled(env) {
+  try {
+    const ready = await env.LEADS.get('leadix:backfilled').catch(function () { return null; });
+    if (ready) return;
+    const ids = await idxGetMerged(env, 'leads', 'lead:');
+    const bfSets = {};
+    for (const lid of ids) {
+      const ex = await siteKvGet(env, 'lead:' + lid, { type: 'json' });
+      if (ex && ex.email) { const bk = normEmail(ex.email); (bfSets[bk] = bfSets[bk] || new Set()).add(ex.id || lid); }
+    }
+    for (const bk of Object.keys(bfSets)) { try { const prev = leadixParseSet(await env.LEADS.get('leadix:email:' + bk)); for (const pid of prev) bfSets[bk].add(pid); await env.LEADS.put('leadix:email:' + bk, JSON.stringify(Array.from(bfSets[bk]))); } catch (e) {} }
+    try { await env.LEADS.put('leadix:backfilled', new Date().toISOString()); } catch (e) {}
+  } catch (e) {}
+}
 async function idxAdd(env, name, id) {
   try {
     const raw = await env.LEADS.get('idx:' + name, { type: 'json' });
@@ -15375,8 +15555,10 @@ async function idxAdd(env, name, id) {
     if (arr.indexOf(id) === -1) arr.push(id);
     await env.LEADS.put('idx:' + name, JSON.stringify(arr));
   } catch (e) { console.error(JSON.stringify({ event: 'idx_add_fail', name: name })); } // Pack BridgeStore: a lost index write hides an already-stored record from every index reader — it must never fail silently again (the success path above is unchanged)
+  if (name === 'leads') await leadixPut(env, id); // Pack W2 (RD-11)
 }
 async function idxRemove(env, name, id) {
+  if (name === 'leads') await leadixRemove(env, id); // Pack W2 (RD-11): read-compare-delete while the record may still exist; the lead DELETE route also cleans up with the pre-delete email
   try {
     const raw = await env.LEADS.get('idx:' + name, { type: 'json' });
     if (!Array.isArray(raw)) return;
@@ -24787,7 +24969,7 @@ async function handleRequest(request, env, ctx) {
     const path = url.pathname;
     if (request.method === 'OPTIONS') return new Response(null, { headers: cors(origin) });
     if (origin && !ALLOWED_ORIGINS.includes(origin)) {
-      return new Response(JSON.stringify({ ok: false, error: 'forbidden' }), { status: 403, headers: { 'Content-Type': 'application/json' } });
+      return new Response(JSON.stringify({ ok: false, error: 'forbidden' }), { status: 403, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } }); // Pack W2 (RB-01): match every other JSON response — no-store on the disallowed-Origin 403
     }
     /* Free Split (2026-11-10): SCOPE gate — a scoped deployment 404s
        every route outside its family (see the SCOPE block at the
@@ -29378,11 +29560,41 @@ async function handleRequest(request, env, ctx) {
         if (!STAGES.includes(stage)) return json({ ok: false, error: 'validation' }, 400, origin);
         if (await isBanned(env, s.email)) return json({ ok: false, error: 'banned' }, 403, origin);
         const ne = normEmail(s.email);
-        const dupLeadIds = await idxGetMerged(env, 'leads', 'lead:');
-        for (const lid of dupLeadIds) {
-          const ex = await siteKvGet(env, 'lead:' + lid, { type: 'json' });
-          if (ex && ex.email && normEmail(ex.email) === ne) return json({ ok: false, error: 'already_exists', existing: { type: 'lead', id: ex.id, email: ex.email, name: ex.name || '' } }, 409, origin);
+        /* Pack W2 (RD-11): the dup check is an email-INDEX lookup
+           ('leadix:email:<normEmail>' -> id, maintained by the
+           idxAdd/idxRemove hooks + this route + DELETE), NOT the old
+           full-record scan (~1.6 s/POST at n=120). Match semantics
+           are IDENTICAL to the scan: a lead whose normEmail(email)
+           equals the new lead's normEmail — the scan never checked
+           phone, and neither does the index. Until the one-time lazy
+           backfill marker exists, the OLD scan runs once and
+           populates the index for every lead it sees (so pre-W2
+           records are covered), then steady-state creates are O(1).
+           The scan's universe was idxGetMerged ids; the index is
+           maintained for exactly that same universe. */
+        let dupEx = null;
+        const ixReady = await env.LEADS.get('leadix:backfilled').catch(function () { return null; });
+        if (ixReady) {
+          /* Pack W2-fix (RD-11/D3): the index value is a SET of ids;
+             the create 409s when ANY id in the set resolves to a lead
+             whose normalized email matches (for a create there is no
+             "lead being updated" to exclude — every member counts). */
+          try { const ixIds = leadixParseSet(await env.LEADS.get('leadix:email:' + ne)); for (const ixId of ixIds) { const ixRec = await siteKvGet(env, 'lead:' + ixId, { type: 'json' }); if (ixRec && ixRec.email && normEmail(ixRec.email) === ne) { dupEx = ixRec; break; } } } catch (e) {}
+        } else {
+          const dupLeadIds = await idxGetMerged(env, 'leads', 'lead:');
+          const bfSets = {};
+          for (const lid of dupLeadIds) {
+            const ex = await siteKvGet(env, 'lead:' + lid, { type: 'json' });
+            if (ex && ex.email) { const bk = normEmail(ex.email); (bfSets[bk] = bfSets[bk] || new Set()).add(ex.id || lid); if (!dupEx && normEmail(ex.email) === ne) dupEx = ex; }
+          }
+          /* Pack W2-fix (RD-11/D3): the lazy backfill builds SETS —
+             every pre-existing lead sharing an email lands in that
+             email's set, twins included. Existing set members (from
+             any partial W2-era index) are unioned in, never dropped. */
+          for (const bk of Object.keys(bfSets)) { try { const prev = leadixParseSet(await env.LEADS.get('leadix:email:' + bk)); for (const pid of prev) bfSets[bk].add(pid); await env.LEADS.put('leadix:email:' + bk, JSON.stringify(Array.from(bfSets[bk]))); } catch (e) {} }
+          try { await env.LEADS.put('leadix:backfilled', new Date().toISOString()); } catch (e) {}
         }
+        if (dupEx) return json({ ok: false, error: 'already_exists', existing: { type: 'lead', id: dupEx.id, email: dupEx.email, name: dupEx.name || '' } }, 409, origin);
         const dupUserIds = await idxGetMerged(env, 'users', 'user:');
         for (const uid of dupUserIds) {
           if (normEmail(uid) === ne) {
@@ -29404,6 +29616,7 @@ async function handleRequest(request, env, ctx) {
         if (stage !== 'new') lead.stageAt = nowIso;
         await siteKvPut(env, 'lead:' + id, JSON.stringify(lead));
         await idxAdd(env, 'leads', id);
+        try { await leadixSetAdd(env, ne, id); } catch (e) {} // Pack W2-fix (RD-11/D3): add the new id to the email's id SET (the idxAdd hook's leadixPut does the same; both are set-adds, so they compose)
         await ebEmit(env, 'lead.created', { leadId: id, source: 'manual', via: 'portal' }, { source: 'lead-intake' }); // Pack EB-1: ledger emit (fail-open)
         await perfBump(env, ctx, 'source', 'manual');
         await academyAudit(env, 'lead.create', id, ip, { source: 'manual', email: s.email, stage: stage });
@@ -29419,6 +29632,32 @@ async function handleRequest(request, env, ctx) {
           let d = null;
           try { d = await request.json(); } catch (e) {}
           d = d || {};
+          /* Pack W2-fix (RD-11/D3): an email update MOVES the lead's
+             membership in the leadix sets (out of the old email's set,
+             into the new one's). The dup rule mirrors create, except
+             the set may legitimately contain THIS lead's own id —
+             only an id OTHER than the lead being updated 409s. */
+          let leadixMoveFrom = null;
+          if (d.email !== undefined) {
+            const newEmail = String(d.email || '').trim().slice(0, 254);
+            const newNe = normEmail(newEmail);
+            if (!newEmail || newNe.indexOf('@') < 1) return json({ ok: false, error: 'validation' }, 400, origin);
+            if (newNe !== normEmail(lead.email || '')) {
+              /* Pack W2-fix2 (RD-11/D3): run the SAME lazy backfill
+                 the create route uses (gated by the
+                 'leadix:backfilled' marker) BEFORE consulting the
+                 set — on a fresh index the set alone knows nothing
+                 about pre-existing leads, and a PATCH could move a
+                 lead onto another lead's email, recreating the twin
+                 divergence the create path was fixed against. */
+              await leadixEnsureBackfilled(env);
+              let emailDup = null;
+              try { const ixIds = leadixParseSet(await env.LEADS.get('leadix:email:' + newNe)); for (const ixId of ixIds) { if (ixId === m[1]) continue; const ixRec = await siteKvGet(env, 'lead:' + ixId, { type: 'json' }); if (ixRec && ixRec.email && normEmail(ixRec.email) === newNe) { emailDup = ixRec; break; } } } catch (e) {}
+              if (emailDup) return json({ ok: false, error: 'already_exists', existing: { type: 'lead', id: emailDup.id, email: emailDup.email, name: emailDup.name || '' } }, 409, origin);
+              leadixMoveFrom = lead.email || '';
+              lead.email = newEmail;
+            }
+          }
           if (d.stage !== undefined) {
             const st = String(d.stage).toLowerCase();
             if (!STAGES.includes(st)) return json({ ok: false, error: 'validation' }, 400, origin);
@@ -29429,6 +29668,7 @@ async function handleRequest(request, env, ctx) {
           }
           if (d.notes != null) lead.notes = String(d.notes).slice(0, 2000);
           await siteKvPut(env, key, JSON.stringify(lead));
+          if (leadixMoveFrom !== null) await leadixMove(env, m[1], leadixMoveFrom, lead.email); // Pack W2-fix (RD-11/D3)
           if (d.stage !== undefined && lead.stageAt && (Date.now() - Date.parse(lead.stageAt)) < 5000) { // stageAt is stamped only on a real change
             /* Pack PNA-Fix (Stage A V1): the outcome log + memory
                refresh (an LLM call) used to run inline — a stage PATCH
@@ -29453,6 +29693,14 @@ async function handleRequest(request, env, ctx) {
           const erased = leadDel ? await brainEraseLead(env, leadDel) : { deleted: 0, failed: 0, scrubbed: 0 };
           await siteKvDelete(env, key);
           await idxRemove(env, 'leads', m[1]);
+          if (leadDel && leadDel.email) await leadixRemove(env, m[1], leadDel.email); // Pack W2 (RD-11): email-index cleanup with the pre-delete email
+          /* Pack W2 (RA-05): a nonexistent id is a 404 not_found
+             (the audit entry above still records existed:false; the
+             portal's delete callers tolerate it — bulk delete counts
+             ok:false as a failure and the detail delete shows
+             'Could not delete.', both verified in
+             portal-9f3k7x2q.html). Real-id behaviour is unchanged. */
+          if (!leadDel) return json({ ok: false, error: 'not_found', erased: erased }, 404, origin);
           return json({ ok: true, erased: erased }, 200, origin);
         }
       }
@@ -30516,6 +30764,22 @@ async function handleRequest(request, env, ctx) {
       if (path === '/api/admin/settings' && request.method === 'GET') {
         if (!(await authed(request, env))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const cur0 = await getSiteSettings(env);
+        /* Pack W2 (RA-06): on an EMPTY store the old GET returned
+           {settings:{}, rev:null}, a document its own POST validator
+           rejects (400 field:'slots', then 'brand') — a GET->POST
+           round-trip could never save. When NO record exists, return
+           the complete default document built from the same defaults
+           cleanSettings itself applies (slots fallbacks 08:00/19:00;
+           brand = the platform brand; step 30), with rev:null, so the
+           round-trip validates. A stored record (even {}) is returned
+           exactly as before. */
+        if (!cur0 || !Object.keys(cur0).length) {
+          const rawS0 = await env.LEADS.get('site:settings').catch(function () { return null; });
+          if (rawS0 === null || rawS0 === undefined || rawS0 === '') {
+            const defC = cleanSettings({ brand: 'EH Realty', slots: { start: '08:00', end: '19:00', step: 30 } });
+            if (!defC.error) return json({ ok: true, settings: defC.settings, rev: null }, 200, origin);
+          }
+        }
         return json({ ok: true, settings: cur0, rev: cur0.updated_at || null }, 200, origin); // Pack PMV2: rev = the stored updated_at, the settings concurrency token
       }
       if (path === '/api/admin/settings' && request.method === 'POST') {
@@ -30526,6 +30790,14 @@ async function handleRequest(request, env, ctx) {
         const cs2 = cleanSettings(body.settings);
         if (cs2.error) return json({ ok: false, error: 'validation', field: cs2.error }, 400, origin);
         const st = cs2.settings;
+        /* Pack W2 (RA-02/RC-02): single-flight lock around the whole
+           existence/rev read + backup + write below, acquired BEFORE
+           the prev-record read and released in the finally at the end
+           of this handler (see wsafGuardAcquire for the honest
+           residual: the window narrows to lock-propagation only). */
+        const stLock = await wsafGuardAcquire(env, 'settings', 15);
+        if (!stLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         /* Pack PMV2 (PM P12): two guards on the whole-overwrite save.
            (1) Language preservation: the portal form long carried only
            en/fa/hi/zh while the worker's langObj includes es — every
@@ -30590,6 +30862,7 @@ async function handleRequest(request, env, ctx) {
         await env.LEADS.put('site:settings', JSON.stringify(st));
         try { await acadAuditPut(env, JSON.stringify({ action: 'settings_set', target: 'site:settings', ip: ip, at: new Date().toISOString(), detail: { rev: st.updated_at, prevHash: stBk ? stBk.prevHash : null, prevLen: stBk ? stBk.prevLen : 0, backupKey: stBk ? stBk.backupKey : null } })); } catch (e) {}
         return json({ ok: true, settings: st, rev: st.updated_at }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'settings', stLock); }
       }
 
       // ---- admin: per-listing viewing availability ----
@@ -30959,17 +31232,68 @@ async function handleRequest(request, env, ctx) {
         if (endMeta.mergedInto === from) return json({ ok: false, error: 'merge_cycle' }, 400, origin);
         if (endMeta.mergedInto) return json({ ok: false, error: 'merge_chain_too_long' }, 400, origin);
         const canonicalTo = chainCur; // merge into the END of the chain, not a dead middle record (cycle 29, Claude M1)
-        const meta = await getCMeta(env, from);
+        /* Pack W2-fix2 (RC-07/D2): the SOURCE record gets the same
+           single-read discipline as the target. Its raw string is
+           captured at THIS existing read; meta is parsed from THAT
+           SAME string and sHash0 is the hash of THAT SAME string.
+           The pre-write compare below (both compares run before ANY
+           write) refuses the merge if the source changed since. */
+        const sRaw0 = await siteKvGet(env, 'cmeta:' + from);
+        let meta = {};
+        if (sRaw0) { try { meta = JSON.parse(String(sRaw0)) || {}; } catch (e) { meta = {}; } }
+        const sHash0 = sRaw0 ? await sha256hex(String(sRaw0)) : null;
         if (meta.mergedInto && meta.mergedInto !== canonicalTo) return json({ ok: false, error: 'already_merged' }, 409, origin);
-        const tMeta = await getCMeta(env, canonicalTo);
+        /* Pack W2-fix (RC-07/D2): ONE read for both the merge inputs
+           AND the optimistic-concurrency capture. The target's raw
+           record string is read ONCE; tMeta is parsed from THAT SAME
+           string and tHash0 is the hash of THAT SAME string. (The W2
+           build parsed tMeta via getCMeta and then captured the hash
+           from a SECOND read — an edit landing between the two reads
+           was captured by neither and silently overwritten.) The
+           pre-write re-read + hash compare below stays: any edit
+           landing after this single read refuses the merge with
+           409 merge_conflict and zero partial state. Parse mirrors
+           getCMeta exactly (JSON.parse, null/garbage -> {}). */
+        const tRaw0 = await siteKvGet(env, 'cmeta:' + canonicalTo);
+        let tMeta = {};
+        if (tRaw0) { try { tMeta = JSON.parse(String(tRaw0)) || {}; } catch (e) { tMeta = {}; } }
+        const tHash0 = tRaw0 ? await sha256hex(String(tRaw0)) : null;
+        /* Pack W2-fix3 (RC-07/D2): ALL task-record reads are hoisted
+           into this input-gathering phase: allTasks() (the tasks index
+           read plus every task: record read) runs HERE, before BOTH
+           hash compares below. After the compares ONLY writes remain
+           (target save, task re-point puts iterating this captured
+           list with no re-read, source save), so the source
+           compare-to-write span contains no read loop at all: a
+           concurrent source edit landing at the old first-task-read
+           point (inside the re-point loop) is now either already part
+           of the captured input above, or is caught by the source
+           compare below and refuses the merge with 409 — it can no
+           longer be silently overwritten by the final source save. */
+        const mergeTasks = await allTasks(env);
         let tChanged = false;
         if (meta.dnc && !tMeta.dnc) { tMeta.dnc = true; tChanged = true; }
         if (meta.stage && !tMeta.stage) { tMeta.stage = meta.stage; tChanged = true; }
         const tagUnion = Array.from(new Set([].concat(tMeta.tags || [], meta.tags || []))).slice(0, 12);
         if (JSON.stringify(tagUnion) !== JSON.stringify(tMeta.tags || [])) { tMeta.tags = tagUnion; tChanged = true; }
         if ((meta.notes || []).length) { const haveIds = Object.create(null); (tMeta.notes || []).forEach(function (n) { haveIds[n.id] = 1; }); const extra = meta.notes.filter(function (n) { return !haveIds[n.id]; }); if (extra.length) { tMeta.notes = (tMeta.notes || []).concat(extra).slice(0, 100); tChanged = true; } }
-        if (tChanged) await saveCMeta(env, canonicalTo, tMeta);
-        for (const t of await allTasks(env)) if (normEmail(t.email || '') === from) { t.email = canonicalTo; await siteKvPut(env, 'task:' + t.id, JSON.stringify(t)); }
+        /* Pack W2-fix2 (RC-07/D2): BOTH optimistic-concurrency
+           compares run BEFORE the first mutation of the merge, so a
+           conflict on either input leaves ZERO partial state (no
+           target write, no task re-point, no source write):
+           (1) the target re-read vs tHash0 (the W2/W2-fix guard);
+           (2) the source re-read vs sHash0 (new in fix2 — a
+           concurrent edit to cmeta:<from> landing after the capture
+           read above was previously overwritten silently by the
+           final saveCMeta(from, ...) and never unioned). Shape
+           check: the portal merge caller branches on d.ok (portal
+           L4573: ok -> 'Merged \u2713', else 'Could not merge'), so a
+           409 {ok:false,error:'merge_conflict'} surfaces sanely
+           with no portal change. */
+        if (tChanged) { const tRaw1 = await siteKvGet(env, 'cmeta:' + canonicalTo); const tHash1 = tRaw1 ? await sha256hex(String(tRaw1)) : null; if (tHash1 !== tHash0) return json({ ok: false, error: 'merge_conflict' }, 409, origin); } // Pack W2 (RC-07): target guard, now hoisted above every write
+        { const sRaw1 = await siteKvGet(env, 'cmeta:' + from); const sHash1 = sRaw1 ? await sha256hex(String(sRaw1)) : null; if (sHash1 !== sHash0) return json({ ok: false, error: 'merge_conflict' }, 409, origin); } // Pack W2-fix2 (RC-07/D2): source guard, same point — before any write
+        if (tChanged) { await saveCMeta(env, canonicalTo, tMeta); }
+        for (const t of mergeTasks) if (normEmail(t.email || '') === from) { t.email = canonicalTo; await siteKvPut(env, 'task:' + t.id, JSON.stringify(t)); } // Pack W2-fix3 (RC-07/D2): iterates the list captured BEFORE the compares — no task-record reads after the compares
         meta.mergedInto = canonicalTo;
         await saveCMeta(env, from, meta); // mergedInto written LAST: a failure above leaves the merge retryable instead of hiding `from` behind an incomplete target
         await pushActivity(env, canonicalTo, 'note', 'Merged duplicate contact ' + from + ' into this profile');
@@ -31052,7 +31376,7 @@ async function handleRequest(request, env, ctx) {
         // Pack PMV1: a reserved/undeliverable domain is a clean 400 here
         // (queueMail itself throws for internal callers — see its policy).
         const toDom = to.slice(to.lastIndexOf('@') + 1);
-        if (/\.(local|internal|invalid|test|example)$/.test(toDom) || !/\.[a-z]{2,}$/.test(toDom)) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (wsafReservedDomain(toDom) || !/\.[a-z]{2,}$/.test(toDom)) return json({ ok: false, error: 'validation' }, 400, origin); // Pack W2 (RA-03)
         /* Pack W-SAFETY (C-07) + W-SAFETY-FIX (D3): idempotency for
            the manual composer. The CONTENT HASH covers
            (to, subject, body, name, lang) — name/lang now included in
@@ -31074,12 +31398,156 @@ async function handleRequest(request, env, ctx) {
         const mqIdemSrc = mqExplicitKey ? ('key:' + mqExplicitKey) : ('auto:' + mqContentHash);
         const mqDedupeKey = 'mailqdd:' + (await sha256hex(mqIdemSrc)).slice(0, 40);
         const mqPrev = await env.LEADS.get(mqDedupeKey, { type: 'json' }).catch(function () { return null; });
-        if (mqPrev && mqPrev.id) {
+        if (mqPrev) {
           if (mqExplicitKey && mqPrev.contentHash && mqPrev.contentHash !== mqContentHash) return json({ ok: false, error: 'idempotency_conflict' }, 409, origin);
-          return json({ ok: true, id: mqPrev.id, deduped: true }, 200, origin);
+          /* Pack W2 (RC-06): a live pointer — completed OR a claim
+             still in flight (id:null) — dedupes WITHOUT queueing. */
+          return json({ ok: true, id: mqPrev.id || null, deduped: true }, 200, origin);
         }
-        const mid = await queueMail(env, { kind: 'manual', to: to, lang: mqLang, name: mqName, subject: subject, body: body });
-        if (mid) { try { await env.LEADS.put(mqDedupeKey, JSON.stringify({ id: mid, at: Date.now(), contentHash: mqContentHash }), { expirationTtl: 600 }); } catch (e) {} }
+        /* Pack W2 (RC-06) + Pack W2-fix (RC-06/D1) + Pack W2-fix2
+           (RC-06/D1) + Pack W2-fix3 (RC-06/D1):
+           CLAIM-VERIFY-QUEUE-RECONCILE.
+           (1) The pointer read above dedupes a live pointer exactly
+           as before. (2) Otherwise we PUT our claim {claimId, ts}
+           UNCONDITIONALLY, then RE-READ the pointer — if it does
+           not hold OUR claimId we LOST the race: return deduped and
+           queue NOTHING. Only the caller whose claimId survives the
+           re-read queues. (3) The queued record CARRIES its dedupe
+           key (dedupeKey field), and after queueing the caller runs
+           a post-queue RECONCILIATION: a bounded scan of recent
+           mailq records (listAllKeys cap 2000, the site-metrics
+           cap; the dedupe window is the pointer's 600 s TTL, so
+           only records inside that window can be rivals) collects
+           every record carrying the SAME dedupe key and applies a
+           deterministic keeper rule — the record with the smallest
+           (createdAt, id) wins, where createdAt is taken from
+           queuedAt/created_at (id-prefix timestamp as fallback).
+           The keeper is computed ONLY from record data, so it is
+           identical for every observer: fix2 additionally broke
+           exact-millisecond createdAt ties with an isolate-local
+           monotonic stamp sampled from the caller's own isolate
+           clock — sequences from two isolates are incomparable, so
+           that stamp is DROPPED entirely in fix3 (it is neither
+           stored on the record nor consulted anywhere); an exact-
+           millisecond tie now falls to the id, which is part of
+           the record and means the same thing in every isolate.
+           (4) The reconciler enforces the keeper in BOTH
+           directions: if our record is NOT the keeper we delete
+           our own record, repair the pointer to the keeper's id
+           when it still names us, and return {ok:true,
+           id:<keeper id>, deduped:true}; if our record IS the
+           keeper we DELETE every rival record with the same
+           dedupe key, repair the pointer if it named a deleted
+           rival, stamp it with our id only if it still holds our
+           claimId, and return our id as before. Because the LAST
+           reconciler with full visibility enforces the single
+           keeper regardless of which caller it is, this converges
+           to exactly one surviving record in BOTH barrier
+           interleavings AND under a frozen clock with inverted
+           isolate sequences (the keeper no longer depends on any
+           isolate-local value). (5) NO delete — own or rival — is
+           blind (fix3 D1b): immediately before each delete the
+           record is re-read fresh, and the delete happens only if
+           that fresh read shows a deletable state (record exists,
+           not sent, and its sendState is not released / sending /
+           sent). A record that turned sent or sending mid-
+           reconcile is left untouched — the release path's
+           existing sent/sending dedupe is the backstop for it.
+           On queue failure the claim is deleted ONLY if the
+           pointer still holds our claimId (unchanged).
+           Residual (honest): real KV is eventually consistent —
+           two records can coexist until a reconciler with full
+           visibility runs; the reconciliation is what bounds that
+           window. If every reconciler dies before seeing both
+           records, both exist, and the release path's existing
+           sent/sending dedupe is the backstop. No stronger
+           primitive exists in KV (no CAS). */
+        const mqClaim = randHex(8);
+        const mqClaimTs = Date.now();
+        try { await env.LEADS.put(mqDedupeKey, JSON.stringify({ id: null, claim: mqClaim, claimId: mqClaim, ts: mqClaimTs, at: mqClaimTs, contentHash: mqContentHash }), { expirationTtl: 600 }); } catch (e) {}
+        let mqVerify = null;
+        try { mqVerify = await env.LEADS.get(mqDedupeKey, { type: 'json' }); } catch (e) {}
+        const mqVerifyClaim = mqVerify ? (mqVerify.claimId || mqVerify.claim || null) : null;
+        if (mqVerifyClaim !== mqClaim) return json({ ok: true, id: null, deduped: true }, 200, origin); // lost the claim race: queue NOTHING
+        let mid = null;
+        try { mid = await queueMail(env, { kind: 'manual', to: to, lang: mqLang, name: mqName, subject: subject, body: body, dedupeKey: mqDedupeKey }); }
+        catch (e) { try { const curP = await env.LEADS.get(mqDedupeKey, { type: 'json' }); if (curP && (curP.claimId || curP.claim) === mqClaim && !curP.id) await env.LEADS.delete(mqDedupeKey); } catch (e2) {} throw e; }
+        if (!mid) { try { const curP2 = await env.LEADS.get(mqDedupeKey, { type: 'json' }); if (curP2 && (curP2.claimId || curP2.claim) === mqClaim && !curP2.id) await env.LEADS.delete(mqDedupeKey); } catch (e) {} return json({ ok: true, id: mid }, 200, origin); }
+        /* Pack W2-fix3 (RC-06/D1): post-queue reconciliation (see
+           the block comment above). Bounded scan: listAllKeys with
+           the site-metrics cap of 2000 keys, batched record reads;
+           only records inside the 600 s dedupe window carrying our
+           dedupe key are rivals. Keeper = smallest (createdAt, id)
+           computed ONLY from record data — identical for every
+           observer. A scan failure leaves our record queued and
+           unreconciled (the pre-fix2 behaviour) rather than failing
+           a mail that did queue. */
+        let mqKeeperId = mid;
+        let mqRivals = [];
+        try {
+          const mqKeys = await listAllKeys(env, 'mailq:', 2000);
+          const mqFound = [];
+          for (let bi = 0; bi < mqKeys.length; bi += 25) {
+            const batch = await Promise.all(mqKeys.slice(bi, bi + 25).map(function (k) { return siteKvGet(env, String((k && k.name) || k), { type: 'json' }).catch(function () { return null; }); }));
+            for (const rec of batch) {
+              if (!rec || !rec.id) continue;
+              if ((rec.dedupeKey || rec.mqDedupeKey || null) !== mqDedupeKey) continue;
+              let rts = (typeof rec.queuedAt === 'number' && rec.queuedAt) ? rec.queuedAt : (rec.created_at ? Date.parse(rec.created_at) : NaN);
+              if (!(rts > 0)) { const px = parseInt(String(rec.id).split('-')[0], 36); rts = isFinite(px) ? px : 0; }
+              if (rts && (Date.now() - rts) > 600000) continue; // outside the dedupe window: not a rival
+              mqFound.push({ id: String(rec.id), ts: rts || 0 });
+            }
+          }
+          if (!mqFound.some(function (r) { return r.id === mid; })) { const px2 = parseInt(String(mid).split('-')[0], 36); mqFound.push({ id: mid, ts: isFinite(px2) ? px2 : mqClaimTs }); }
+          mqFound.sort(function (a, b) { const dt = a.ts - b.ts; if (dt) return dt; return (a.id < b.id ? -1 : (a.id > b.id ? 1 : 0)); });
+          mqRivals = mqFound;
+          if (mqRivals.length) mqKeeperId = mqRivals[0].id;
+        } catch (e) {}
+        /* Pack W2-fix3 (RC-06/D1b): the state guard for EVERY
+           reconciler delete. Re-reads the record fresh and reports
+           deletable ONLY when that fresh read shows the record
+           still exists, is not sent, and its sendState is not
+           released / sending / sent. A missing record, a read
+           failure, or a record that turned sent/sending since the
+           scan is NOT deletable and is left untouched. */
+        const mqDeletable = async function (rid) {
+          try {
+            const fresh = await siteKvGet(env, 'mailq:' + rid, { type: 'json' });
+            if (!fresh) return false;
+            if (fresh.sent) return false;
+            const fst = fresh.sendState && typeof fresh.sendState === 'object' ? String(fresh.sendState.state || '') : (typeof fresh.sendState === 'string' ? fresh.sendState : '');
+            if (fst === 'released' || fst === 'sending' || fst === 'sent') return false;
+            return true;
+          } catch (e) { return false; }
+        };
+        if (mqKeeperId !== mid) {
+          /* We are NOT the keeper: delete our own just-queued
+             record + its index entry ONLY if a fresh re-read
+             immediately before the delete shows it still in a
+             deletable (unsent, not sending) state; repair the
+             pointer if it still names us, and answer with the
+             keeper's real id either way. */
+          try { if (await mqDeletable(mid)) { await siteKvDelete(env, 'mailq:' + mid); await idxRemove(env, 'mailq', mid); } } catch (e) {}
+          try { const curP4 = await env.LEADS.get(mqDedupeKey, { type: 'json' }); if (curP4 && ((curP4.claimId || curP4.claim) === mqClaim || curP4.id === mid)) await env.LEADS.put(mqDedupeKey, JSON.stringify({ id: mqKeeperId, claim: curP4.claimId || curP4.claim || mqClaim, claimId: curP4.claimId || curP4.claim || mqClaim, ts: curP4.ts || mqClaimTs, at: Date.now(), contentHash: mqContentHash }), { expirationTtl: 600 }); } catch (e) {}
+          return json({ ok: true, id: mqKeeperId, deduped: true }, 200, origin);
+        }
+        /* We ARE the keeper: DELETE every rival record with the
+           same dedupe key that is still in a deletable state —
+           each rival is re-read fresh immediately before its
+           delete, and a rival already sent/sending is skipped
+           and left in place (the release dedupe is its
+           backstop). This is what makes the LAST reconciler with
+           full visibility converge the queue to the single
+           keeper no matter which caller it turns out to be. */
+        const mqDeletedRivals = [];
+        for (const mqRival of mqRivals) {
+          if (!mqRival || mqRival.id === mid) continue;
+          try { if (await mqDeletable(mqRival.id)) { await siteKvDelete(env, 'mailq:' + mqRival.id); await idxRemove(env, 'mailq', mqRival.id); mqDeletedRivals.push(mqRival.id); } } catch (e) {}
+        }
+        if (mqDeletedRivals.length) { try { const curP5 = await env.LEADS.get(mqDedupeKey, { type: 'json' }); if (curP5 && mqDeletedRivals.indexOf(curP5.id) >= 0) await env.LEADS.put(mqDedupeKey, JSON.stringify({ id: mid, claim: curP5.claimId || curP5.claim || mqClaim, claimId: curP5.claimId || curP5.claim || mqClaim, ts: curP5.ts || mqClaimTs, at: Date.now(), contentHash: mqContentHash }), { expirationTtl: 600 }); } catch (e) {} }
+        /* Stamp the pointer with our id only if it still holds
+           our claimId (unchanged W2-fix rule). */
+        try { const curP3 = await env.LEADS.get(mqDedupeKey, { type: 'json' }); if (curP3 && (curP3.claimId || curP3.claim) === mqClaim) await env.LEADS.put(mqDedupeKey, JSON.stringify({ id: mid, claim: mqClaim, claimId: mqClaim, ts: mqClaimTs, at: Date.now(), contentHash: mqContentHash }), { expirationTtl: 600 }); } catch (e) {}
         // Portal Brain 2 style learning: the portal sends the AI's
         // original text alongside an edited final; the pair teaches
         // the brain Erfan's voice (stored in his KV, capped).
@@ -31618,6 +32086,9 @@ async function handleRequest(request, env, ctx) {
         const ws = hdrMode ? hdrWs : (bearerMode ? bearerWs : String(d.webhookSecret || ''));
         const ak = hdrMode ? hdrAk : (bearerMode ? hdrAk : (d.apiKey === undefined || d.apiKey === null ? '' : String(d.apiKey)));
         if (ws.length < 16 || ws.length > 256 || ak.length > 256) return json({ ok: false, error: 'validation' }, 400, origin);
+        const provLockStripe = await wsafGuardAcquire(env, 'provision:stripe', 15); // Pack W2 (RA-02/RC-02): lock BEFORE the existence read, released in the finally at this handler's end
+        if (!provLockStripe) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const cur = (await env.LEADS.get('cfg:stripe', { type: 'json' })) || {};
         if (cur.webhookSecret) {
           // Pack StripeBearer: bearer mode NEVER overwrites — first
@@ -31639,9 +32110,11 @@ async function handleRequest(request, env, ctx) {
         cur.webhookSecret = ws;
         if (ak) cur.apiKey = ak;
         cur.provisionedAt = new Date().toISOString();
+        await wsafCfgBackup(env, 'cfg:stripe', await env.LEADS.get('cfg:stripe').catch(function () { return null; }), 'stripe_provision'); // Pack W2 (RA-02): the first/session-path overwrite now routes through the same backup-before-write helper as config POST (it previously wrote no cfgbackup)
         await env.LEADS.put('cfg:stripe', JSON.stringify(cur));
         if (bearerMode) { try { await acadAuditPut(env, JSON.stringify({ action: 'stripe_provision', target: 'cfg:stripe', ip: ip, at: new Date().toISOString(), detail: { via: 'bearer' } })); } catch (e) {} }
         return json({ ok: true, apiKeyStored: !!ak }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:stripe', provLockStripe); }
       }
       if (path === '/api/admin/academy/stripe-status' && request.method === 'GET') {
         // Booleans only — no secret material ever leaves this route.
@@ -31756,9 +32229,18 @@ async function handleRequest(request, env, ctx) {
         // cleared:false and writes no audit; a real delete writes
         // a r2_clear audit (via only, never any stored material)
         // with the standard 730-day TTL.
+        /* Pack W2 (RA-04): the SERVICE leg is REMOVED — r2-clear
+           joins stripe-clear/b2-clear as SESSION-ONLY, the uniform
+           clear-family end-state R1's B-05 established. Evidence:
+           the only live caller anywhere in code/portal is the
+           portal's R2 card, which calls with the OWNER SESSION
+           (portal-9f3k7x2q.html, api(ACADEMY_API_URL,
+           '/api/admin/academy/r2-clear', {confirm:'clear-r2'}));
+           no SERVICE/machine caller of r2-clear exists in the
+           worker, the portal, or any pack evidence (Cluster B's
+           SERVICE 200 was the anomaly itself, not a consumer). */
         let viaClearR2 = null;
         if (await authed(request, env)) viaClearR2 = 'session';
-        else if (await scopedAuthed(request, env, path, request.method)) viaClearR2 = 'service';
         else return json({ ok: false, error: 'unauthorized' }, 401, origin);
         let dr2 = null;
         try { dr2 = await request.json(); } catch (e) {}
@@ -31799,7 +32281,7 @@ async function handleRequest(request, env, ctx) {
         // gmail student's trail is complete (their stored email keeps
         // the dots/+tag they enrolled with).
         await academyAudit(env, 'academy.create', normEmail(email), ip, { product: product, accessMonths: months, expiresAt: expiresAt, source: rec.source });
-        return json({ student: await academySummary(env, rec, nowMs) }, 201, origin);
+        return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 201, origin); // Pack W2 (RA-08): ok:true (errors already carry ok:false per R1 B-06)
       }
       // Pack AcademyBuildA (Addendum 3 §3): mint a one-time
       // set-password link for an enrolled student. Owner SESSION
@@ -31869,7 +32351,7 @@ async function handleRequest(request, env, ctx) {
           if (mist && Array.isArray(mist.items)) for (const m of mist.items) { if (m && m.concept) conceptCounts[m.concept] = (conceptCounts[m.concept] || 0) + 1; }
           const topConcepts = Object.keys(conceptCounts).map(function (c) { return { concept: c, count: conceptCounts[c] }; }).sort(function (a, b) { return b.count - a.count; }).slice(0, 8);
           const auditTrail = (await academyAuditScan(env, function (v) { return v.target === ne; }, undefined, 25)).slice(0, 25);
-          return json({ student: student, progress: { perModule: perModule, quizHistory: quizHistory.slice(0, 50) }, mistakes: { count: mist && Array.isArray(mist.items) ? mist.items.length : 0, topConcepts: topConcepts }, mocks: mocks, auditTrail: auditTrail }, 200, origin);
+          return json({ ok: true, student: student, progress: { perModule: perModule, quizHistory: quizHistory.slice(0, 50) }, mistakes: { count: mist && Array.isArray(mist.items) ? mist.items.length : 0, topConcepts: topConcepts }, mocks: mocks, auditTrail: auditTrail }, 200, origin); // Pack W2 (RA-08)
         }
         if (!action && request.method === 'DELETE') {
           if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
@@ -31887,7 +32369,7 @@ async function handleRequest(request, env, ctx) {
           let purgedKeys = 0;
           if (purge) { const pr = await acadPurgeStudentData(env, ne); purgedKeys = pr.keys.length + pr.sessionsRevoked; }
           await academyAudit(env, 'academy.delete', ne, ip, { purgeProgress: purge, keysRemoved: purgedKeys });
-          return json({ deleted: true, keysRemoved: purgedKeys }, 200, origin);
+          return json({ ok: true, deleted: true, keysRemoved: purgedKeys }, 200, origin); // Pack W2 (RA-08)
         }
         if (action && request.method === 'POST') {
           if (action === 'resend-invite') {
@@ -31969,7 +32451,7 @@ async function handleRequest(request, env, ctx) {
               await academyPut(env, rec);
               await academyAudit(env, 'academy.extend', ne, ip, { months: months, previousExpiresAt: prev });
             }
-            return json({ student: await academySummary(env, rec, nowMs) }, 200, origin);
+            return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
           if (action === 'block') {
             rec.status = 'blocked';
@@ -31977,20 +32459,20 @@ async function handleRequest(request, env, ctx) {
             rec.blockReason = d.reason ? String(d.reason).slice(0, 300) : null;
             await academyPut(env, rec);
             await academyAudit(env, 'academy.block', ne, ip, rec.blockReason ? { reason: rec.blockReason } : {});
-            return json({ student: await academySummary(env, rec, nowMs) }, 200, origin);
+            return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
           if (action === 'unblock') {
             // §2.1: the blocked period does NOT extend the window.
             rec.status = 'active'; rec.blockedAt = null; rec.blockReason = null;
             await academyPut(env, rec);
             await academyAudit(env, 'academy.unblock', ne, ip, {});
-            return json({ student: await academySummary(env, rec, nowMs) }, 200, origin);
+            return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
           if (action === 'rename') {
             rec.name = acadProfileName(d.name);
             await academyPut(env, rec);
             await academyAudit(env, 'academy.rename', ne, ip, { name: rec.name });
-            return json({ student: await academySummary(env, rec, nowMs) }, 200, origin);
+            return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
           if (action === 'reset-progress') {
             // Pack AcademyBuildA (Scan L3-N2): acattempt: records
@@ -31998,7 +32480,7 @@ async function handleRequest(request, env, ctx) {
             // deletes them and reports the real key list it removed.
             const cleared = await academyClearEngineKeys(env, ne);
             await academyAudit(env, 'academy.reset_progress', ne, ip, { keysRemoved: cleared.count });
-            return json({ reset: cleared.keys }, 200, origin);
+            return json({ ok: true, reset: cleared.keys }, 200, origin); // Pack W2 (RA-08)
           }
           return json({ ok: false, error: 'not_found' }, 404, origin);
         }
@@ -32137,6 +32619,9 @@ async function handleRequest(request, env, ctx) {
         const supplied = String((d && d.secret) || '');
         const sec = viaService ? randHex(32) : (supplied ? supplied : randHex(32));
         if (sec.length < 16 || sec.length > 256) return json({ ok: false, error: 'validation' }, 400, origin);
+        const provLockVideo = await wsafGuardAcquire(env, 'provision:video', 15); // Pack W2 (RA-02/RC-02)
+        if (!provLockVideo) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const cur = (await env.LEADS.get('cfg:video', { type: 'json' })) || {};
         if (cur.tokenSecret) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
         cur.tokenSecret = sec;
@@ -32144,6 +32629,7 @@ async function handleRequest(request, env, ctx) {
         await env.LEADS.put('cfg:video', JSON.stringify(cur));
         try { await acadAuditPut(env, JSON.stringify({ action: 'video_provision', target: 'cfg:video', ip: ip, at: new Date().toISOString(), detail: { via: viaService ? 'service_generated' : (supplied ? 'session' : 'session_generated') } })); } catch (e) {}
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:video', provLockVideo); }
       }
       if (path === '/api/admin/academy/video-status' && request.method === 'GET') {
         // Booleans only — no secret material ever leaves this route.
@@ -32166,6 +32652,9 @@ async function handleRequest(request, env, ctx) {
         let d = null;
         try { d = await request.json(); } catch (e) {}
         d = d || {};
+        const provLockTutor = await wsafGuardAcquire(env, 'provision:tutor', 15); // Pack W2 (RA-02/RC-02)
+        if (!provLockTutor) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const cur = (await env.LEADS.get('cfg:tutor', { type: 'json' })) || {};
         if (tutorProviders(cur).length && d.replace !== true) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
         const provs = Array.isArray(d.providers) ? d.providers : null;
@@ -32211,6 +32700,7 @@ async function handleRequest(request, env, ctx) {
         await env.LEADS.put('cfg:tutor', JSON.stringify(next));
         try { await acadAuditPut(env, JSON.stringify({ action: 'tutor_provision', target: 'cfg:tutor', ip: ip, at: new Date().toISOString(), detail: { providers: clean.map(function (p) { return p.kind; }), replace: d.replace === true, voiceEnabled: !!(next.voice && next.voice.enabled) } })); } catch (e) {}
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:tutor', provLockTutor); }
       }
       if (path === '/api/admin/academy/tutor-status' && request.method === 'GET') {
         // Booleans only — no key material ever leaves this route.
@@ -32531,6 +33021,9 @@ async function handleRequest(request, env, ctx) {
         d = d || {};
         const part = String(d.part || '');
         if (part !== 'keyId' && part !== 'appKey') return json({ ok: false, error: 'validation' }, 400, origin);
+        const provLockB2 = await wsafGuardAcquire(env, 'provision:b2', 15); // Pack W2 (RA-02/RC-02)
+        if (!provLockB2) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const cur = (await env.LEADS.get('cfg:b2', { type: 'json' })) || {};
         if (cur[part]) return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
         const authH = request.headers.get('Authorization') || '';
@@ -32568,6 +33061,7 @@ async function handleRequest(request, env, ctx) {
         await env.LEADS.put('cfg:b2', JSON.stringify(cur));
         try { await acadAuditPut(env, JSON.stringify({ action: 'b2_provision', target: 'cfg:b2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(bearer) || !bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
         return json({ ok: true, part: part, complete: !!(cur.keyId && cur.appKey) }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:b2', typeof provLockB2 !== 'undefined' ? provLockB2 : null); await wsafGuardRelease(env, 'provision:r2', typeof provLockR2 !== 'undefined' ? provLockR2 : null); }
       }
       // Pack EB-8-R2-READLEG (2026-11-30): POST
       // /api/admin/academy/r2-provision — b2-provision's clone
@@ -32610,6 +33104,9 @@ async function handleRequest(request, env, ctx) {
         d = d || {};
         const part = String(d.part || '');
         if (part !== 'keyId' && part !== 'appKey') return json({ ok: false, error: 'validation' }, 400, origin);
+        const provLockR2 = await wsafGuardAcquire(env, 'provision:r2', 15); // Pack W2 (RA-02/RC-02)
+        if (!provLockR2) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const cur = (await env.LEADS.get('cfg:r2', { type: 'json' })) || {};
         if (cur[part]) return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
         const authH = request.headers.get('Authorization') || '';
@@ -32650,6 +33147,7 @@ async function handleRequest(request, env, ctx) {
         await env.LEADS.put('cfg:r2', JSON.stringify(cur));
         try { await acadAuditPut(env, JSON.stringify({ action: 'r2_provision', target: 'cfg:r2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(bearer) || !bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
         return json({ ok: true, part: part, complete: !!(cur.keyId && cur.appKey) }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:b2', typeof provLockB2 !== 'undefined' ? provLockB2 : null); await wsafGuardRelease(env, 'provision:r2', typeof provLockR2 !== 'undefined' ? provLockR2 : null); }
       }
       if (path === '/api/admin/academy/security-flags' && request.method === 'GET') {
         // Pack AcademyProtect (2026-11-11): today's harvest-anomaly
@@ -33561,6 +34059,9 @@ async function handleRequest(request, env, ctx) {
         d = d || {};
         const ak = String(d.apiKey || '');
         if (ak.length < 16 || ak.length > 256) return json({ ok: false, error: 'validation' }, 400, origin);
+        const provLockMail = await wsafGuardAcquire(env, 'provision:mail', 15); // Pack W2 (RA-02/RC-02)
+        if (!provLockMail) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const curM = (await env.LEADS.get('cfg:mail', { type: 'json' })) || {};
         if (curM.apiKey) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
         curM.provider = 'resend';
@@ -33571,6 +34072,7 @@ async function handleRequest(request, env, ctx) {
         await env.LEADS.put('cfg:mail', JSON.stringify(curM));
         try { await acadAuditPut(env, JSON.stringify({ action: 'mail_provision', target: 'cfg:mail', ip: ip, at: new Date().toISOString(), detail: { provider: 'resend' } })); } catch (e) {}
         return json({ ok: true, provider: 'resend' }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:mail', provLockMail); }
       }
       if (path === '/api/admin/mail/status' && request.method === 'GET') {
         // Booleans only — no key material ever leaves this route.
@@ -33588,6 +34090,13 @@ async function handleRequest(request, env, ctx) {
         // plant values other code paths trust.
         const key = String(d.key || '');
         if (CFG_KEYS.indexOf(key) === -1 || d.value === null || typeof d.value !== 'object' || Array.isArray(d.value) || JSON.stringify(d.value).length > 8192) return json({ ok: false, error: 'validation' }, 400, origin);
+        /* Pack W2 (RA-02/RC-02): single-flight lock per config key,
+           acquired BEFORE the prev-record read (the brick guard and
+           the backup both key off that read) and released in the
+           finally at the end of this handler. */
+        const cfgLock = await wsafGuardAcquire(env, 'config:' + key, 15);
+        if (!cfgLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const cfgPrevS = await env.LEADS.get('cfg:' + key).catch(function () { return null; });
         /* Pack W-SAFETY (C-01): brick guard — an empty-object {} body
            may not replace a NON-EMPTY existing record (that shape
@@ -33642,6 +34151,7 @@ async function handleRequest(request, env, ctx) {
         await siteKvPut(env, 'cfg:' + key, JSON.stringify(cfgWriteVal), { baseHash: cfgPrevS ? await sha256hex(cfgPrevS) : null }); // Pack SiteKvSpillway: only allow-listed non-secret cfg (cfg:platform) actually spills; secret-bearing keys degrade to the raw put inside siteKvPut
         await acadAuditPut(env, JSON.stringify({ action: 'config_set', target: key, ip: ip, at: new Date().toISOString(), detail: { prevHash: cfgBk ? cfgBk.prevHash : null, prevLen: cfgBk ? cfgBk.prevLen : 0, backupKey: cfgBk ? cfgBk.backupKey : null } })); // Pack W-SAFETY (C-01): audit carries the previous value's hash/length + backup key
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'config:' + key, cfgLock); }
       }
       if (path === '/api/admin/config' && request.method === 'GET') {
         const key = String(url.searchParams.get('key') || '').slice(0, 40);
@@ -34407,6 +34917,23 @@ async function handleRequest(request, env, ctx) {
         const serverDay = vancouverDay();
         let logEntry = null;
         try { const bl = await env.LEADS.get('backup:log', { type: 'json' }); if (Array.isArray(bl)) logEntry = bl.filter(function (b) { return b && b.ok && b.day === serverDay; })[0] || null; } catch (e) {}
+        /* Pack W2 (RA-07): ENFORCE the cross-check D-19 only
+           surfaced. (a) A log record EXISTS for the stamped day and
+           the posted keys/bytes differ -> 409 stamp_mismatch, the
+           stamp is NOT overwritten. (b) NO log record exists for the
+           day -> the stamp is unverifiable: SERVICE callers (the
+           eh-monitor flow) are accepted WITH the flag
+           (verifiedAgainstLog:false, as before); SESSION callers are
+           refused 409 stamp_unverifiable. Choice rationale: the
+           monitor's log-before-stamp ordering could NOT be proven
+           from the code available in this worker/packs — the only
+           in-worker writer, runFullBackup, writes backup:last BEFORE
+           appending backup:log, and no eh-monitor source ships in
+           the packs — so unverifiable stamps are not refused for the
+           machine flow that legitimately produces them, while a
+           human session can never plant an unverifiable stamp. */
+        if (logEntry && (logEntry.keys !== Math.floor(keysN) || logEntry.bytes !== Math.floor(bytesN))) return json({ ok: false, error: 'stamp_mismatch' }, 409, origin);
+        if (!logEntry) { const stampViaSvc = await scopedAuthed(request, env, path, request.method); if (!stampViaSvc) return json({ ok: false, error: 'stamp_unverifiable' }, 409, origin); }
         const stamp = { at: new Date().toISOString(), day: serverDay, keys: Math.floor(keysN), bytes: Math.floor(bytesN), note: String(d.note || '').slice(0, 120), stampSource: 'external-stamp', verifiedAgainstLog: !!(logEntry && logEntry.keys === Math.floor(keysN) && logEntry.bytes === Math.floor(bytesN)), logDay: logEntry ? logEntry.day : null };
         if (d.day !== undefined && String(d.day) !== serverDay) stamp.posterDayMismatch = String(d.day).slice(0, 10);
         await env.LEADS.put('backup:last', JSON.stringify(stamp));
@@ -34442,11 +34969,18 @@ async function handleRequest(request, env, ctx) {
            click-call's c2cflight 409 — the same recipient+body inside
            the window is refused instead of double-texting a person. */
         if (!(await wsafSendGuard(env, 'sms', phoneLast10(to), body))) return json({ ok: false, error: 'in_flight' }, 409, origin);
-        const sid = await sendSms(env, ccfg, to, body, { statusCallback: 'https://' + new URL(request.url).host + '/api/calls/twilio/msgstatus' }); // Pack TelephonyStronger: delivery receipts land on the shared status route
-        if (!sid) { await wsafSendRelease(env, 'sms', phoneLast10(to), body); return json({ ok: false, error: 'send_failed' }, 502, origin); }
-        let storedId = '', storeWarn = false;
-        try { const stored = await storeSms(env, { provider: ccfg.provider || 'generic', providerMsgId: typeof sid === 'string' ? sid : 'portal-' + randHex(8), direction: 'out', from: ccfg.number, to: to, body: body }, ctx); storedId = stored.id; } catch (e) { storeWarn = true; } // the text is already sent: a store failure must not read as a send failure (a portal retry would double-text) — cycle 30, Claude Low
-        return json({ ok: true, id: storedId, warning: storeWarn ? 'sent_but_unstored' : undefined }, 200, origin);
+        /* Pack W2 (RA-01/RC-01): try/finally — the flight lock is
+           released on EVERY exit after acquisition except a completed
+           send (which keeps the dedupe window, by design). */
+        let smsSent = false;
+        try {
+          const sid = await sendSms(env, ccfg, to, body, { statusCallback: 'https://' + new URL(request.url).host + '/api/calls/twilio/msgstatus' }); // Pack TelephonyStronger: delivery receipts land on the shared status route
+          if (!sid) return json({ ok: false, error: 'send_failed' }, 502, origin);
+          let storedId = '', storeWarn = false;
+          try { const stored = await storeSms(env, { provider: ccfg.provider || 'generic', providerMsgId: typeof sid === 'string' ? sid : 'portal-' + randHex(8), direction: 'out', from: ccfg.number, to: to, body: body }, ctx); storedId = stored.id; } catch (e) { storeWarn = true; } // the text is already sent: a store failure must not read as a send failure (a portal retry would double-text) — cycle 30, Claude Low
+          smsSent = true;
+          return json({ ok: true, id: storedId, warning: storeWarn ? 'sent_but_unstored' : undefined }, 200, origin);
+        } finally { if (!smsSent) await wsafSendRelease(env, 'sms', phoneLast10(to), body); }
       }
       if (path === '/api/admin/sms/read' && request.method === 'POST') {
         let d = null;
@@ -34505,23 +35039,33 @@ async function handleRequest(request, env, ctx) {
            window returns 409 instead of a duplicate WhatsApp send. */
         const waDedupeText = tpl ? ('tpl:' + String(tpl.name || '') + ':' + String(tpl.lang || '') + ':' + JSON.stringify(Array.isArray(tpl.variables) ? tpl.variables : [])) : body;
         if (!(await wsafSendGuard(env, 'wa', last, waDedupeText))) return json({ ok: false, error: 'in_flight' }, 409, origin);
-        const win = await waWindow(env, last);
-        let sid = false, sentBody = body;
-        if (tpl) {
-          const entry = waTemplates(ccfg).filter(function (t) { return t.name === String(tpl.name || '') && t.lang === String(tpl.lang || ''); })[0];
-          if (!entry) return json({ ok: false, error: 'template_not_found' }, 400, origin);
-          const vars = Array.isArray(tpl.variables) ? tpl.variables : [];
-          if (entry.sid) { sid = await sendWhatsApp(env, ccfg, to, { contentSid: entry.sid, variables: vars }); sentBody = waRenderTemplate(entry.body, vars); }
-          else { sentBody = waRenderTemplate(entry.body, vars); sid = await sendWhatsApp(env, ccfg, to, { body: sentBody }); }
-        } else {
-          // THE 24H LAW: free-form text only inside the window.
-          if (!win.open) return json({ ok: false, error: 'outside_24h_window', windowOpen: false, lastInAt: win.lastInAt, closesAt: win.closesAt }, 403, origin);
-          sid = await sendWhatsApp(env, ccfg, to, { body: body });
-        }
-        if (!sid) { await wsafSendRelease(env, 'wa', last, waDedupeText); return json({ ok: false, error: 'send_failed' }, 502, origin); } // Pack W-SAFETY (C-06): a failed send releases the dedupe guard
-        let storedId = '', storeWarn = false;
-        try { const stored = await storeWa(env, { providerMsgId: typeof sid === 'string' ? sid : 'portal-' + randHex(8), direction: 'out', from: ccfg.number, to: to, body: sentBody }); storedId = stored.id; if (stored.msg) await waThreadTouch(env, stored.msg); } catch (e) { storeWarn = true; } // sent already: a store failure must not read as a send failure (SMS parity)
-        return json({ ok: true, id: storedId, warning: storeWarn ? 'sent_but_unstored' : undefined }, 200, origin);
+        /* Pack W2 (RA-01/RC-01): try/finally — R1 released the flight
+           lock only on the provider-failure path; the
+           template_not_found (400) and outside_24h_window (403) exits
+           leaked it for the 120 s TTL and refused the corrected retry
+           with 409. Now EVERY exit after acquisition releases, except
+           a completed send (which keeps the dedupe window). */
+        let waSent = false;
+        try {
+          const win = await waWindow(env, last);
+          let sid = false, sentBody = body;
+          if (tpl) {
+            const entry = waTemplates(ccfg).filter(function (t) { return t.name === String(tpl.name || '') && t.lang === String(tpl.lang || ''); })[0];
+            if (!entry) return json({ ok: false, error: 'template_not_found' }, 400, origin);
+            const vars = Array.isArray(tpl.variables) ? tpl.variables : [];
+            if (entry.sid) { sid = await sendWhatsApp(env, ccfg, to, { contentSid: entry.sid, variables: vars }); sentBody = waRenderTemplate(entry.body, vars); }
+            else { sentBody = waRenderTemplate(entry.body, vars); sid = await sendWhatsApp(env, ccfg, to, { body: sentBody }); }
+          } else {
+            // THE 24H LAW: free-form text only inside the window.
+            if (!win.open) return json({ ok: false, error: 'outside_24h_window', windowOpen: false, lastInAt: win.lastInAt, closesAt: win.closesAt }, 403, origin);
+            sid = await sendWhatsApp(env, ccfg, to, { body: body });
+          }
+          if (!sid) return json({ ok: false, error: 'send_failed' }, 502, origin);
+          let storedId = '', storeWarn = false;
+          try { const stored = await storeWa(env, { providerMsgId: typeof sid === 'string' ? sid : 'portal-' + randHex(8), direction: 'out', from: ccfg.number, to: to, body: sentBody }); storedId = stored.id; if (stored.msg) await waThreadTouch(env, stored.msg); } catch (e) { storeWarn = true; } // sent already: a store failure must not read as a send failure (SMS parity)
+          waSent = true;
+          return json({ ok: true, id: storedId, warning: storeWarn ? 'sent_but_unstored' : undefined }, 200, origin);
+        } finally { if (!waSent) await wsafSendRelease(env, 'wa', last, waDedupeText); }
       }
       if (path === '/api/admin/whatsapp/read' && request.method === 'POST') {
         let d = null;
