@@ -18641,6 +18641,55 @@ async function tutorBankQuestion(env, lang, qid) {
   }
   return null;
 }
+// Pack R2-2 (R2-C-03, 2026-11-30): BATCHED twin of tutorBankQuestion
+// for the quiz/serve route. The old serve loop called
+// tutorBankQuestion once per served question, and each call re-read
+// the bank index AND its module chunk — a 100-question mock paid
+// ~201 sequential bank reads (p50 14.5 s, 22.2% non-JSON 503 under
+// mild burst). This loader preserves tutorBankQuestion's semantics
+// EXACTLY per question — same language order (fa -> en, others ->
+// [lang, en]), a question resolves at the first language whose index
+// carries its qmeta AND whose module chunk carries the record, a
+// qmeta hit with a missing record falls through to the next language,
+// first matching record in a chunk wins — but it reads each index at
+// most once per language and each DISTINCT module chunk at most once
+// per language, fetching the chunks of one language in PARALLEL
+// (Promise.all). A mock serve therefore costs O(distinct chunks)
+// bank reads (index + <=7 module chunks for the m1..m7 blueprint),
+// not O(questions), with wide headroom under the 50-subrequest cap.
+// firstIndex lets the caller hand in an index it already fetched for
+// the primary language, so that read is not paid twice. Returns a
+// {qid: record} map; qids absent from the map are unresolved, exactly
+// as tutorBankQuestion returning null.
+async function tutorBankQuestionsBatch(env, lang, qids, firstIndex) {
+  const langs = lang === 'fa' ? ['fa', 'en'] : [lang, 'en'];
+  const orderedLangs = [];
+  for (const lg of langs) if (orderedLangs.indexOf(lg) === -1) orderedLangs.push(lg);
+  const out = {};
+  const pending = new Set(qids);
+  for (const lg of orderedLangs) {
+    if (!pending.size) break;
+    const ix = (lg === lang && firstIndex) ? firstIndex : await tutorBankIndex(env, lg);
+    const qmeta = ix && ix.qmeta ? ix.qmeta : null;
+    if (!qmeta) continue;
+    const byMod = {};
+    for (const qid of pending) {
+      const meta = qmeta[qid];
+      if (meta && meta.m) (byMod[meta.m] = byMod[meta.m] || []).push(qid);
+    }
+    const mods = Object.keys(byMod);
+    if (!mods.length) continue;
+    const chunks = await Promise.all(mods.map(function (mod) { return tutorBankModule(env, lg, mod); }));
+    for (let i = 0; i < mods.length; i++) {
+      const chunk = chunks[i];
+      if (!chunk || !Array.isArray(chunk.questions)) continue;
+      const byId = {};
+      for (const rec of chunk.questions) if (rec && rec.id && !byId[rec.id]) byId[rec.id] = rec;
+      for (const qid of byMod[mods[i]]) if (byId[qid]) { out[qid] = byId[qid]; pending.delete(qid); }
+    }
+  }
+  return out;
+}
 function tutorTagTokens(tag) { return String(tag || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean); }
 async function tutorBankByConcept(env, lang, concept) {
   // Lesson concept tags and question concepts use the same words in
@@ -18677,7 +18726,7 @@ function tutorQuestionPayload(q) {
   return { qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, difficulty: q.difficulty || null, stem: q.stem, options: (q.options || []).map(function (o) { return { key: o.key, text: o.text }; }) };
 }
 async function tutorLoadMistakes(env, ne) {
-  try { const m = await acadKvGet(env, 'acmistakes:' + ne, { type: 'json' }); if (m && Array.isArray(m.items)) return m; } catch (e) {}
+  try { const m = await acadKvGet(env, 'acmistakes:' + ne, { type: 'json' }); if (m && Array.isArray(m.items)) { if ((m.totalEver || 0) < m.items.length) m.totalEver = m.items.length; return m; } } catch (e) {}
   return { items: [], totalEver: 0, resolvedEver: 0 };
 }
 async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs) {
@@ -24858,7 +24907,7 @@ async function handleRequest(request, env, ctx) {
     // large file surfaced as a summary FAILURE instead of a truncated
     // summary. 512KB covers 48k chars even fully multi-byte/escaped;
     // the chunker still reads at most 8 x 6,000 chars of it.
-    const bodyCapFor = function (p) { if (p === '/api/admin/academy/booklet-seed' || p === '/api/admin/academy/booklet-seed-proxy' || p === '/api/admin/academy/r2-mig-proxy' || p === '/api/internal/academy/r2-mig') return 10485760; return (p === '/api/admin/academy/b2-object' || p === '/api/admin/academy/r2-object' || p === '/api/academy/tutor/chat' || p === '/api/admin/academy/tutor-seed' || p === '/api/admin/academy/tutor-seed-proxy') ? 6291456 : (p === '/api/admin/files' ? 4718592 : ((p.indexOf('/api/admin/listings') === 0 || p === '/api/admin/settings') ? 3145728 : ((p === '/api/market-pool' || p === '/api/internal/site/kv-spill') ? 1048576 : (p === '/api/admin/brain/file-summary' ? 524288 : (p === '/api/admin/rules' ? 262144 : (p === '/api/report/property' ? 4096 : (p === '/api/admin/brain/voice' ? 12582912 : 32768))))))); };
+    const bodyCapFor = function (p) { if (p === '/api/academy/progress-sync') return 655360; if (p === '/api/admin/academy/booklet-seed' || p === '/api/admin/academy/booklet-seed-proxy' || p === '/api/admin/academy/r2-mig-proxy' || p === '/api/internal/academy/r2-mig') return 10485760; return (p === '/api/admin/academy/b2-object' || p === '/api/admin/academy/r2-object' || p === '/api/academy/tutor/chat' || p === '/api/admin/academy/tutor-seed' || p === '/api/admin/academy/tutor-seed-proxy') ? 6291456 : (p === '/api/admin/files' ? 4718592 : ((p.indexOf('/api/admin/listings') === 0 || p === '/api/admin/settings') ? 3145728 : ((p === '/api/market-pool' || p === '/api/internal/site/kv-spill') ? 1048576 : (p === '/api/admin/brain/file-summary' ? 524288 : (p === '/api/admin/rules' ? 262144 : (p === '/api/report/property' ? 4096 : (p === '/api/admin/brain/voice' ? 12582912 : 32768))))))); };
     // Pack AcademyBuildA2 (Finding 7, QC Round 3 addendum): tutor-seed rides the
     // 6 MiB cap above — the compiled EN index part is ~151 KB, far past the
     // 32 KB default that used to 413 it before the handler ran; the handler's
@@ -27101,7 +27150,8 @@ async function handleRequest(request, env, ctx) {
         const email = String(d.email || '').trim().toLowerCase();
         if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
         if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
-        const message = String(d.message || '').trim();
+        if (typeof d.message !== 'string') return json({ ok: false, error: 'invalid_message' }, 400, origin); // Pack R2-1 (R2-E-04): a non-string message used to be String()-coerced and persisted as "[object Object]"
+        const message = d.message.trim();
         if (!message || message.length > 4000) return json({ ok: false, error: 'invalid_message' }, 400, origin);
         let lang = String(d.lang || 'en').trim().toLowerCase();
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'invalid_lang' }, 400, origin);
@@ -27461,7 +27511,7 @@ async function handleRequest(request, env, ctx) {
           if (fails >= 5) { newLock.lockedUntil = nowL + 15 * 60000; newLock.fails = 0; }
           try { await acadRawPut(env, lockKeyL, JSON.stringify(newLock), 3600); } catch (e) {}
           if (newLock.lockedUntil) return json({ ok: false, error: 'locked', retryAfterMin: 15 }, 429, origin);
-          return json({ ok: false, error: 'invalid_credentials' }, 401, origin);
+          return json({ ok: false, error: 'invalid_credentials', attemptsLeft: Math.max(0, 5 - fails) }, 401, origin); // Pack R2-1 (R2-A-03): warn before the 5th-failure lock lands
         }
         const ent = await academyEntitlement(env, email, { readOnly: true });
         if (!ent.entitled) {
@@ -27535,6 +27585,7 @@ async function handleRequest(request, env, ctx) {
         if (g.resp) return g.resp;
         const progress = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
         const mistakes = await acadKvGet(env, 'acmistakes:' + g.ne, { type: 'json' }).catch(() => null);
+        if (mistakes && Array.isArray(mistakes.items) && (mistakes.totalEver || 0) < mistakes.items.length) mistakes.totalEver = mistakes.items.length; // Pack R2-1 (R2-B-03): read-side reconcile — totalEver never below the live item count
         const readiness = await acadKvGet(env, 'acready:' + g.ne, { type: 'json' }).catch(() => null);
         const attempts = {};
         for (const ak of await listAllKeys(env, 'acattempt:' + g.ne + ':', 200)) {
@@ -27555,12 +27606,36 @@ async function handleRequest(request, env, ctx) {
         if (d.progress !== undefined && d.progress !== null) {
           const prog = d.progress;
           if (typeof prog !== 'object' || typeof prog.lessons !== 'object' || prog.lessons === null || JSON.stringify(prog).length > 200000) return json({ ok: false, error: 'validation' }, 400, origin);
-          await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify({ lessons: prog.lessons }));
+          // Pack R2-1 (R2-A-01): persist lastLesson — the client sends
+          // it inside progress (progressForSync) and hydrate reads it
+          // back from GET /progress; the old write stored {lessons}
+          // only and silently dropped it. An explicit null clears
+          // (the reset payload); an omitted field preserves the
+          // stored value so a partial sync cannot erase it.
+          let lastLesson = null;
+          if (prog.lastLesson === undefined) { const curProg = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null); lastLesson = curProg && typeof curProg.lastLesson === 'string' ? curProg.lastLesson : null; }
+          else if (prog.lastLesson === null) { lastLesson = null; }
+          else if (typeof prog.lastLesson === 'string' && prog.lastLesson.length <= 40 && ACADEMY_VIDEO_LESSON_RE.test(prog.lastLesson)) { lastLesson = prog.lastLesson; }
+          else return json({ ok: false, error: 'validation' }, 400, origin);
+          await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify({ lessons: prog.lessons, lastLesson: lastLesson }));
         }
         if (d.mistakes !== undefined && d.mistakes !== null) {
           const mist = d.mistakes;
           if (typeof mist !== 'object' || !Array.isArray(mist.items) || mist.items.length > 2000 || JSON.stringify(mist).length > 400000) return json({ ok: false, error: 'validation' }, 400, origin);
-          await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify({ items: mist.items, totalEver: mist.totalEver | 0, resolvedEver: mist.resolvedEver | 0 }));
+          await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify({ items: mist.items, totalEver: Math.max(mist.totalEver | 0, mist.items.length), resolvedEver: mist.resolvedEver | 0 })); // Pack R2-1 (R2-B-03): a wholesale client write can carry a stale totalEver below its own item count (live: 183 vs 193 items) — reconcile on write
+        }
+        // Pack R2-1 (R2-B-01): student self-reset — the reset payload
+        // is the ONLY progress-sync that carries attempts + readiness
+        // (both in their empty shapes). Those fields used to be
+        // ignored, so acready: and every acattempt:* record survived
+        // a reset and resurrected on the next GET /progress. Clear
+        // exactly that key set, mirroring academyClearEngineKeys
+        // (the admin reset); progress + mistakes were overwritten
+        // above, and the tutor thread is not part of this contract.
+        const isResetSync = d.attempts !== undefined && d.attempts !== null && typeof d.attempts === 'object' && !Array.isArray(d.attempts) && Object.keys(d.attempts).length === 0 && d.readiness !== undefined && d.readiness !== null && typeof d.readiness === 'object' && !Array.isArray(d.readiness) && (!Array.isArray(d.readiness.history) || d.readiness.history.length === 0);
+        if (isResetSync) {
+          await acadKvDelete(env, 'acready:' + g.ne);
+          for (const ak of await listAllKeys(env, 'acattempt:' + g.ne + ':', 500)) { await acadKvDelete(env, ak.name); }
         }
         return json({ ok: true }, 200, origin);
       }
@@ -27722,9 +27797,16 @@ async function handleRequest(request, env, ctx) {
         if (isMock) count = 100;
         const attemptId = 'att-' + Date.now().toString(36) + '-' + randHex(6);
         const served = pool.slice().sort(function (a, b) { return (tutorHashStr(g.ne + '|' + lessonId + '|' + attemptId + ':' + a) - tutorHashStr(g.ne + '|' + lessonId + '|' + attemptId + ':' + b)) || (a < b ? -1 : 1); }).slice(0, count);
+        // Pack R2-2 (R2-C-03): ONE batched bank load for the whole
+        // serve (see tutorBankQuestionsBatch) instead of one
+        // index+chunk read pair per question. Selection above is
+        // untouched, so the served set, its order and the blueprint
+        // distribution are byte-identical to the sequential path; an
+        // unresolved qid keeps the exact bank_incomplete contract.
         const questions = [];
+        const bankRecs = await tutorBankQuestionsBatch(env, lang, served, bix);
         for (const qid of served) {
-          const qq = await tutorBankQuestion(env, lang, qid);
+          const qq = bankRecs[qid];
           if (!qq) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
           questions.push({ qid: qq.id, lessonId: qq.lessonId, moduleId: qq.moduleId, concept: qq.concept, difficulty: qq.difficulty || null, trap: qq.trap || null, stem: qq.stem, options: acadServedOptions(qq, attemptId + ':' + qid) });
         }
