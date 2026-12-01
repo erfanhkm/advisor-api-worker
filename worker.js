@@ -403,9 +403,9 @@ let statIsoId = null; // generated LAZILY (crypto.randomUUID at module scope is 
 function statIso() { if (!statIsoId) statIsoId = crypto.randomUUID(); return statIsoId; }
 let statSeq = 0;
 let statFlushChain = Promise.resolve();
-function statEmptyDoc() { return { pv: {}, ev: {}, li: {}, lang: {}, ref: {}, uv: {} }; }
+function statEmptyDoc() { return { pv: {}, ev: {}, li: {}, lang: {}, ref: {}, src: {}, uv: {} }; }
 function statAddInto(dst, src) {
-  for (const sec of ['pv', 'ev', 'li', 'lang', 'ref']) {
+  for (const sec of ['pv', 'ev', 'li', 'lang', 'ref', 'src']) {
     const sm = (src && src[sec]) || {};
     for (const k of Object.keys(sm)) { const v = sm[k]; if (typeof v === 'number' && isFinite(v)) dst[sec][k] = (dst[sec][k] || 0) + v; }
   }
@@ -447,7 +447,7 @@ async function statFold(env) {
     for (const day of days) {
       const raw = await env.LEADS.get('stat:' + day, { type: 'json' }).catch(function () { return null; });
       const doc = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : statEmptyDoc();
-      for (const sec of ['pv', 'ev', 'li', 'lang', 'ref']) if (!doc[sec] || typeof doc[sec] !== 'object') doc[sec] = {};
+      for (const sec of ['pv', 'ev', 'li', 'lang', 'ref', 'src']) if (!doc[sec] || typeof doc[sec] !== 'object') doc[sec] = {};
       if (!doc.uv || typeof doc.uv !== 'object') doc.uv = {};
       const foldedMap = Object.create(null);
       if (doc.folded && typeof doc.folded === 'object' && !Array.isArray(doc.folded)) { for (const fk of Object.keys(doc.folded)) if (/^stat:d:[A-Za-z0-9:_-]{1,120}$/.test(fk)) foldedMap[fk] = 1; }
@@ -484,7 +484,7 @@ async function statFold(env) {
 async function statReadMerged(env, day) {
   const base = await env.LEADS.get('stat:' + day, { type: 'json' }).catch(function () { return null; });
   const doc = (base && typeof base === 'object' && !Array.isArray(base)) ? base : statEmptyDoc();
-  for (const sec of ['pv', 'ev', 'li', 'lang', 'ref']) if (!doc[sec] || typeof doc[sec] !== 'object') doc[sec] = {};
+  for (const sec of ['pv', 'ev', 'li', 'lang', 'ref', 'src']) if (!doc[sec] || typeof doc[sec] !== 'object') doc[sec] = {};
   if (!doc.uv || typeof doc.uv !== 'object') doc.uv = {};
   const foldedMap = (doc.folded && typeof doc.folded === 'object' && !Array.isArray(doc.folded)) ? doc.folded : {};
   try {
@@ -497,6 +497,60 @@ async function statReadMerged(env, day) {
   } catch (e) {}
   delete doc.folded;
   return doc;
+}
+
+/* ================= PORTAL-ANALYTICS (2026-11-30) =================
+   Session-entry source classification for the portal Overview Traffic
+   section. The stat doc gains a 'src' section: ONE classified entry
+   per visit session, from the landing referrer hostname + UTM params
+   the first-party track.js beacon reports as a 'source' beacon.
+   Pageviews keep flowing through the existing pv/ref maps untouched. */
+const TRACK_BOT_UA_RE = /(bot|crawler|spider|headless|lighthouse|facebookexternalhit|slackbot|telegrambot|prerender|curl\/|wget\/|python-requests|python-urllib|go-http-client|okhttp|axios\/|node-fetch|libwww|httpclient)/i;
+function trackSanUtm(v) { return String(v == null ? '' : v).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40); }
+function trackClassify(refHost, utmSource) {
+  const utm = trackSanUtm(utmSource);
+  if (utm) return 'campaign|' + utm;
+  let h = String(refHost == null ? '' : refHost).toLowerCase().trim().slice(0, 120);
+  if (h.indexOf('www.') === 0) h = h.slice(4);
+  if (h.charAt(h.length - 1) === '.') h = h.slice(0, -1); /* QC N2: trailing-dot hostnames (google.com.) classify like the bare host */
+  if (!h) return 'direct|';
+  if (/(^|\.)google\.[a-z]{2,}(\.[a-z]{2})?$/.test(h)) return 'google|google';
+  if (h === 'bing.com' || h === 'cn.bing.com') return 'search|bing';
+  if (h === 'duckduckgo.com' || h === 'html.duckduckgo.com') return 'search|duckduckgo';
+  if (h === 'search.yahoo.com' || h === 'ca.search.yahoo.com') return 'search|yahoo';
+  if (/(^|\.)yandex\.[a-z]{2,}(\.[a-z]{2})?$/.test(h)) return 'search|yandex';
+  if (h === 'baidu.com') return 'search|baidu';
+  if (h === 'ecosia.org') return 'search|ecosia';
+  if (h === 'search.brave.com') return 'search|brave';
+  const soc = [[/(^|\.)facebook\.com$/, 'facebook'], [/(^|\.)instagram\.com$/, 'instagram'], [/(^|\.)linkedin\.com$/, 'linkedin'], [/(^|\.)tiktok\.com$/, 'tiktok'], [/^(t\.co|x\.com|twitter\.com|mobile\.twitter\.com)$/, 'x'], [/(^|\.)youtube\.com$/, 'youtube'], [/(^|\.)pinterest\.[a-z]{2,}(\.[a-z]{2})?$/, 'pinterest'], [/(^|\.)reddit\.com$/, 'reddit'], [/(^|\.)threads\.net$/, 'threads'], [/(^|\.)threads\.com$/, 'threads']];
+  for (let i = 0; i < soc.length; i++) { if (soc[i][0].test(h)) return 'social|' + soc[i][1]; }
+  return 'referral|' + h.replace(/\|/g, '-');
+}
+let trackFoldAt = 0; /* academy-scope opportunistic stat fold throttle (isolate-local) */
+/* Shared payload for GET /api/admin/stats and its academy twin:
+   the pre-PORTAL-ANALYTICS logic verbatim, plus the 'src' totals and
+   today / 7-day / 30-day windows the Overview Traffic card renders. */
+async function adminStatsPayload(env, daysParam) {
+  const days = Math.max(1, Math.min(31, parseInt(daysParam || '14', 10) || 14));
+  const series = [];
+  const tot = { pv: {}, ev: {}, li: {}, lang: {}, ref: {}, src: {}, views: 0, uniques: 0 };
+  for (let i = days - 1; i >= 0; i--) {
+    const dk = addDaysYmd(todayVancouver(), -i);
+    const doc = await statReadMerged(env, dk);
+    let views = 0, uniques = 0;
+    if (doc) {
+      Object.values(doc.pv || {}).forEach(v => { if (typeof v === 'number') views += v; });
+      uniques = Object.keys(doc.uv || {}).length;
+      ['pv', 'ev', 'li', 'lang', 'ref', 'src'].forEach(k => {
+        Object.entries(doc[k] || {}).forEach(([kk, vv]) => { if (typeof vv !== 'number' || kk === '__proto__' || kk === 'constructor' || kk === 'prototype') return; tot[k][kk] = (tot[k][kk] || 0) + vv; });
+      });
+    }
+    series.push({ day: dk, views: views, uniques: uniques });
+    tot.views += views; tot.uniques += uniques;
+  }
+  const today = series[series.length - 1] || { views: 0, uniques: 0 };
+  const win = function (n) { const sl = series.slice(-n); let v = 0, u = 0; sl.forEach(function (x) { v += x.views; u += x.uniques; }); return { views: v, uniques: u }; };
+  return { ok: true, days: days, series: series, totals: tot, today: today, windows: { d1: win(1), d7: win(7), d30: win(30) } };
 }
 
 // ---- listing performance counters (feature build 2026-10-29; single-writer
@@ -15281,7 +15335,7 @@ async function seedRunUsed(env, runId) { if (!runId) return 0; try { const c = a
 async function seedRunGuard(env, runId, projected) { const used = await seedRunUsed(env, runId); return (used + projected > SEED_PUT_BUDGET) ? { ok: false, used: used } : { ok: true, used: used }; }
 async function seedRunCommit(env, runId, used, puts) { if (!runId) return; try { await acadRawPut(env, 'seedrun:' + runId, JSON.stringify({ puts: used + puts, updatedAt: new Date().toISOString() }), 7 * 86400); } catch (e) {} }
 function scopeIsAcademyPath(path) { return path === '/api/academy' || path.indexOf('/api/academy/') === 0 || path === '/api/admin/academy' || path.indexOf('/api/admin/academy/') === 0 || path === '/api/health'; }
-function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
+function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/track') return true; /* PORTAL-ANALYTICS: each deployment counts its OWN traffic into its OWN KV */ if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
 /* Bridge positive cache (per isolate, 60 s): a validated admin token
    is re-asked at most once a minute; logout on the site side therefore
    takes ≤60 s to bite on the academy side. Negatives are NEVER cached
@@ -25410,6 +25464,9 @@ async function handleRequest(request, env, ctx) {
       // ---- public: lightweight site-traffic beacon (aggregates only, no raw logs) ----
       if (path === '/api/track' && request.method === 'POST') {
         if (limited(ip, 600, 3600000)) return json({ ok: true }, 200, origin);
+        // PORTAL-ANALYTICS: automation never counts — the beacon only
+        // runs in real browsers, so a bot UA here is a script POST.
+        if (TRACK_BOT_UA_RE.test(request.headers.get('User-Agent') || '')) return json({ ok: true }, 200, origin);
         let d = null;
         try { d = await request.json(); } catch (e) {}
         d = d || {};
@@ -25446,17 +25503,25 @@ async function handleRequest(request, env, ctx) {
         }
         const lang = String(d.lang || '').slice(0, 5);
         if (lang) bumpC(doc.lang, lang, 20);
+        // PORTAL-ANALYTICS: session-entry source attribution — one
+        // classified entry per visit session (track.js fires this
+        // once per session with the LANDING referrer + UTMs).
+        if (type === 'source') bumpC(doc.src, trackClassify(String(d.ref || '').slice(0, 120), d.utm_source), 200);
         const ref = String(d.ref || '').slice(0, 80);
         if (type === 'pageview' && ref) bumpC(doc.ref, ref, 200);
         const ua = request.headers.get('User-Agent') || '';
-        const uh = (await sha256hex(ip + '|' + ua + '|' + day)).slice(0, 16);
-        if (!Object.prototype.hasOwnProperty.call(doc.uv, uh) && (trackBuf.uvCount || 0) < 5000) { doc.uv[uh] = 1; trackBuf.uvCount = (trackBuf.uvCount || 0) + 1; }
+        if (type !== 'source') { const uh = (await sha256hex(ip + '|' + ua + '|' + day)).slice(0, 16);
+        if (!Object.prototype.hasOwnProperty.call(doc.uv, uh) && (trackBuf.uvCount || 0) < 5000) { doc.uv[uh] = 1; trackBuf.uvCount = (trackBuf.uvCount || 0) + 1; } }
         trackBuf.events++;
         if (!trackBuf.firstTs) trackBuf.firstTs = Date.now();
         if (trackBuf.events >= TRACK_FLUSH_EVENTS || Date.now() - trackBuf.firstTs >= TRACK_FLUSH_MS) {
           const p = flushTrack(env);
           if (ctx && ctx.waitUntil) ctx.waitUntil(p);
         }
+        // PORTAL-ANALYTICS: the academy deployment has no cron, so its
+        // stat deltas would expire unfolded — fold opportunistically,
+        // at most once per isolate per hour.
+        if (scopeOf(env) === 'academy' && Date.now() - trackFoldAt > 3600000) { trackFoldAt = Date.now(); const pf = statFold(env); if (ctx && ctx.waitUntil) ctx.waitUntil(pf); }
         return json({ ok: true }, 200, origin);
       }
 
@@ -29116,29 +29181,18 @@ async function handleRequest(request, env, ctx) {
 
       // ---- admin: aggregated site-traffic stats ----
       if (path === '/api/admin/stats' && request.method === 'GET') {
-        const days = Math.max(1, Math.min(31, parseInt(url.searchParams.get('days') || '14', 10) || 14));
-        const series = [];
-        const tot = { pv: {}, ev: {}, li: {}, lang: {}, ref: {}, views: 0, uniques: 0 };
-        for (let i = days - 1; i >= 0; i--) {
-          // Pack PMV1: days are VANCOUVER days (the writer keys by
-          // Vancouver day; the old UTC toISOString key missed the
-          // evening hours entirely) and the read merges any deltas the
-          // scheduled fold has not landed yet (statReadMerged).
-          const dk = addDaysYmd(todayVancouver(), -i);
-          const doc = await statReadMerged(env, dk);
-          let views = 0, uniques = 0;
-          if (doc) {
-            Object.values(doc.pv || {}).forEach(v => { if (typeof v === 'number') views += v; });
-            uniques = Object.keys(doc.uv || {}).length;
-            ['pv', 'ev', 'li', 'lang', 'ref'].forEach(k => {
-              Object.entries(doc[k] || {}).forEach(([kk, vv]) => { if (typeof vv !== 'number' || kk === '__proto__' || kk === 'constructor' || kk === 'prototype') return; tot[k][kk] = (tot[k][kk] || 0) + vv; });
-            });
-          }
-          series.push({ day: dk, views: views, uniques: uniques });
-          tot.views += views; tot.uniques += uniques;
-        }
-        const today = series[series.length - 1] || { views: 0, uniques: 0 };
-        return json({ ok: true, days: days, series: series, totals: tot, today: today }, 200, origin);
+        return json(await adminStatsPayload(env, url.searchParams.get('days')), 200, origin);
+      }
+
+      // ---- admin: Academy traffic stats (PORTAL-ANALYTICS, 2026-11-30) —
+      // twin of /api/admin/stats over the ACADEMY deployment's own stat
+      // docs (academy beacons land in ACADEMY KV). Owner session only:
+      // deliberately NOT in the scopedAuthed allowlist. The academy
+      // deployment has no cron, so the fold runs on read first —
+      // statFold is idempotent and the site's cron path is unaffected.
+      if (path === '/api/admin/academy/stats' && request.method === 'GET') {
+        try { await statFold(env); } catch (e) {}
+        return json(await adminStatsPayload(env, url.searchParams.get('days')), 200, origin);
       }
 
       // ---- admin: radar coverage ledger view (v4) — feeds the portal
