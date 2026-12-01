@@ -26986,7 +26986,7 @@ async function handleRequest(request, env, ctx) {
         if (!(await academyVideoReady(env))) return json({ ok: false, error: 'media_unavailable' }, 503, origin);
         const file = vm[3];
         const fileOk = /^[A-Za-z0-9._-]+$/.test(file) && file.indexOf('..') === -1 &&
-          (file === 'master.m3u8' || /^v\d+\.m3u8$/.test(file) || /^seg-\d{4}\.ts$/.test(file) || file === 'captions.vtt');
+          (file === 'master.m3u8' || /^v\d+\.m3u8$/.test(file) || /^seg-\d{4}\.ts$/.test(file) || file === 'captions.vtt' || file === 'captions.m3u8');
         if (!fileOk) return json({ ok: false, error: 'not_found' }, 404, origin);
         const objKey = 'media/' + vm[1] + '/' + vm[2] + '/' + file;
         if (file === 'master.m3u8' || /^v\d+\.m3u8$/.test(file)) {
@@ -26997,18 +26997,58 @@ async function handleRequest(request, env, ctx) {
           // Spec §3: every URI line in a served playlist carries the
           // same token (segment lines in variant playlists, variant +
           // caption lines in the master playlist).
-          text = text.split('\n').map(function (line) {
+          const plines = text.split('\n');
+          text = plines.map(function (line, li) {
             const t = line.trim();
             if (!t) return line;
             if (t.charAt(0) === '#') {
               if (t.indexOf('#EXT-X-MEDIA') === 0 && t.indexOf('TYPE=SUBTITLES') !== -1) {
-                return t.replace(/URI="([^"]+)"/, function (mm, uri) { return 'URI="' + uri + '?t=' + tok + '"'; });
+                // Pack ACADEMY-PILOT-PLAYBACK (2026-11-30): point the
+                // subtitle rendition at the generated captions.m3u8
+                // Media Playlist, not the raw .vtt (see the
+                // captions.m3u8 serve branch below). AVFoundation
+                // parses a rendition URI as a playlist; a raw WebVTT
+                // there is invalid, and the rendition is DEFAULT=YES,
+                // so the whole item failed on iOS (cannot-play glyph)
+                // while lenient parsers (hls.js, Chromium) played on.
+                return t.replace(/URI="([^"]+)"/, function (mm, uri) { return 'URI="' + uri.replace(/captions\.vtt$/, 'captions.m3u8') + '?t=' + tok + '"'; });
+              }
+              if (t.indexOf('#EXT-X-STREAM-INF') === 0 && t.indexOf('CODECS') === -1) {
+                // Pack ACADEMY-PILOT-PLAYBACK: declare CODECS so
+                // AVFoundation can validate variants from the master
+                // alone. The catalogue ladder is uniform (swept
+                // 178/178 renditions: v1080 = H.264 High@4.0,
+                // v720/v480 = High@3.1, audio AAC-LC everywhere).
+                let nx = '';
+                for (let k = li + 1; k < plines.length; k++) { const cand = plines[k].trim(); if (cand) { nx = cand; break; } }
+                const vc = /^v1080\.m3u8$/.test(nx) ? 'avc1.640028' : (/^v\d+\.m3u8$/.test(nx) ? 'avc1.64001f' : null);
+                if (vc) return t + ',CODECS="' + vc + ',mp4a.40.2"';
               }
               return line;
             }
             return t + '?t=' + tok;
           }).join('\n');
           return new Response(text, { status: 200, headers: academyVideoMediaHeaders('application/vnd.apple.mpegurl', origin) });
+        }
+        if (file === 'captions.m3u8') {
+          // Pack ACADEMY-PILOT-PLAYBACK (2026-11-30): serve the
+          // subtitle rendition as a spec-shaped Media Playlist that
+          // wraps the stored WebVTT file as its single segment (the
+          // token gate above has already verified this request; the
+          // segment line carries the same token). EXTINF is the
+          // VTT's own last cue end, so the subtitle timeline matches
+          // the lesson. Same private, token-gated posture as every
+          // other media file — no direct file URL is exposed.
+          const capObj = await academyVideoGet(env, 'media/' + vm[1] + '/' + vm[2] + '/captions.vtt');
+          if (!capObj) return json({ ok: false, error: 'not_found' }, 404, origin);
+          const vtt = await capObj.text();
+          let lastEnd = 0, mm2;
+          const reH = /--> (\d+):(\d{2}):(\d{2})\.(\d{3})/g;
+          while ((mm2 = reH.exec(vtt)) !== null) { const s = (+mm2[1]) * 3600 + (+mm2[2]) * 60 + (+mm2[3]) + (+mm2[4]) / 1000; if (s > lastEnd) lastEnd = s; }
+          if (!lastEnd) { const reM = /--> (\d+):(\d{2})\.(\d{3})/g; while ((mm2 = reM.exec(vtt)) !== null) { const s = (+mm2[1]) * 60 + (+mm2[2]) + (+mm2[3]) / 1000; if (s > lastEnd) lastEnd = s; } }
+          if (!lastEnd) lastEnd = 1;
+          const subBody = '#EXTM3U\n#EXT-X-VERSION:6\n#EXT-X-TARGETDURATION:' + Math.ceil(lastEnd) + '\n#EXT-X-MEDIA-SEQUENCE:0\n#EXT-X-PLAYLIST-TYPE:VOD\n#EXTINF:' + lastEnd.toFixed(3) + ',\ncaptions.vtt?t=' + url.searchParams.get('t') + '\n#EXT-X-ENDLIST\n';
+          return new Response(subBody, { status: 200, headers: academyVideoMediaHeaders('application/vnd.apple.mpegurl', origin) });
         }
         if (file === 'captions.vtt') {
           const cap = await academyVideoGet(env, objKey);
