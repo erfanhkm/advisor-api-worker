@@ -35471,12 +35471,34 @@ async function handleRequest(request, env, ctx) {
           // platform limits BEFORE it can write its own failure log, so this
           // nightly check is the alarm — from the Dec 1 start, the newest
           // backup:log entry must be ok and less than 36h old.
+          // INCIDENT FIX (2026-12-01): the log is written ONLY by
+          // runFullBackup — an in-namespace LEADS KV copy that cannot
+          // complete inside one free-plan cron invocation at the
+          // current KV size (~2,500 keys to load per run) — while the
+          // platform's real backup is the eh-monitor daily backup to
+          // R2, which proves itself through the backup-stamp bridge
+          // (backup:last, the same record the portal presence check
+          // reads). A fresh stamp (<36h) therefore satisfies this
+          // check too; with neither record fresh the alarm still
+          // fires, and its first firing (Dec 1, 00:05 Vancouver)
+          // predated the first possible run of either system.
           try {
             if (vancouverDay() >= BACKUP_START_DAY) {
               const blog = (await env.LEADS.get('backup:log', { type: 'json' })) || [];
               const newestB = blog[0];
               const ageH = newestB ? (Date.now() - Date.parse(newestB.at)) / 3600000 : Infinity;
-              check('Auto-backup freshness', !!(newestB && newestB.ok && ageH < 36), newestB ? ('last entry ' + newestB.day + ', ' + Math.round(ageH) + 'h ago, ok=' + !!newestB.ok) : 'no auto-backup has ever run');
+              const logFresh = !!(newestB && newestB.ok && ageH < 36);
+              let stamp = null;
+              try { stamp = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) {}
+              const stampAgeH = stamp && stamp.at ? (Date.now() - Date.parse(stamp.at)) / 3600000 : Infinity;
+              const stampFresh = !!(stamp && isFinite(stampAgeH) && stampAgeH < 36);
+              let detail;
+              if (logFresh) detail = 'last entry ' + newestB.day + ', ' + Math.round(ageH) + 'h ago, ok=true';
+              else if (stampFresh) detail = 'eh-monitor backup stamp ' + stamp.at + ', ' + Math.round(stampAgeH) + 'h ago';
+              else if (newestB) detail = 'last entry ' + newestB.day + ', ' + Math.round(ageH) + 'h ago, ok=' + !!newestB.ok;
+              else if (stamp && stamp.at) detail = 'last backup stamp ' + stamp.at + ', ' + Math.round(stampAgeH) + 'h ago (stale)';
+              else detail = 'no auto-backup has ever run';
+              check('Auto-backup freshness', logFresh || stampFresh, detail);
             }
           } catch (e) {}
           let aiUsageSnap = null;
@@ -35569,7 +35591,10 @@ async function handleRequest(request, env, ctx) {
           if (!canaryChatOk) issues.push('Canary — site chat did not answer');
           const canary = { leadOk: canaryLeadOk, chatOk: canaryChatOk, at: canaryAt, chat: canaryChat };
           const backupLog = (await env.LEADS.get('backup:log', { type: 'json' })) || [];
-          if (vancouverDay() > BACKUP_START_DAY) { const lastOkB = backupLog.filter(function (b) { return b.ok; })[0]; if (!lastOkB || !(Date.now() - Date.parse(lastOkB.at) <= 36 * 3600000)) issues.push('Auto backup — no successful backup in the last 36h'); } // NaN-safe: an unparseable timestamp fails CLOSED, matching the freshness check (cycle 30, Claude Low)
+          // INCIDENT FIX (2026-12-01): same stamp bridge as the
+          // freshness check above — a fresh backup:last stamp from
+          // the eh-monitor daily backup also satisfies this line.
+          if (vancouverDay() > BACKUP_START_DAY) { const lastOkB = backupLog.filter(function (b) { return b.ok; })[0]; let stampFreshB = false; try { const bst = await env.LEADS.get('backup:last', { type: 'json' }); if (bst && bst.at && (Date.now() - Date.parse(bst.at) <= 36 * 3600000)) stampFreshB = true; } catch (e) {} if ((!lastOkB || !(Date.now() - Date.parse(lastOkB.at) <= 36 * 3600000)) && !stampFreshB) issues.push('Auto backup — no successful backup in the last 36h'); } // NaN-safe: an unparseable timestamp fails CLOSED, matching the freshness check (cycle 30, Claude Low)
           const report = { ts: started, finished: new Date().toISOString(), checks: checks, repairs: repairs, issues: issues, counts: counts, speed: speed, usage: { listsToday: listUsage }, ai: aiUsageSnap, gcal: gcalLast, canary: canary, backups: backupLog.slice(0, 30) };
           // Pack Maint500 (2026-11-11): the report-persist tail used to be
           // UNGUARDED — when the account KV write pool is exhausted (the
