@@ -123,7 +123,7 @@ const TS_HOSTS = ['real-estate-platform-0aei.onrender.com', 'ehrealtybc.com', 'w
 function cors(origin) {
   const h = {
     'Access-Control-Allow-Methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CSRF-Token, Idempotency-Key',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-CSRF-Token',
     'Access-Control-Max-Age': '600',
     'Vary': 'Origin',
     'Cache-Control': 'no-store'
@@ -382,8 +382,8 @@ const SESS_CACHE_TTL = 60000;
 const sessCache = new Map(); // 'usess:<token>' -> { t, email|null }
 const BAN_CACHE_TTL = 60000;
 const banCache = new Map(); // normalized email -> { t, banned }
-const TRACK_FLUSH_EVENTS = 10; // W-TRUTH D-05: was 25 — smaller buffer, smaller eviction loss
-const TRACK_FLUSH_MS = 30000; // W-TRUTH D-05: was 60000. RESIDUAL: an isolate evicted before either threshold still loses its unflushed buffer (<=9 events / <=30s per isolate); that loss is not countable server-side (the events never reached KV), so it is bounded here and documented, not fabricated into a counter.
+const TRACK_FLUSH_EVENTS = 25;
+const TRACK_FLUSH_MS = 60000;
 let trackBuf = null; // Pack PMV1: { day, doc (this isolate's DELTA only), events, firstTs, uvCount }
 let trackFlushChain = Promise.resolve();
 // ---- Pack PMV1: traffic-stat deltas (PM P10 flushTrack fix) ----
@@ -402,7 +402,6 @@ const STAT_DELTA_TTL = 604800; // 7 days — a delta the fold somehow missed sti
 let statIsoId = null; // generated LAZILY (crypto.randomUUID at module scope is a disallowed operation — see perfIso)
 function statIso() { if (!statIsoId) statIsoId = crypto.randomUUID(); return statIsoId; }
 let statSeq = 0;
-let statFoldRunning = false; // W-TRUTH D-02: isolate-local fold overlap guard
 let statFlushChain = Promise.resolve();
 function statEmptyDoc() { return { pv: {}, ev: {}, li: {}, lang: {}, ref: {}, src: {}, uv: {} }; }
 function statAddInto(dst, src) {
@@ -435,23 +434,6 @@ function flushTrack(env) {
    double-count next run); a delta whose read returns null (propagation
    lag) is left in place — never deleted unfolded. */
 async function statFold(env) {
-  // W-TRUTH D-02: overlap guard mirroring perfFold's foldSeq check.
-  // Fold-on-read (academy stats route + opportunistic track fold) broke
-  // statFold's sole-writer contract; two racing folds could each read
-  // doc+deltas, and the later put could erase deltas the earlier fold
-  // had already deleted. Guard 1 (isolate-local): a second fold in THIS
-  // isolate aborts. Guard 2 (cross-isolate): per-day foldSeq re-read
-  // before the put — if another fold landed, abort WITHOUT writing or
-  // deleting (deltas stay outstanding; the fold is idempotent).
-  if (statFoldRunning) return { ok: false, aborted: 'fold_overlap' };
-  /* Pack W-SAFETY (B-08), composed at merge (ADMIN-PORTAL-AUDIT R1):
-     cross-isolate KV lock, checked BEFORE statFoldRunning is set so a
-     lock-abort never leaves the isolate flag stuck. A short-lived KV
-     lock (TTL-only release; the fold is idempotent, so a skipped fold
-     loses nothing and retries next tick/read) serialises folds across
-     isolates, complementing Guard 1 + the foldSeq re-reads below. */
-  try { const lkS = await env.LEADS.get('statfold:lock'); if (lkS) return { ok: false, aborted: 'fold_overlap' }; await env.LEADS.put('statfold:lock', String(Date.now()), { expirationTtl: 120 }); } catch (e) {}
-  statFoldRunning = true;
   try {
     const days = new Set([vancouverDay()]);
     let cursor;
@@ -467,7 +449,6 @@ async function statFold(env) {
       const doc = (raw && typeof raw === 'object' && !Array.isArray(raw)) ? raw : statEmptyDoc();
       for (const sec of ['pv', 'ev', 'li', 'lang', 'ref', 'src']) if (!doc[sec] || typeof doc[sec] !== 'object') doc[sec] = {};
       if (!doc.uv || typeof doc.uv !== 'object') doc.uv = {};
-      const mySeq = (raw && typeof raw === 'object' && Number(raw.foldSeq)) || 0;
       const foldedMap = Object.create(null);
       if (doc.folded && typeof doc.folded === 'object' && !Array.isArray(doc.folded)) { for (const fk of Object.keys(doc.folded)) if (/^stat:d:[A-Za-z0-9:_-]{1,120}$/.test(fk)) foldedMap[fk] = 1; }
       const mine = deltaKeys.filter(function (k) { return k.indexOf('stat:d:' + day + ':') === 0; });
@@ -484,123 +465,47 @@ async function statFold(env) {
         changed = true;
       }
       if (changed) {
-        // W-TRUTH D-02 seq check (perfFold parity): re-read before put.
-        // W-TRUTH-FIX Defect 1: the doc is fully prepared BEFORE the
-        // re-read, so the check and the put are adjacent KV calls —
-        // the narrowest window this pattern allows. RESIDUAL (honest):
-        // KV offers no compare-and-swap, so check-then-put is still
-        // not atomic; a fold landing in that single-round-trip window
-        // with an IDENTICAL delta set is harmless (idempotent totals),
-        // and the truncation put below is now separately guarded.
-        doc.foldSeq = mySeq + 1;
-        doc.folded = foldedMap; // untruncated for now — see D-03 below
-        let seqNow = mySeq;
-        try { const chk = await env.LEADS.get('stat:' + day, { type: 'json' }); seqNow = (chk && typeof chk === 'object' && Number(chk.foldSeq)) || 0; } catch (e) { continue; }
-        if (seqNow !== mySeq) continue; // another fold landed: write nothing, delete nothing
+        // Keep the folded map bounded: it only needs names whose
+        // deletes might still be outstanding — cap at the newest 400.
+        const names = Object.keys(foldedMap).slice(-400);
+        doc.folded = Object.create(null);
+        for (const n of names) doc.folded[n] = 1;
         await env.LEADS.put('stat:' + day, JSON.stringify(doc));
         foldedTotal += toDelete.length;
       }
-      // W-TRUTH D-03: deletes run BEFORE the folded map is truncated,
-      // and names whose delete FAILED are always retained in the
-      // truncated map, so a failed delete can never re-add its delta.
-      const deleteFailed = [];
-      for (const k of toDelete) { try { await env.LEADS.delete(k); } catch (e) { deleteFailed.push(k); } }
-      if (changed && Object.keys(foldedMap).length > 400) {
-        // W-TRUTH-FIX Defect 1 (HIGH): the truncation put must NEVER
-        // re-put this fold's stale in-memory doc over a NEWER fold.
-        // Re-read + foldSeq-check immediately before the put: if the
-        // stored seq has advanced past this fold's own seq (another
-        // fold landed while our deletes ran), SKIP the truncation —
-        // it is pure housekeeping (the untruncated folded map is
-        // correct, just larger) and the next fold will retry it. A
-        // failed re-read likewise skips the truncation, never guesses.
-        let truncSeqOk = false;
-        try { const chkT = await env.LEADS.get('stat:' + day, { type: 'json' }); truncSeqOk = !!(chkT && typeof chkT === 'object' && Number(chkT.foldSeq) === doc.foldSeq); } catch (e) { truncSeqOk = false; }
-        if (truncSeqOk) {
-          const keep = Object.create(null);
-          for (const fk of deleteFailed) keep[fk] = 1;
-          for (const n of Object.keys(foldedMap).slice(-400)) keep[n] = 1;
-          doc.folded = keep;
-          try { await env.LEADS.put('stat:' + day, JSON.stringify(doc)); } catch (e) {}
-        }
-      }
+      for (const k of toDelete) { try { await env.LEADS.delete(k); } catch (e) {} }
     }
     return { ok: true, folded: foldedTotal };
-  } catch (e) { return { ok: false }; } finally { statFoldRunning = false; }
+  } catch (e) { return { ok: false }; }
 }
 /* Read one day's traffic doc MERGED with any outstanding deltas (the
    stats route's view: totals + unfolded tails, skipping deltas the
    stored doc already folded — a delete may still be outstanding). */
 async function statReadMerged(env, day) {
-  // W-TRUTH D-01/D-04: honesty + pagination. A failed base read is
-  // FLAGGED on the returned doc (_readFailed) instead of silently
-  // becoming zeros; the delta list follows the KV cursor for up to
-  // 5 pages and flags _truncated when the bound is hit with a tail
-  // still outstanding. adminStatsPayload consumes these markers and
-  // strips them before responding.
-  let base = null, baseFailed = false;
-  try { base = await env.LEADS.get('stat:' + day, { type: 'json' }); } catch (e) { baseFailed = true; }
+  const base = await env.LEADS.get('stat:' + day, { type: 'json' }).catch(function () { return null; });
   const doc = (base && typeof base === 'object' && !Array.isArray(base)) ? base : statEmptyDoc();
   for (const sec of ['pv', 'ev', 'li', 'lang', 'ref', 'src']) if (!doc[sec] || typeof doc[sec] !== 'object') doc[sec] = {};
   if (!doc.uv || typeof doc.uv !== 'object') doc.uv = {};
   const foldedMap = (doc.folded && typeof doc.folded === 'object' && !Array.isArray(doc.folded)) ? doc.folded : {};
-  let listFailed = false, truncated = false, deltaErrors = 0;
   try {
-    let cursor; let pages = 0;
-    do {
-      const page = await kvList(env, { prefix: 'stat:d:' + day + ':', limit: 1000, cursor: cursor });
-      pages++;
-      for (const k of page.keys) {
-        if (Object.hasOwn(foldedMap, k.name)) continue;
-        // W-TRUTH-FIX Defect 2: a THROWING delta get is a read failure
-        // and must be distinguishable from a delta that simply reads
-        // back null (vanished / propagation lag — not an error). The
-        // old .catch-to-null conflated the two and counted both in a
-        // _deltaErrors field nothing surfaced, so the payload painted
-        // a silently short total as ok:true.
-        let d = null, dFailed = false;
-        try { d = await env.LEADS.get(k.name, { type: 'json' }); } catch (e) { dFailed = true; }
-        if (dFailed) deltaErrors++;
-        else if (d) statAddInto(doc, d);
-      }
-      cursor = page.list_complete ? undefined : page.cursor;
-      if (cursor && pages >= 5) truncated = true;
-    } while (cursor && pages < 5);
-  } catch (e) { listFailed = true; }
-  delete doc.folded; delete doc.foldSeq;
-  doc._readFailed = baseFailed || listFailed;
-  doc._truncated = truncated;
-  doc._deltaErrors = deltaErrors;
-  // W-TRUTH-FIX Defect 2: delta failures are a PARTIAL failure, kept
-  // distinct from _readFailed (base/list = total failure): the payload
-  // maps _readFailed to ok:false (D-01 pattern) and delta failures to
-  // ok:true + stale:true + deltaErrors:n (the totals may be short by
-  // the unread deltas, and the payload now says so).
-  doc._deltaFailed = deltaErrors > 0;
+    const page = await kvList(env, { prefix: 'stat:d:' + day + ':', limit: 1000 });
+    for (const k of page.keys) {
+      if (Object.hasOwn(foldedMap, k.name)) continue;
+      const d = await env.LEADS.get(k.name, { type: 'json' }).catch(function () { return null; });
+      if (d) statAddInto(doc, d);
+    }
+  } catch (e) {}
+  delete doc.folded;
   return doc;
 }
+
 /* ================= PORTAL-ANALYTICS (2026-11-30) =================
    Session-entry source classification for the portal Overview Traffic
    section. The stat doc gains a 'src' section: ONE classified entry
    per visit session, from the landing referrer hostname + UTM params
    the first-party track.js beacon reports as a 'source' beacon.
    Pageviews keep flowing through the existing pv/ref maps untouched. */
-const TRACK_BOT_UA_RE = /(bot|crawler|spider|headless|lighthouse|facebookexternalhit|meta-externalagent|bytespider|gptbot|chatgpt-user|claudebot|ccbot|amazonbot|perplexitybot|slackbot|telegrambot|prerender|curl\/|wget\/|python-requests|python-urllib|go-http-client|okhttp|axios\/|node-fetch|libwww|httpclient)/i; // W-TRUTH D-08: added Meta-ExternalAgent, Bytespider, GPTBot/ChatGPT-User, ClaudeBot, CCBot, Amazonbot, PerplexityBot (facebookexternalhit was already present)
-function trackIsBot(ua) { const u = String(ua || ''); if (!u.trim()) return true; return TRACK_BOT_UA_RE.test(u); } // W-TRUTH D-08: an empty UA is a bot/script, never a browser
-/* W-TRUTH D-07: first-party host allowlist for /api/track — the same
-   hosts track.js itself runs on. A present Origin (or, failing that,
-   Referer) whose host is not allowlisted is dropped. Absent headers
-   are allowed through (non-browser callers carry no origin; the bot
-   filter + rate limit still apply) so no new oracle is created. */
-const TRACK_ALLOWED_HOSTS = ['ehrealtybc.com', 'www.ehrealtybc.com', 'academy.ehrealtybc.com'];
-function trackOriginOk(request) {
-  try {
-    const src = request.headers.get('Origin') || request.headers.get('Referer') || '';
-    if (!src) return true;
-    const h = new URL(src).hostname.toLowerCase();
-    return TRACK_ALLOWED_HOSTS.indexOf(h) !== -1;
-  } catch (e) { return false; }
-}
+const TRACK_BOT_UA_RE = /(bot|crawler|spider|headless|lighthouse|facebookexternalhit|slackbot|telegrambot|prerender|curl\/|wget\/|python-requests|python-urllib|go-http-client|okhttp|axios\/|node-fetch|libwww|httpclient)/i;
 function trackSanUtm(v) { return String(v == null ? '' : v).toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 40); }
 function trackClassify(refHost, utmSource) {
   const utm = trackSanUtm(utmSource);
@@ -627,51 +532,27 @@ let trackFoldAt = 0; /* academy-scope opportunistic stat fold throttle (isolate-
    today / 7-day / 30-day windows the Overview Traffic card renders. */
 async function adminStatsPayload(env, daysParam) {
   const days = Math.max(1, Math.min(31, parseInt(daysParam || '14', 10) || 14));
-  // W-TRUTH D-10: windows.d30 is computed over a REAL 30-day read,
-  // regardless of the requested series length.
-  const readDays = Math.max(days, 30);
-  const seriesAll = [];
-  let anyFailed = false, anyTruncated = false, anyDeltaErrors = 0;
-  for (let i = readDays - 1; i >= 0; i--) {
+  const series = [];
+  const tot = { pv: {}, ev: {}, li: {}, lang: {}, ref: {}, src: {}, views: 0, uniques: 0 };
+  for (let i = days - 1; i >= 0; i--) {
     const dk = addDaysYmd(todayVancouver(), -i);
     const doc = await statReadMerged(env, dk);
-    if (doc && doc._readFailed) anyFailed = true;
-    if (doc && doc._truncated) anyTruncated = true;
-    if (doc && typeof doc._deltaErrors === 'number') anyDeltaErrors += doc._deltaErrors; // W-TRUTH-FIX Defect 2
     let views = 0, uniques = 0;
     if (doc) {
       Object.values(doc.pv || {}).forEach(v => { if (typeof v === 'number') views += v; });
       uniques = Object.keys(doc.uv || {}).length;
-    }
-    seriesAll.push({ day: dk, views: views, uniques: uniques, doc: doc });
-  }
-  // W-TRUTH D-01: mirror the perf route's honesty pattern — when KV
-  // reads failed, refuse to fabricate zeros. The portal's loadStats
-  // checks d.ok and keeps the previous render; the Traffic card's
-  // tfBlock likewise renders an unavailable state for !ok payloads.
-  if (anyFailed) return { ok: false, stale: true, error: 'stats_unavailable' };
-  const series = seriesAll.slice(-days).map(function (x) { return { day: x.day, views: x.views, uniques: x.uniques }; });
-  const tot = { pv: {}, ev: {}, li: {}, lang: {}, ref: {}, src: {}, views: 0, uniques: 0 };
-  for (const x of seriesAll.slice(-days)) {
-    const doc = x.doc;
-    if (doc) {
       ['pv', 'ev', 'li', 'lang', 'ref', 'src'].forEach(k => {
         Object.entries(doc[k] || {}).forEach(([kk, vv]) => { if (typeof vv !== 'number' || kk === '__proto__' || kk === 'constructor' || kk === 'prototype') return; tot[k][kk] = (tot[k][kk] || 0) + vv; });
       });
     }
-    tot.views += x.views; tot.uniques += x.uniques;
+    series.push({ day: dk, views: views, uniques: uniques });
+    tot.views += views; tot.uniques += uniques;
   }
   const today = series[series.length - 1] || { views: 0, uniques: 0 };
-  const win = function (n, arr) { const sl = arr.slice(-n); let v = 0, u = 0; sl.forEach(function (x) { v += x.views; u += x.uniques; }); return { views: v, uniques: u }; };
-  const out = { ok: true, days: days, series: series, totals: tot, today: today, windows: { d1: win(1, series), d7: win(7, series), d30: win(30, seriesAll) } };
-  if (anyTruncated) { out.truncated = true; out.stale = true; }
-  // W-TRUTH-FIX Defect 2: partial failure (one or more delta reads
-  // threw) — the totals below may be short, so the payload must not
-  // present as fully healthy: ok stays true (the base/list data IS
-  // readable) but stale:true + the exact deltaErrors count ride along.
-  if (anyDeltaErrors > 0) { out.stale = true; out.deltaErrors = anyDeltaErrors; }
-  return out;
+  const win = function (n) { const sl = series.slice(-n); let v = 0, u = 0; sl.forEach(function (x) { v += x.views; u += x.uniques; }); return { views: v, uniques: u }; };
+  return { ok: true, days: days, series: series, totals: tot, today: today, windows: { d1: win(1), d7: win(7), d30: win(30) } };
 }
+
 // ---- listing performance counters (feature build 2026-10-29; single-writer
 // redesign 2026-10-30 after the Claude F-01 review) ----
 // Aggregate counters ONLY — no per-visitor data, no PII: per listing
@@ -1017,129 +898,6 @@ async function sha256hex(s) {
   const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s));
   return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
 }
-/* ================= Pack W-SAFETY (ADMIN-PORTAL-AUDIT Round 1, 2026-11-30) =================
-   Shared helpers for the worker safety fixes (C-01/C-05/C-09 backups,
-   C-06 send dedupe, C-11 staging detection, C-12 run idempotency).
-   All helpers are fail-safe: a backup/guard failure never blocks the
-   primary operation it protects, except where a handler explicitly
-   treats the guard's answer as the control (send dedupe, staging). */
-/* C-01/C-05/C-09: copy the PREVIOUS value of a record about to be
-   replaced into 'cfgbackup:<fullKey>:<ts>' in the SAME KV (the prefix
-   matches no spill family, so it is a plain KV put), capped at the
-   newest WSAF_CFG_BACKUP_CAP copies per key, 90-day TTL. Returns
-   {backupKey, prevHash, prevLen} or null when there was no previous
-   value (or the backup itself failed — the caller proceeds; the audit
-   entry records null so the gap is visible). */
-const WSAF_CFG_BACKUP_CAP = 5;
-const WSAF_CFG_BACKUP_TTL = 90 * 86400;
-async function wsafCfgBackup(env, fullKey, prevRaw, why) {
-  if (prevRaw === null || prevRaw === undefined || prevRaw === '') return null;
-  const prevStr = String(prevRaw);
-  const ts = Date.now();
-  const prevHash = await sha256hex(prevStr);
-  const bk = 'cfgbackup:' + fullKey + ':' + ts;
-  try { await env.LEADS.put(bk, JSON.stringify({ key: fullKey, at: new Date(ts).toISOString(), why: why || '', prevHash: prevHash, prevLen: prevStr.length, value: prevStr }), { expirationTtl: WSAF_CFG_BACKUP_TTL }); } catch (e) { return null; }
-  try {
-    const page = await kvList(env, { prefix: 'cfgbackup:' + fullKey + ':', limit: 100 });
-    const names = page.keys.map(function (k) { return k.name; }).sort();
-    for (let i = 0; i < names.length - WSAF_CFG_BACKUP_CAP; i++) { try { await env.LEADS.delete(names[i]); } catch (e) {} }
-  } catch (e) {}
-  return { backupKey: bk, prevHash: prevHash, prevLen: prevStr.length };
-}
-/* C-11 staging detection. The codebase exposes NO dedicated staging
-   flag: the staging wrangler config (LINE5-STAGING) sets no [vars],
-   so scopeOf() is null there exactly as on the site deployment. The
-   signals that DO exist are (a) the request hostname — staging is
-   served as advisor-api-staging.<account>.workers.dev, and no
-   production host (advisor-api.*, advisor-academy.*, api./www.
-   ehrealtybc.com, ai-chat.*) contains the substring 'staging' — and
-   (b) an explicit env opt-in for any future config that sets one.
-   Detection is therefore: env flag OR hostname containing 'staging'.
-   Pack W-SAFETY-FIX (D1, QC verdict 2026-11-30): the first argument
-   may be a Request, a hostname string, a full URL string, or an
-   object carrying .hostname / .__wsafHost; the fetch entry also
-   stamps env.__wsafHost from the live request so request-less
-   helpers reached DURING a request (the site-spill bridge, whose
-   call sites are the generic siteKv* accessors) still see the
-   request hostname. Genuinely request-less paths (cron/scheduled)
-   have neither and rely on the env leg alone — that is why the env
-   leg is a HARD deploy precondition for staging (Pack S1): the
-   staging wrangler config MUST set exactly one of these documented
-   var names: STAGING=1 (preferred; also accepts 'true'/'yes'/
-   'staging'), WSAF_STAGING (same values), DEPLOY_ENV=staging, or
-   ENVIRONMENT=staging. No other var names are consulted. */
-function wsafHostOfArg(a) {
-  try {
-    if (!a) return '';
-    if (typeof a === 'string') { if (a.indexOf('://') !== -1) return new URL(a).hostname || ''; return a.split('/')[0].split(':')[0] || ''; }
-    if (typeof a === 'object') { if (typeof a.__wsafHost === 'string' && a.__wsafHost) return a.__wsafHost; if (typeof a.hostname === 'string' && a.hostname) return a.hostname; if (typeof a.url === 'string') return hostOf(a); }
-  } catch (e) {}
-  return '';
-}
-function wsafIsStaging(request, env) {
-  try {
-    if (env) {
-      const truthy = function (v) { if (v === true) return true; const s = String(v === undefined || v === null ? '' : v).trim().toLowerCase(); return s === '1' || s === 'true' || s === 'yes' || s === 'staging'; };
-      if (truthy(env.STAGING) || truthy(env.WSAF_STAGING)) return true;
-      if (String(env.DEPLOY_ENV || '').trim().toLowerCase() === 'staging') return true;
-      if (String(env.ENVIRONMENT || '').trim().toLowerCase() === 'staging') return true;
-      if (env.__wsafStaging === true) return true;
-      const eh = wsafHostOfArg(env.__wsafHost || '');
-      if (eh && eh.indexOf('staging') !== -1) return true;
-    }
-    const h = wsafHostOfArg(request);
-    if (h && h.indexOf('staging') !== -1) return true;
-  } catch (e) {}
-  return false;
-}
-/* C-06: send in-flight/dedupe guard, mirroring click-call's
-   'c2cflight:' pattern: the first send for (kind, recipient, body)
-   stamps 'sendflight:<kind>:<hash>' (TTL 120 s); a repeat inside the
-   window is refused by the handler with 409 in_flight. A failed send
-   releases the guard so a genuine retry is not blocked. If the guard
-   store itself errors, the guard fails OPEN (an owner-initiated send
-   must not be blocked by its own safety net). */
-/* Pack W-SAFETY-FIX (D5): the dedupe fingerprint is NORMALISED —
-   the recipient is reduced the way the existing send path does
-   (normPhone -> phoneLast10: digits only, last 10) so formatting
-   variants of one number share a fingerprint, and the text is
-   trimmed with internal whitespace runs collapsed to one space, so
-   a retyped/re-pasted 'hello  world' dedupes against 'hello world'
-   while a genuinely different body does not. The fingerprint only
-   keys the guard; the SENT body is never altered. */
-function wsafNormSendText(text) { return String(text === undefined || text === null ? '' : text).trim().replace(/\s+/g, ' '); }
-function wsafNormSendTo(to) { return phoneLast10(normPhone(to) || to); }
-async function wsafSendKey(kind, toLast10, text) { return 'sendflight:' + kind + ':' + (await sha256hex(kind + '|' + wsafNormSendTo(toLast10) + '|' + wsafNormSendText(text))).slice(0, 40); }
-async function wsafSendGuard(env, kind, toLast10, text) {
-  try {
-    const k = await wsafSendKey(kind, toLast10, text);
-    const ex = await env.LEADS.get(k);
-    if (ex) return false;
-    await env.LEADS.put(k, new Date().toISOString(), { expirationTtl: 120 });
-    return true;
-  } catch (e) { return true; }
-}
-async function wsafSendRelease(env, kind, toLast10, text) {
-  try { await env.LEADS.delete(await wsafSendKey(kind, toLast10, text)); } catch (e) {}
-}
-/* C-12: idempotency for the EB/brain "run" endpoints. A caller MAY
-   send an Idempotency-Key header; the admin gate (post-auth) records
-   'idemrun:<hash(path|key)>' as in-flight (TTL 600 s = the 10-minute
-   window), the fetch wrapper marks it done with the response status,
-   and a repeat inside the window is answered at the gate: the prior
-   result REFERENCE when done, 409 in_flight while running. No header
-   = exactly the old behaviour (no client breakage). */
-const wsafIdemReq = new WeakMap();
-function wsafIsRunPath(path) {
-  if (path === '/api/admin/followups/run' || path === '/api/admin/eb/briefing/regenerate') return true;
-  if (path === '/api/admin/eb/digest/run' || path === '/api/admin/eb/qa/run' || path === '/api/admin/eb/marketread/run' || path === '/api/admin/eb/intelligence/run') return true;
-  if (/^\/api\/admin\/eb\/itsupport\/[a-z]+\/run$/.test(path)) return true;
-  if (/^\/api\/admin\/eb\/itsupport\/security\/(audit|sweep)$/.test(path)) return true;
-  if (path === '/api/admin/brain/chat' || path === '/api/admin/brain/copy' || path === '/api/admin/brain/market-brief' || path === '/api/admin/brain/video-pack' || path === '/api/admin/brain/voice' || path === '/api/admin/brain/smoke' || path === '/api/admin/brain/calibrate' || path === '/api/admin/brain/file-summary' || path === '/api/admin/brain/predictions') return true;
-  return false;
-}
-async function wsafRunIdemKey(path, key) { return 'idemrun:' + (await sha256hex(path + '|' + String(key).slice(0, 128))).slice(0, 40); }
-
 // Pack E (RDR-01 M2/L4 + M8): pool identity normalisation (trim /
 // collapse whitespace / lowercase — the hash input is side + '|' +
 // this, so the same post in different case or spacing is ONE record,
@@ -1569,17 +1327,8 @@ async function scopedAuthed(request, env, path, method) {
   const m = h.match(/^Bearer ([0-9a-f]{48})$/);
   if (!m) return false;
   const cfg = await env.LEADS.get('cfg:' + scope, { type: 'json' });
-  if (!cfg || (!cfg.token && !cfg.tokenHash)) return false;
-  /* Pack W-SAFETY (B-04): dual-verify, hash first. NEWLY provisioned
-     scoped tokens are stored ONLY as cfg.tokenHash = sha256(token)
-     (the config POST transforms a posted token — see the C-01/B-04
-     block there); legacy records still carrying plaintext cfg.token
-     keep working via the fallback, so rotating a token through the
-     config route migrates its record to hash storage with no caller
-     breakage. */
-  if (cfg.tokenHash) { const gotH = await sha256hex(m[1]); if (timingSafeEqual(gotH, String(cfg.tokenHash))) return true; }
-  if (cfg.token) return timingSafeEqual(m[1], String(cfg.token));
-  return false;
+  if (!cfg || !cfg.token) return false;
+  return timingSafeEqual(m[1], String(cfg.token));
 }
 // Pack PMV1 (PM P11/P25): admin session tokens used to BE the KV key
 // ('tok:' + token) and there was no server-side sign-out — a copied
@@ -1601,24 +1350,6 @@ async function scopedAuthed(request, env, path, method) {
    limit at the admin gate (see the gate comment). */
 async function adminTokKeys(token) { return ['tok:' + await sha256hex(token)]; }
 const admNegCache = new Map();
-/* Pack W-SAFETY (B-01): spray accounting for authed() — distinct
-   unknown-token misses inside a 60 s window; past the threshold the
-   isolate arms admSprayUntil, during which misses are also recorded
-   in KV ('tokneg:'+hash, TTL 60 s) so OTHER isolates refuse the same
-   sprayed token with one read, and the re-read ladder is skipped.
-   Pack W-SAFETY-FIX (D7): (a) tokneg: is consulted ONLY after a real
-   tok: miss — a token that resolves on the tok: read is never
-   shadowed by a tokneg: entry; (b) the spray counter counts
-   DISTINCT token hashes per window (admMissWin.set), not raw
-   misses — repeat misses of one token (e.g. after the in-isolate
-   neg-cache expires) do not re-count. Approximation, documented:
-   the distinct set is per-isolate (in-memory); the KV counter is
-   the tokneg: entry itself, keyed by token hash, written once per
-   distinct sprayed token per window per isolate that crosses the
-   threshold — cross-isolate distinctness is therefore approximate,
-   bounded by the gate's per-IP limiter as before. */
-let admSprayUntil = 0;
-const admMissWin = { t: 0, n: 0, set: new Set() };
 async function authed(request, env) {
   const h = request.headers.get('Authorization') || '';
   const m = h.match(/^Bearer ([0-9a-f]{64})$/);
@@ -1627,18 +1358,6 @@ async function authed(request, env) {
   const negAt = admNegCache.get(keys[0]);
   if (negAt && Date.now() - negAt < 30000) return false;
   let rawExp = await siteKvGet(env, keys[0]);
-  /* Pack W-SAFETY-FIX (D7a): the KV negative cache (tokneg:) is
-     consulted ONLY here — AFTER the real tok: read above has missed
-     (and, on the academy scope, after the bridge check that follows
-     immediately below has had its chance via the ladder block's
-     ordering: a tokneg: hit returns false only when the tok: read
-     missed; a token that resolves on tok: NEVER reaches this check,
-     so a later-minted valid session can never be shadowed by a
-     tokneg: entry written during an earlier spray window). Consulted
-     only while a spray window is armed (zero extra reads in normal
-     operation); tokneg: is written only for tokens that already
-     missed everywhere during a spray. */
-  if (!rawExp && Date.now() < admSprayUntil && scopeOf(env) !== 'academy') { try { if (await env.LEADS.get('tokneg:' + keys[0].slice(4))) { if (admNegCache.size > 512) admNegCache.clear(); admNegCache.set(keys[0], Date.now()); return false; } } catch (e) {} }
   /* Pack SessFix (2026-11-10): a single KV miss on a JUST-MINTED admin
      session makes the portal's boot wave 401, and the portal answers
      any 401 with an instant sign-out that also revokes the session
@@ -1661,19 +1380,11 @@ async function authed(request, env) {
     if (await bridgeAuthed(request, env)) return true;
   }
   if (!rawExp) {
-    /* Pack W-SAFETY (B-01): the SessFix ladder is SOFTENED from
-       200+500+1000 ms / 3 re-reads to ONE 250 ms re-read. The ladder
-       existed for just-minted sessions under KV read-after-write
-       lag; no client retries with backoff inside that window, but
-       the portal's rawFetch DOES retry a 401 once after 900 ms —
-       that retry is the second propagation window, so one short
-       re-read here plus the portal retry covers the real flow,
-       while an unknown token now costs ~2 KV reads and ~250 ms
-       instead of 4 reads and ~1.7 s. Under spray the re-read is
-       skipped entirely (unknown-token cost ~= malformed cost). */
-    if (Date.now() >= admSprayUntil) {
-      await new Promise(function (r) { setTimeout(r, 250); });
+    const waits = [200, 500, 1000];
+    for (const w of waits) {
+      await new Promise(function (r) { setTimeout(r, w); });
       rawExp = await siteKvGet(env, keys[0]);
+      if (rawExp) break;
     }
   }
   const usedKey = keys[0];
@@ -1687,15 +1398,6 @@ async function authed(request, env) {
     if (await bridgeAuthed(request, env)) return true;
     if (admNegCache.size > 512) admNegCache.clear();
     admNegCache.set(keys[0], Date.now());
-    /* Pack W-SAFETY (B-01) + W-SAFETY-FIX (D7b): spray accounting —
-       >128 DISTINCT unknown token hashes inside 60 s arms the KV
-       negative-cache window and records THIS miss so peer isolates
-       refuse it with one read. Distinctness is tracked in the
-       per-isolate admMissWin.set (the KV side is the tokneg: entry
-       keyed by this token's hash, written only when the threshold
-       is crossed or the window is already armed) — a repeat miss of
-       the SAME token never re-counts. */
-    { const nwB = Date.now(); if (nwB - admMissWin.t > 60000) { admMissWin.t = nwB; admMissWin.n = 0; admMissWin.set = new Set(); } if (!admMissWin.set.has(keys[0])) { admMissWin.set.add(keys[0]); admMissWin.n = admMissWin.set.size; if (admMissWin.n > 128 || Date.now() < admSprayUntil) { admSprayUntil = nwB + 60000; try { await env.LEADS.put('tokneg:' + keys[0].slice(4), '1', { expirationTtl: 60 }); } catch (e) {} } } }
     return false;
   }
   const exp = parseInt(rawExp, 10);
@@ -3075,13 +2777,7 @@ async function runUsageAlertWatchdog(env, opts) {
 }
 
 
-/* Pack W-SAFETY-FIX (D1): reqCtx is the live Request (or hostname)
-   when the caller has one — the /api/admin/usage-split route passes
-   its request, so the academy bridge leg below applies HOSTNAME
-   detection. Request-less callers (the scheduled usage watchdog via
-   runUsageAlertWatchdog) pass nothing and rely on the env leg +
-   env.__wsafHost (unset on cron) — see wsafIsStaging. */
-async function buildUsageSplit(env, reqCtx) {
+async function buildUsageSplit(env) {
         const pctOf = function (u, l) { return (typeof u === 'number' && typeof l === 'number' && l > 0) ? Math.round(u / l * 1000) / 10 : null; };
         const RESET_UTC = 'Resets 17:00 Vancouver (00:00 UTC)';
         const siteM = [], acadM = [];
@@ -3094,9 +2790,8 @@ async function buildUsageSplit(env, reqCtx) {
           siteM.push({ key: 'ai_searches', label: 'Web searches (site AI)', used: null, limit: 150, unit: 'searches', pct: null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Same provider cascade as chats.', state: 'unreadable', note: 'The ai-chat worker could not be read this time.' });
         }
         const bcfgS = await brainCfg(env);
-        const busedD = await brainUsageDetailed(env); // W-TRUTH D-18
-        const busedS = busedD.unreadable ? null : busedD.used;
-        siteM.push({ key: 'brain', label: 'Portal brain calls', used: busedS, limit: bcfgS.dailyCap, unit: 'calls', pct: pctOf(busedS, bcfgS.dailyCap), resetText: 'Resets midnight Vancouver', resetKind: 'vancouver-day', fallback: 'Soft cap — past it the brain degrades to rules-only answers; nothing breaks.', state: busedD.unreadable ? 'unreadable' : 'ok', note: busedD.unreadable ? 'Brain usage could not be read this time (isolate buffer only: ' + busedD.bufferOnly + '); shown as unreadable rather than a false zero.' : undefined });
+        const busedS = await brainUsage(env);
+        siteM.push({ key: 'brain', label: 'Portal brain calls', used: busedS, limit: bcfgS.dailyCap, unit: 'calls', pct: pctOf(busedS, bcfgS.dailyCap), resetText: 'Resets midnight Vancouver', resetKind: 'vancouver-day', fallback: 'Soft cap — past it the brain degrades to rules-only answers; nothing breaks.', state: 'ok' });
         let listsS = null;
         try { const lvS = await env.LEADS.get('usage:lists:' + utcDay(), { type: 'json' }); listsS = (typeof lvS === 'number') ? lvS : ((lvS && typeof lvS.count === 'number') ? lvS.count : 0); } catch (e) {}
         siteM.push({ key: 'kv_lists', label: 'LEADS KV list ops', used: listsS, limit: 1000, unit: 'lists', pct: pctOf(listsS, 1000), resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Portal lists are generation-cached; reads keep working — only freshness suffers.', state: listsS === null ? 'unreadable' : 'ok' });
@@ -3123,14 +2818,14 @@ async function buildUsageSplit(env, reqCtx) {
         siteM.push({ key: 'mail_queue', label: 'Mail queue — unsent', used: mqUnsent, limit: null, unit: 'emails', pct: null, resetText: 'No reset — the queue drains only when sending is provisioned.', resetKind: 'none', fallback: 'None — mail sending is unprovisioned (cfg:mail unset, auto-send off); held mail waits for the December activation.', state: mqUnsent === null ? 'unreadable' : 'info', note: 'Unsent records only. The queue list also counts already-sent history, so its total can read higher.', extra: { oldestUnsentAt: mqOldest } });
         let bkS = null;
         try { bkS = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) {}
-        siteM.push({ key: 'kv_backup', label: 'Last KV backup (LEADS)', used: null, limit: null, unit: '', pct: null, resetText: 'Auto-backup runs nightly from Dec 1; the weekly snapshot stamps here too.', resetKind: 'none', fallback: 'In-namespace rollback copy only — the off-platform export is resilience P0-4.', state: (bkS && bkS.verifiedAgainstLog === false) ? 'unverified' : 'info', note: bkS ? ((bkS.verifiedAgainstLog === false) ? 'Backup stamp is NOT verified against backup:log — treat its keys/bytes as unconfirmed.' : null) : 'No backup stamp recorded yet.', extra: bkS ? { at: bkS.at || null, keys: bkS.keys || 0, verifiedAgainstLog: bkS.verifiedAgainstLog === undefined ? null : !!bkS.verifiedAgainstLog, unverified: bkS.verifiedAgainstLog === false } : null }); // W-TRUTH-FIX Defect 4: this reader now consults verifiedAgainstLog (only === false bites; runFullBackup stamps carry no field)
+        siteM.push({ key: 'kv_backup', label: 'Last KV backup (LEADS)', used: null, limit: null, unit: '', pct: null, resetText: 'Auto-backup runs nightly from Dec 1; the weekly snapshot stamps here too.', resetKind: 'none', fallback: 'In-namespace rollback copy only — the off-platform export is resilience P0-4.', state: 'info', note: bkS ? null : 'No backup stamp recorded yet.', extra: bkS ? { at: bkS.at || null, keys: bkS.keys || 0 } : null });
         let canS = null, maintAt = null;
         try { const ml = await env.LEADS.get('maint:last', { type: 'json' }); if (ml) { maintAt = ml.at || null; canS = ml.canary || null; } } catch (e) {}
         siteM.push({ key: 'canary', label: 'Worker health (canary)', used: null, limit: null, unit: '', pct: null, resetText: 'Checked on every maintenance run.', resetKind: 'none', fallback: 'The 5-minute failover monitor watches the public surfaces independently.', state: 'info', note: canS ? (canS.ok ? 'Last maintenance canary passed.' : 'Last maintenance canary flagged a problem — see the Maintenance report.') : 'No maintenance report yet.', extra: { at: maintAt, ok: canS ? !!canS.ok : null } });
         let au = null, auErr = null;
         try {
           const icfgS = await env.LEADS.get('cfg:internal', { type: 'json' });
-          if (icfgS && icfgS.secret && !wsafIsStaging(reqCtx || null, env)) { // Pack W-SAFETY (C-11) + W-SAFETY-FIX (D1): on staging the production academy usage bridge is not called — the card reports not_configured, fail-closed. Detection now uses the THREADED request (hostname leg) when the route supplied one, else the env leg (cron watchdog)
+          if (icfgS && icfgS.secret) {
             const ctl = new AbortController(); const tm = setTimeout(function () { ctl.abort(); }, 30000);
             const rr = await fetch('https://advisor-academy.erfanbcrealestate.workers.dev/api/internal/academy/usage', { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': String(icfgS.secret), 'User-Agent': 'advisor-api/usage-split' }, body: '{}' });
             clearTimeout(tm);
@@ -3143,12 +2838,12 @@ async function buildUsageSplit(env, reqCtx) {
           if (typeof au.kvListsToday === 'number') acadM.push({ key: 'academy_kv_lists', label: 'ACADEMY KV list ops', used: au.kvListsToday, limit: 1000, unit: 'lists', pct: pctOf(au.kvListsToday, 1000), resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Reads are generous (100k/day); list calls are cached where it matters.', state: 'ok' });
           acadM.push({ key: 'academy_kv_writes', label: 'ACADEMY KV writes', used: null, limit: 1000, unit: 'writes', pct: null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Spillway to R2 (Pack KvSpillway) is LIVE — the video migration is complete and the spillway deployed on 2026-11-12 — so logins, sessions and progress saves keep working through a cap day, and the drain replays them after the reset.', state: 'provider-metered', note: 'No self-counter exists. This account hit the cap on 2026-11-12 (tutor seed + migration audit writes); student logins were blocked until the 17:00 Vancouver reset.' });
           if (au.r2) {
-            acadM.push({ key: 'r2_storage', label: 'R2 video storage', used: (typeof au.r2.mediaBytes === 'number' ? au.r2.mediaBytes : au.r2.bytes), limit: 10737418240, unit: 'bytes', pct: pctOf((typeof au.r2.mediaBytes === 'number' ? au.r2.mediaBytes : au.r2.bytes), 10737418240), resetText: 'Storage is a monthly-cycle quota — it does not reset daily; reads are 10M/month with free egress.', resetKind: 'monthly', fallback: 'If R2 is unreachable, video reads fall back to the B2 copy automatically.', state: au.r2.truncated ? 'truncated' : 'ok', extra: { objects: au.r2.objects, mediaBytes: au.r2.mediaBytes, totalBytes: au.r2.bytes, overflowObjects: au.r2.overflowObjects, truncated: !!au.r2.truncated } }); // W-TRUTH D-25: video-storage figure is mediaBytes (media/ only); totalBytes (whole bucket incl. booklets/ + kv-overflow/) kept separately; binding-list truncated flag no longer dropped
+            acadM.push({ key: 'r2_storage', label: 'R2 video storage', used: au.r2.bytes, limit: 10737418240, unit: 'bytes', pct: pctOf(au.r2.bytes, 10737418240), resetText: 'Storage is a monthly-cycle quota — it does not reset daily; reads are 10M/month with free egress.', resetKind: 'monthly', fallback: 'If R2 is unreachable, video reads fall back to the B2 copy automatically.', state: 'ok', extra: { objects: au.r2.objects, mediaBytes: au.r2.mediaBytes, overflowObjects: au.r2.overflowObjects } });
             acadM.push({ key: 'r2_spillway', label: 'KV spillway overflow (in R2)', used: au.r2.overflowObjects, limit: null, unit: 'objects', pct: null, resetText: 'Drained back into KV after the daily reset (17:00 Vancouver).', resetKind: 'none', fallback: 'This IS the fallback working — overflow records are served from R2 until drained.', state: 'info', note: au.r2.overflowObjects > 0 ? 'Records the KV write cap diverted to R2.' : 'Empty — no spill has occurred.' });
           }
           acadM.push({ key: 'b2_backup', label: 'B2 backup copy (video)', used: null, limit: 2500, unit: 'Class B reads/day', pct: null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'B2 IS the fallback for R2 reads; the R2 copy is primary.', state: 'provider-metered', note: 'Provider-metered. The 2,500/day Class B read cap was exceeded on 2026-11-12 (verification reads). Fallback key state: ' + (au.b2 && au.b2.configured ? 'stored.' : 'NOT stored — the fallback is unarmed until a fresh key is provisioned.') });
           acadM.push({ key: 'elevenlabs', label: 'ElevenLabs credits', used: null, limit: 121759, unit: 'credits', pct: null, resetText: 'Monthly subscription cycle (Creator plan, 121,759 credits).', resetKind: 'monthly', fallback: 'None — narration pauses when the pool empties; recorded lessons are unaffected.', state: 'external', note: 'The portal cannot read this balance directly; the hourly alert job reads it live. Last live read (2026-11-13): 109,230 of 121,759 used (~90%) — already past the 80% alert line.' });
-          if (typeof au.students === 'number') acadM.push({ key: 'students', label: 'Academy student keys (unvalidated)', used: au.students, limit: null, unit: 'students', pct: null, resetText: '—', resetKind: 'none', fallback: '', state: 'info', extra: { definition: 'academy: keys whose suffix contains @ (snap: excluded), cap 5000, NO profile validation — differs by design from the Academy overview validated-profile count', truncated: !!au.studentsTruncated, sourceStore: au.sourceStore || null } }); // W-TRUTH D-23/D-24
+          if (typeof au.students === 'number') acadM.push({ key: 'students', label: 'Academy students', used: au.students, limit: null, unit: 'students', pct: null, resetText: '—', resetKind: 'none', fallback: '', state: 'info' });
         } else {
           acadM.push({ key: 'academy_bridge', label: 'Academy usage', used: null, limit: null, unit: '', pct: null, resetText: '', resetKind: 'none', fallback: '', state: 'unreadable', note: 'Academy probe failed (' + (auErr || 'unknown') + ') — Academy numbers are unavailable right now. Nothing is hidden; the probe itself failed.' });
         }
@@ -5696,8 +5391,7 @@ async function ebDigestCollect(env, fromMs, nowMs) {
   /* leads — lead: prefix listing (EB-4's read pattern: never the
      merged index; side records lead:<id>:<x> skipped) */
   try {
-    const listedL = await listAllKeysC(env, 'lead:', 1000); // W-TRUTH D-28: completeness-aware scan
-    const keys = listedL.keys; facts.leadsTruncated = !listedL.complete; facts.leadsScanned = keys.length;
+    const keys = await listAllKeys(env, 'lead:', 1000);
     const fresh = [], moved = [];
     for (const k of keys) {
       const name = String((k && k.name) || k);
@@ -5734,7 +5428,7 @@ async function ebDigestCollect(env, fromMs, nowMs) {
         if (!(t >= fromMs && t <= nowMs)) continue;
         facts.supervisor.events++;
         facts.supervisor.byType[ev.type] = (facts.supervisor.byType[ev.type] || 0) + 1;
-        if (ebIsIncident(ev)) { facts.incidentsTotal = (facts.incidentsTotal || 0) + 1; if (facts.incidents.length < 15) facts.incidents.push({ ts: ev.ts, type: ev.type, source: ev.source || '' }); } // W-TRUTH D-28: true total counted separately from the 15-item capped list
+        if (ebIsIncident(ev) && facts.incidents.length < 15) facts.incidents.push({ ts: ev.ts, type: ev.type, source: ev.source || '' });
       }
       d = new Date(d.getTime() + 86400000);
     }
@@ -5782,9 +5476,6 @@ function ebDigestCounts(facts) {
     newLeads: (typeof facts.newLeadsTotal === 'number') ? facts.newLeadsTotal : facts.newLeads.length,
     movedLeads: (typeof facts.movedLeadsTotal === 'number') ? facts.movedLeadsTotal : facts.movedLeads.length,
     incidents: facts.incidents.length,
-    incidentsTotal: (typeof facts.incidentsTotal === 'number') ? facts.incidentsTotal : facts.incidents.length, // W-TRUTH D-28
-    incidentsCapped: (((typeof facts.incidentsTotal === 'number') ? facts.incidentsTotal : facts.incidents.length) > facts.incidents.length),
-    leadsTruncated: !!facts.leadsTruncated, leadsScanned: (typeof facts.leadsScanned === 'number') ? facts.leadsScanned : null,
     supervisorEvents: facts.supervisor.events,
     maintRuns: facts.maintenance.runs,
     maintFailed: facts.maintenance.failed,
@@ -5943,12 +5634,6 @@ async function ebDigestMaybeWeekly(env, opts) {
 async function ebDigestFeed(env) {
   const out = { ok: true, digest: null, leadNotes: {}, usage: null };
   try { out.digest = await env.LEADS.get('eb:digest:latest', { type: 'json' }); } catch (e) {}
-  // W-TRUTH D-28: generatedAt + staleness ride the feed itself — a dead
-  // weekly generation must not render as current forever. Weekly
-  // cadence: stale past 8 days.
-  out.generatedAt = (out.digest && out.digest.generatedAt) || null;
-  out.ageSeconds = out.generatedAt ? Math.max(0, Math.floor((Date.now() - Date.parse(out.generatedAt)) / 1000)) : null;
-  out.stale = !(out.ageSeconds !== null && isFinite(out.ageSeconds) && out.ageSeconds <= 8 * 86400);
   try { const ln = await env.LEADS.get('eb:digest:leadnotes:latest', { type: 'json' }); if (ln && ln.notes) out.leadNotes = ln.notes; } catch (e) {}
   try { if (typeof ebBrainConsumers === 'function') { const all = await ebBrainConsumers(env); out.usage = all[EB_DIGEST_CONSUMER] || null; } } catch (e) {}
   return out;
@@ -9910,11 +9595,10 @@ async function eb8FetchJson(url, opts, timeoutMs) {
     return { status: res.status, ok: res.ok, json: j, text: text };
   } finally { clearTimeout(tm); }
 }
-async function eb8AcademyCall(env, payload, reqCtx) {
+async function eb8AcademyCall(env, payload) {
   let icfg = null;
   try { icfg = await env.LEADS.get('cfg:internal', { type: 'json' }); } catch (e) {}
   if (!icfg || !icfg.secret) return { ok: false, state: 'bridge-unconfigured' };
-  if (wsafIsStaging(reqCtx || null, env)) return { ok: false, state: 'staging-refused' }; // Pack W-SAFETY (C-11) + W-SAFETY-FIX (D1): EB-8 itsupport bridge targets the production academy host — refused on staging; reqCtx carries the live request/hostname from request-scoped callers (itsupport probe/chat/escalate routes via eb8RunProbes opts.reqCtx), request-less cron callers rely on the env leg
   try {
     const r = await eb8FetchJson(EB8_ACADEMY_URL + '/api/internal/academy/itsupport', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': String(icfg.secret), 'User-Agent': 'advisor-api/eb8-itsupport' }, body: JSON.stringify(payload || {}) }, 10000);
     if (!r.json) return { ok: false, state: 'bridge-unreachable', status: r.status };
@@ -9976,14 +9660,14 @@ const EB8_PROBES = {
       return { reachable: true, status: r.status, ok: !!(r.json && r.json.ok), brain: (r.json && r.json.brain) ? String(r.json.brain).slice(0, 60) : null };
     } catch (e) { return { reachable: false, status: 0, ok: false, error: 'fetch_failed' }; }
   } },
-  academy_health: { scope: 'academy', run: async function (env, reqCtx) {
-    const r = await eb8AcademyCall(env, { action: 'probe', probes: ['academy_health'] }, reqCtx);
+  academy_health: { scope: 'academy', run: async function (env) {
+    const r = await eb8AcademyCall(env, { action: 'probe', probes: ['academy_health'] });
     if (!r.ok) return { bridge: r.state || 'error', ok: false };
     const hit = (r.results || []).find(function (x) { return x.probe === 'academy_health'; });
     return { bridge: 'ok', ok: !!(hit && hit.ok), data: hit ? hit.data : null };
   } },
-  academy_counts: { scope: 'academy', run: async function (env, reqCtx) {
-    const r = await eb8AcademyCall(env, { action: 'probe', probes: ['academy_counts', 'academy_cfg'] }, reqCtx);
+  academy_counts: { scope: 'academy', run: async function (env) {
+    const r = await eb8AcademyCall(env, { action: 'probe', probes: ['academy_counts', 'academy_cfg'] });
     if (!r.ok) return { bridge: r.state || 'error', ok: false };
     const out = { bridge: 'ok', ok: true };
     for (const x of (r.results || [])) out[x.probe] = x.data;
@@ -10039,7 +9723,7 @@ async function eb8RunProbes(env, names, opts) {
   for (const name of picked) {
     const def = EB8_PROBES[name];
     let res;
-    try { res = { probe: name, scope: def.scope, at: new Date().toISOString(), ok: true, data: await def.run(env, opts.reqCtx || null) }; } // Pack W-SAFETY-FIX (D1): opts.reqCtx threads the live request/hostname into request-scoped probe legs (academy bridge)
+    try { res = { probe: name, scope: def.scope, at: new Date().toISOString(), ok: true, data: await def.run(env) }; }
     catch (e) { res = { probe: name, scope: def.scope, at: new Date().toISOString(), ok: false, data: { error: 'probe_failed' } }; }
     if (res.data && res.data.ok === false) res.ok = false;
     results.push(res);
@@ -11037,7 +10721,7 @@ async function eb8RulesPropose(env, probes, via) {
   return { proposals: proposals, candidates: cands.length };
 }
 
-async function eb8Chat(env, body, reqCtx) { // Pack W-SAFETY-FIX (D1): reqCtx threads the live request/hostname from the itsupport/chat route into the probe legs; internal/cron callers pass nothing (env leg)
+async function eb8Chat(env, body) {
   body = body || {};
   const message = String(body.message || '').slice(0, 2000).trim();
   if (!message) return { status: 400, body: { ok: false, error: 'validation', detail: 'message is required' } };
@@ -11067,7 +10751,7 @@ async function eb8Chat(env, body, reqCtx) { // Pack W-SAFETY-FIX (D1): reqCtx th
   }
   const sources = await eb8Retrieve(env, message);
   base.sources = sources.map(function (s) { return s.ref; });
-  const probes = await eb8RunProbes(env, eb8PlanProbes(message), { reqCtx: reqCtx || null });
+  const probes = await eb8RunProbes(env, eb8PlanProbes(message), {});
   base.probes = probes;
   const finish = async function (reply) {
     base.reply = reply;
@@ -11199,7 +10883,7 @@ async function eb8ProactiveTick(env, opts) {
     const mk = 'eb8:proactive:' + eb5YmdDigits() + ':' + sig.signal;
     let seen = null; try { seen = await env.LEADS.get(mk); } catch (e) {}
     if (seen && !opts.force) continue;
-    const probes = await eb8RunProbes(env, ['worker_health', 'brain_breakers', 'quota', 'manifest', 'receptionist_health'], { quiet: false, reqCtx: opts.reqCtx || null }); // Pack W-SAFETY-FIX (D1): proactive/run route threads its request via opts.reqCtx; the hourly cron passes none (env leg)
+    const probes = await eb8RunProbes(env, ['worker_health', 'brain_breakers', 'quota', 'manifest', 'receptionist_health'], { quiet: false });
     const diag = await eb8Diagnose(env, 'Proactive pre-diagnosis for signal ' + sig.signal + ': ' + sig.detail, probes, []);
     let card = { signal: sig.signal, detail: sig.detail, diagnosis: diag.ok ? diag.diagnosis : ('Deterministic signal (diagnosis unavailable: ' + (diag.reason || 'n/a') + '): ' + sig.detail), scope: 'site', probes: probes.map(function (p) { return { probe: p.probe, ok: p.ok }; }) };
     /* LINE4 D-EB8 (02-M12): diagnosis unavailable (cap spent / pool
@@ -11279,10 +10963,10 @@ async function eb8SelfTestRun(env, opts) {
 }
 
 /* ---------- escalation pack for Muse ---------- */
-async function eb8Escalate(env, body, reqCtx) { // Pack W-SAFETY-FIX (D1): reqCtx from the itsupport/escalate route
+async function eb8Escalate(env, body) {
   body = body || {};
   const symptom = String(body.symptom || '').slice(0, 600) || 'Unspecified IT problem';
-  const probes = await eb8RunProbes(env, eb8PlanProbes(symptom), { reqCtx: reqCtx || null });
+  const probes = await eb8RunProbes(env, eb8PlanProbes(symptom), {});
   let layer = 'worker';
   if (/turnstile|captcha|verification|sign-in|login/i.test(symptom)) layer = 'human-check / network edge';
   else if (/groq|gemini|model|quota|breaker|parked/i.test(symptom)) layer = 'Brain provider pool';
@@ -11300,12 +10984,10 @@ async function eb8Escalate(env, body, reqCtx) { // Pack W-SAFETY-FIX (D1): reqCt
 const EB8_ACADEMY_PROBES = {
   academy_health: function (env) { return { deployment: 'academy', scope: 'academy', ok: true, at: new Date().toISOString() }; },
   academy_counts: async function (env) {
-    let students = 0, contentUpdatedAt = null, studentsTruncated = false;
-    try { const listedP = await listAllKeysC(env, 'academy:', 2000); students = listedP.keys.length; studentsTruncated = !listedP.complete; } catch (e) {}
+    let students = 0, contentUpdatedAt = null;
+    try { const ks = await listAllKeys(env, 'academy:', 2000); students = ks.length; } catch (e) {}
     try { contentUpdatedAt = await acadRawGet(env, 'academy:contentUpdatedAt'); } catch (e) {}
-    // W-TRUTH D-23: this counts ALL academy: keys (snapshots, watch
-    // days, content stamp included), cap 2000 — named for what it is.
-    return { students: students, academyKeysAll: students, studentsDefinition: 'all academy: keys, cap 2000, unvalidated', studentsTruncated: studentsTruncated, sourceStore: acadD1(env) ? 'd1' : 'kv', contentUpdatedAt: contentUpdatedAt || null };
+    return { students: students, contentUpdatedAt: contentUpdatedAt || null };
   },
   academy_cfg: async function (env) {
     const has = async function (k) { try { return !!(await env.LEADS.get(k, { type: 'json' })); } catch (e) { return false; } };
@@ -11597,7 +11279,7 @@ async function eb8SecurityAudit(env) {
     }
     F('consent-spotcheck', samples === 0 || verified === samples, 'medium', samples === 0 ? 'no opt-out samples in the consent store' : (verified + '/' + samples + ' opt-out samples verify as blocked for marketing. ' + notes.join(' ')));
   } catch (e) { F('consent-spotcheck', false, 'low', 'spot-check errored'); }
-  try { const bk = await env.LEADS.get('backup:last', { type: 'json' }); const ageH = bk && bk.at ? Math.round((Date.now() - Date.parse(bk.at)) / 3600000) : null; const bkUnv = !!(bk && bk.verifiedAgainstLog === false); F('backup-presence', ageH !== null && ageH < 48 && !bkUnv, 'medium', 'latest platform backup stamp: ' + (bk ? bk.at + ' (' + ageH + 'h old, ' + (bk.keys || '?') + ' keys)' + (bkUnv ? ' — UNVERIFIED against backup:log (verifiedAgainstLog:false), presence does NOT count it as a verified backup' : '') : 'MISSING')); } catch (e) { F('backup-presence', false, 'medium', 'backup stamp unreadable'); } // W-TRUTH-FIX Defect 4: consults verifiedAgainstLog (only === false bites)
+  try { const bk = await env.LEADS.get('backup:last', { type: 'json' }); const ageH = bk && bk.at ? Math.round((Date.now() - Date.parse(bk.at)) / 3600000) : null; F('backup-presence', ageH !== null && ageH < 48, 'medium', 'latest platform backup stamp: ' + (bk ? bk.at + ' (' + ageH + 'h old, ' + (bk.keys || '?') + ' keys)' : 'MISSING')); } catch (e) { F('backup-presence', false, 'medium', 'backup stamp unreadable'); }
   try { const rh = await EB8_PROBES.receptionist_health.run(env); F('receptionist-state', !!rh.ok, 'low', 'receptionist /health ok=' + !!rh.ok + ' (its durable config lives in env vars; free-tier state is ephemeral by design)'); } catch (e) { F('receptionist-state', true, 'low', 'receptionist probe unavailable'); }
   const bad = findings.filter(function (f) { return !f.ok && (f.severity === 'high' || f.severity === 'medium'); });
   const rec = { at: new Date().toISOString(), ok: bad.length === 0, findings: findings };
@@ -12016,7 +11698,7 @@ async function eb8ExpectedSignals(env) {
   const hour = parseInt(van.hour || '0', 10);
   const age = function (iso) { return iso ? Math.round((Date.now() - Date.parse(iso)) / 60000) : null; };
   try { const lc = await env.LEADS.get('usagealert:lastcheck', { type: 'json' }); const a = age(lc && lc.at); out.push({ id: 'watchdog_tick', label: 'hourly usage watchdog', lastAt: (lc && lc.at) || null, overdue: a === null || a > 75 }); } catch (e) { out.push({ id: 'watchdog_tick', label: 'hourly usage watchdog', lastAt: null, overdue: true }); }
-  try { const bk = await env.LEADS.get('backup:last', { type: 'json' }); const a = age(bk && bk.at); const bkUnv = !!(bk && bk.verifiedAgainstLog === false); out.push({ id: 'nightly_backup', label: 'nightly platform backup', lastAt: (bk && bk.at) || null, overdue: a === null || a > 30 * 60 || bkUnv, unverified: bkUnv }); } catch (e) { out.push({ id: 'nightly_backup', label: 'nightly platform backup', lastAt: null, overdue: true }); } // W-TRUTH-FIX Defect 4: an unverified stamp (verifiedAgainstLog === false) does not satisfy this signal
+  try { const bk = await env.LEADS.get('backup:last', { type: 'json' }); const a = age(bk && bk.at); out.push({ id: 'nightly_backup', label: 'nightly platform backup', lastAt: (bk && bk.at) || null, overdue: a === null || a > 30 * 60 }); } catch (e) { out.push({ id: 'nightly_backup', label: 'nightly platform backup', lastAt: null, overdue: true }); }
   try { const m = await env.LEADS.get('eb:manifest:' + eb4VanYmd(Date.now() - 86400000)); out.push({ id: 'daily_manifest', label: 'receptionist daily manifest (yesterday)', lastAt: m ? 'present' : null, overdue: hour >= 8 && !m }); } catch (e) {}
   try { const b = await env.LEADS.get('eb:brief:' + eb5YmdDigits() + ':am'); out.push({ id: 'am_briefing', label: 'AM briefing generation', lastAt: b ? 'present' : null, overdue: hour >= 10 && !b }); } catch (e) {}
   try { const st = await env.LEADS.get('eb8:selftest:lastrun', { type: 'json' }); if (st && st.at) { const a = age(st.at); out.push({ id: 'selftest_round', label: 'synthetic self-test round', lastAt: st.at, overdue: a === null || a > 75 }); } } catch (e) {}
@@ -12122,12 +11804,6 @@ async function eb8RestoreDrill(env) {
   };
   let stamp = null; try { stamp = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) {}
   if (!stamp || !stamp.at) return fail('no_backup_stamp');
-  // W-TRUTH-FIX Defect 4: this reader consults verifiedAgainstLog —
-  // an explicitly unverified stamp is recorded on the drill record.
-  // The drill itself independently verifies the backup BODY below
-  // (count + shadow restore), so an unverified stamp does not fail
-  // the drill on its own; it is never silently trusted either.
-  const stampUnverified = stamp.verifiedAgainstLog === false;
   const day = eb4VanYmd(Date.parse(stamp.at));
   let raw = null; try { raw = await env.LEADS.get('backup:full:' + day); } catch (e) {}
   if (!raw) return fail('backup_body_missing', { day: day });
@@ -12146,7 +11822,7 @@ async function eb8RestoreDrill(env) {
   for (const k of sampleKeys) { try { const back = await env.LEADS.get(eb8TwinKey('restore:' + k)); if (back === dump.kv[k]) restored++; } catch (e) {} }
   for (const k of sampleKeys) { try { await env.LEADS.delete(eb8TwinKey('restore:' + k)); } catch (e) {} }
   if (restored !== sampleKeys.length) return fail('shadow_restore_mismatch', { day: day, restored: restored, sampled: sampleKeys.length });
-  const rec = { at: new Date().toISOString(), ok: true, day: day, count: keys.length, spotHashes: hashes, sampleRestored: restored, scope: 'twin', stampVerifiedAgainstLog: !stampUnverified, stampUnverified: stampUnverified }; // W-TRUTH-FIX Defect 4
+  const rec = { at: new Date().toISOString(), ok: true, day: day, count: keys.length, spotHashes: hashes, sampleRestored: restored, scope: 'twin' };
   try { await env.LEADS.put('eb8:restoredrill:' + eb5YmdDigits(), JSON.stringify(rec)); await env.LEADS.put('eb8:restoredrill:latest', JSON.stringify(rec)); } catch (e) {}
   await eb8Emit(env, 'itsupport.restoredrill', { ok: true, day: day, count: keys.length });
   return rec;
@@ -15539,20 +15215,7 @@ async function listAllKeysC(env, prefix, cap) {
   let cursor;
   do {
     const page = await kvList(env, { prefix: prefix, limit: 1000, cursor: cursor });
-    for (let ki = 0; ki < page.keys.length; ki++) {
-      keys.push(page.keys[ki]);
-      if (cap && keys.length >= cap) {
-        // W-TRUTH-FIX Defect 3: hitting the cap is NOT by itself
-        // truncation. Incomplete only when more keys demonstrably
-        // exist: leftover keys in this page, or a live cursor /
-        // non-complete page after this page's last key. At exactly
-        // cap with the listing drained (list_complete, no cursor)
-        // the result is COMPLETE — the old code flagged it false.
-        const moreInPage = ki < page.keys.length - 1;
-        const moreAfter = !page.list_complete && !!page.cursor;
-        return { keys: keys, complete: !(moreInPage || moreAfter) };
-      }
-    }
+    for (const k of page.keys) { keys.push(k); if (cap && keys.length >= cap) return { keys: keys, complete: false }; }
     if (page.list_complete) return { keys: keys, complete: true };
     cursor = page.cursor;
   } while (cursor);
@@ -16784,14 +16447,9 @@ async function acadListKeys(env, prefix, cap) {
   return out;
 }
 async function acadListKeysC(env, prefix, cap) {
-  // W-TRUTH-FIX Defect 3: probe with cap+1 so exactly-cap is
-  // distinguishable from over-cap (acadListKeys itself truncates at
-  // cap, which made exactly-cap indistinguishable from capped).
-  const probeCap = cap ? cap + 1 : cap;
-  const keys = await acadListKeys(env, prefix, probeCap);
+  const keys = await acadListKeys(env, prefix, cap);
   if (keys === null) return null;
-  if (cap && keys.length > cap) return { keys: keys.slice(0, cap), complete: false };
-  return { keys: keys, complete: true };
+  return { keys: keys, complete: !(cap && keys.length >= cap) };
 }
 /* KV-list-shaped page for the raw env.LEADS.list call sites. */
 async function acadKvList(env, opts) {
@@ -17001,11 +16659,10 @@ function siteSpillFamilyOf(key) {
   }
   return null;
 }
-async function siteSpillCfg(env, reqCtx) {
+async function siteSpillCfg(env) {
   const st = siteSpillState(env);
   if (!st) return null;
   if (scopeOf(env) === 'academy') return null; // inert on the Academy deployment
-  if (wsafIsStaging(reqCtx || null, env)) return null; // Pack W-SAFETY (C-11) + W-SAFETY-FIX (D1): the spill bridge targets the PRODUCTION academy host — inert on staging. The generic siteKv* call sites carry no request argument, so detection uses (in order) an explicit reqCtx where a caller threads one, env.__wsafHost stamped by the fetch entry from the LIVE request, and the env leg for genuinely request-less (cron/scheduled) paths. The staging check runs BEFORE the cfg cache below is consulted, so a cached production cfg can never arm the bridge on a staging request
   const now = Date.now();
   if (st.cfg !== undefined && now - st.probeAt < 30000) return st.cfg;
   let cfg = null;
@@ -17056,10 +16713,10 @@ async function siteSpillManifest(env, family, bypass) {
   if (manifest) st.manifests.set(family, { at: now, manifest: manifest, empty: !manifest.entries || !Object.keys(manifest.entries).length });
   return manifest;
 }
-async function siteKvPut(env, key, value, opts, reqCtx) { // Pack W-SAFETY-FIX (D1): optional reqCtx forwarded to the spill bridge's staging check (env.__wsafHost covers callers that pass none)
+async function siteKvPut(env, key, value, opts) {
   const fam = siteSpillFamilyOf(key);
   if (!fam) { await env.LEADS.put(key, value, opts); await eb7IdentIndexAfterPut(env, key, value); return; }
-  const cfg = await siteSpillCfg(env, reqCtx || null);
+  const cfg = await siteSpillCfg(env);
   if (!cfg) { await env.LEADS.put(key, value, opts); await eb7IdentIndexAfterPut(env, key, value); return; }
   let kvErr = null;
   try { await env.LEADS.put(key, value, opts); } catch (e) { kvErr = e; }
@@ -17082,7 +16739,7 @@ async function siteKvPut(env, key, value, opts, reqCtx) { // Pack W-SAFETY-FIX (
   }
   throw kvErr; // bridge down too: the write fails exactly as it does today
 }
-async function siteKvGet(env, key, opts, reqCtx) { // Pack W-SAFETY-FIX (D1): optional reqCtx forwarded to the spill bridge's staging check
+async function siteKvGet(env, key, opts) {
   const type = opts && opts.type;
   const decode = function (raw) {
     if (raw === null || raw === undefined) return null;
@@ -17091,7 +16748,7 @@ async function siteKvGet(env, key, opts, reqCtx) { // Pack W-SAFETY-FIX (D1): op
   };
   const fam = siteSpillFamilyOf(key);
   if (!fam) return env.LEADS.get(key, opts);
-  const cfg = await siteSpillCfg(env, reqCtx || null);
+  const cfg = await siteSpillCfg(env);
   if (!cfg) return env.LEADS.get(key, opts);
   let kvRaw = null;
   try { kvRaw = await env.LEADS.get(key); } catch (e) { kvRaw = null; }
@@ -17114,10 +16771,10 @@ async function siteKvGet(env, key, opts, reqCtx) { // Pack W-SAFETY-FIX (D1): op
   }
   return decode(kvRaw);
 }
-async function siteKvDelete(env, key, reqCtx) { // Pack W-SAFETY-FIX (D1): optional reqCtx forwarded to the spill bridge's staging check
+async function siteKvDelete(env, key) {
   const fam = siteSpillFamilyOf(key);
   if (!fam) { await env.LEADS.delete(key); return; }
-  const cfg = await siteSpillCfg(env, reqCtx || null);
+  const cfg = await siteSpillCfg(env);
   if (!cfg) { await env.LEADS.delete(key); return; }
   let kvErr = null;
   try { await env.LEADS.delete(key); } catch (e) { kvErr = e; }
@@ -17470,6 +17127,219 @@ async function academyAuditScan(env, pred, cap, limit, budget) {
   }
   return out;
 }
+/* ================= Pack R3-P1 (ACADEMY-FULL-AUDIT R3) =================
+   Worker write-path integrity. Design: waves/packR3-P1/DESIGN-NOTE.md.
+   (1) progress-sync MERGE semantics + payload sanitisation (C-02/C-03/
+   C-04/C-05) — the helpers below; (2) quiz/finish result-record-first
+   idempotency (C-01) — inline in the finish route; (3) student reset
+   key set completed (A-02/A-03) — inline in the sync route. */
+
+// Clamp an integer into [lo, hi]; non-numbers become dflt (never NaN,
+// never a wrapped int32 — C-04's `| 0` coercion is gone from this path).
+function r3ClampInt(v, lo, hi, dflt) {
+  if (typeof v !== 'number' || !isFinite(v)) return dflt;
+  return Math.min(hi, Math.max(lo, Math.round(v)));
+}
+// Non-wrapping counter parse (C-04): negative / non-number -> 0; above
+// 2^31-1 -> clamped to 2^31-1 (the old `| 0` wrapped 1e12 to 0).
+function r3Counter(v) {
+  if (typeof v !== 'number' || !isFinite(v) || v < 0) return 0;
+  return Math.min(2147483647, Math.floor(v));
+}
+// Nesting depth of a JSON-parsed value (C-05): scalars 0, each object /
+// array level +1. Early-exits above 20 — the caller only tests `> 20`.
+function r3Depth(v, d) {
+  if (!v || typeof v !== 'object') return 0;
+  const cur = (d || 0) + 1;
+  if (cur > 20) return cur;
+  let m = cur;
+  if (Array.isArray(v)) { for (const x of v) { const r = r3Depth(x, cur); if (r > m) m = r; if (m > 20) return m; } }
+  else { for (const k of Object.keys(v)) { const r = r3Depth(v[k], cur); if (r > m) m = r; if (m > 20) return m; } }
+  return m;
+}
+// Sanitise ONE lesson entry (C-03). Returns null for a non-object entry
+// (the caller drops it). Only the five engine fields survive; status is
+// NOT trusted from the wire — r3LessonStatus derives it at merge time.
+function r3SanitizeLesson(e) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
+  let ca = null;
+  if (typeof e.completedAt === 'number' && isFinite(e.completedAt) && e.completedAt >= 946684800000 && e.completedAt <= Date.now() + 86400000) ca = Math.round(e.completedAt);
+  return {
+    attempts: r3ClampInt(e.attempts, 0, 10000, 0),
+    bestScore: (e.bestScore === null || e.bestScore === undefined) ? null : ((typeof e.bestScore === 'number' && isFinite(e.bestScore)) ? Math.min(100, Math.max(0, Math.round(e.bestScore))) : null),
+    mastery: r3ClampInt(e.mastery, 0, 100, 0),
+    completedAt: ca
+  };
+}
+// The status derivation quiz/finish and the client engine both apply —
+// deriving (never copying) makes completion sticky for free, because it
+// follows from the sticky completedAt.
+function r3LessonStatus(x) {
+  if (x.mastery >= 80) return 'mastered';
+  if (x.completedAt) return 'completed';
+  if (x.attempts > 0 || x.bestScore !== null) return 'in_progress';
+  return 'not_started';
+}
+function r3WithStatus(x) { return { status: r3LessonStatus(x), bestScore: x.bestScore, mastery: x.mastery, attempts: x.attempts, completedAt: x.completedAt }; }
+// Per-lesson merge (C-02 algebra, DESIGN-NOTE §1.1): completed sticky
+// (earliest completedAt), bestScore / mastery / attempts = max (attempts
+// is a cumulative counter on both sides — max, never sum, so sync
+// retries and second devices cannot inflate it).
+function r3MergeLesson(storedRaw, incRaw) {
+  const s = storedRaw ? r3SanitizeLesson(storedRaw) : null;
+  const i = incRaw ? r3SanitizeLesson(incRaw) : null;
+  if (!s) return i ? r3WithStatus(i) : null;
+  if (!i) return r3WithStatus(s);
+  return r3WithStatus({
+    attempts: Math.max(s.attempts, i.attempts),
+    bestScore: (s.bestScore === null) ? i.bestScore : ((i.bestScore === null) ? s.bestScore : Math.max(s.bestScore, i.bestScore)),
+    mastery: Math.max(s.mastery, i.mastery),
+    completedAt: (s.completedAt === null) ? i.completedAt : ((i.completedAt === null) ? s.completedAt : Math.min(s.completedAt, i.completedAt))
+  });
+}
+function r3CompletedCount(lessons) {
+  let n = 0;
+  if (lessons && typeof lessons === 'object') for (const k of Object.keys(lessons)) { const e = lessons[k]; if (e && typeof e === 'object' && e.completedAt) n++; }
+  return n;
+}
+// ---- FIX ROUND (QC defects 2 + 4): mistake-item sanitisation + pure
+// union. A mistake item is sanitised on BOTH sides of the merge: null /
+// non-object items are dropped, the qid must be a string in bank-id
+// shape, `resolved` is coerced to a boolean, and at / dueAt /
+// resolvedAt are clamped to sane epoch-ms (null when not numeric).
+// All other fields pass through untouched (the engine owns them).
+const R3_QID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/;
+function r3EpochMs(v, hi) {
+  if (typeof v !== 'number' || !isFinite(v)) return null;
+  return Math.min(hi, Math.max(946684800000, Math.round(v)));
+}
+function r3SanitizeMistakeItem(it) {
+  if (!it || typeof it !== 'object' || Array.isArray(it)) return null;
+  if (typeof it.qid !== 'string' || !R3_QID_RE.test(it.qid)) return null;
+  const now = Date.now();
+  const out = Object.assign({}, it);
+  out.resolved = it.resolved === true;
+  out.at = r3EpochMs(it.at, now + 86400000);
+  out.dueAt = r3EpochMs(it.dueAt, now + 366 * 86400000);
+  if (out.dueAt === null) out.dueAt = (out.at !== null ? out.at : now) + 86400000; // dueAt always lands on a sane epoch: a garbage dueAt must not leave the item unschedulable
+  out.resolvedAt = r3EpochMs(it.resolvedAt, now + 86400000);
+  return out;
+}
+// Sanitise + dedupe an incoming item list by qid: when a qid repeats,
+// the resolved=true occurrence wins (a resolution must never be lost
+// to an unresolved duplicate); ties break to the later `at`, then to
+// the later occurrence in the list.
+function r3SanitizeMistakeList(items) {
+  const byQid = new Map();
+  for (const raw of (Array.isArray(items) ? items : [])) {
+    const it = r3SanitizeMistakeItem(raw);
+    if (!it) continue;
+    const prev = byQid.get(it.qid);
+    if (!prev) { byQid.set(it.qid, it); continue; }
+    if (it.resolved !== prev.resolved) { if (it.resolved) byQid.set(it.qid, it); continue; }
+    const pa = (typeof prev.at === 'number') ? prev.at : -1;
+    const ia = (typeof it.at === 'number') ? it.at : -1;
+    if (ia >= pa) byQid.set(it.qid, it);
+  }
+  return Array.from(byQid.values());
+}
+// Mistake-bank merge (C-02 algebra as CORRECTED by the fix round,
+// DESIGN-NOTE §1.2): PURE UNION by qid — the snapshot-horizon rule is
+// REMOVED. A stored-only item always survives: items are never deleted
+// client-side except by the explicit reset (exempt, §1.4), and resolve
+// is a flag, not a removal, so union cannot resurrect anything a
+// legitimate path deleted. Shared qid: `resolved` is sticky (resolved
+// on either side -> resolved; earliest resolvedAt kept); `reviews` =
+// max; every other field comes from the item with the later `at`
+// (tie -> incoming wins). incItems arrive pre-sanitised
+// (r3SanitizeMistakeList); stored items are sanitised here, so garbage
+// persisted before this fix is cleaned on the next merge that touches
+// the record.
+function r3MergeMistakes(stored, incItems, incTotalEver, incResolvedEver) {
+  const sByQid = new Map();
+  const sRaw = (stored && Array.isArray(stored.items)) ? stored.items : [];
+  for (const raw of sRaw) { const s = r3SanitizeMistakeItem(raw); if (s && !sByQid.has(s.qid)) sByQid.set(s.qid, s); }
+  const seen = new Set();
+  const out = [];
+  for (const it of incItems) {
+    if (!it || typeof it.qid !== 'string' || seen.has(it.qid)) continue;
+    seen.add(it.qid);
+    const s = sByQid.get(it.qid);
+    if (!s) { out.push(it); continue; }
+    const base = (typeof s.at === 'number' && typeof it.at === 'number' && s.at > it.at) ? s : it;
+    const merged = Object.assign({}, base);
+    if (s.resolved || it.resolved) {
+      merged.resolved = true;
+      const ra = [s.resolvedAt, it.resolvedAt].filter(function (x) { return typeof x === 'number' && isFinite(x); });
+      merged.resolvedAt = ra.length ? Math.min.apply(null, ra) : (base.resolvedAt || null);
+    } else merged.resolved = false;
+    merged.reviews = Math.max((typeof s.reviews === 'number' && isFinite(s.reviews)) ? s.reviews : 0, (typeof it.reviews === 'number' && isFinite(it.reviews)) ? it.reviews : 0);
+    out.push(merged);
+  }
+  for (const s of sByQid.values()) { if (!seen.has(s.qid)) { out.push(s); seen.add(s.qid); } }
+  let resolvedCount = 0;
+  for (const it of out) if (it && it.resolved) resolvedCount++;
+  return {
+    items: out,
+    totalEver: Math.max(r3Counter(stored && stored.totalEver), r3Counter(incTotalEver), out.length),
+    resolvedEver: Math.max(r3Counter(stored && stored.resolvedEver), r3Counter(incResolvedEver), resolvedCount)
+  };
+}
+// ---- FIX ROUND (QC defect 1): sync contention protocol. KV/D1 offer
+// no CAS, so a sync COMMIT is: write the merged record, settle, RE-READ
+// and verify the fresh record ABSORBS the merged one. The merge is
+// monotone, so the merged record dominates BOTH merge inputs (the
+// stored record read at the start and the incoming snapshot) —
+// absorption of the merge therefore proves both inputs are reflected
+// in what is now stored. If a concurrent writer's write landed after
+// ours and clobbered a contribution, absorption fails and we re-merge
+// against the FRESH record and rewrite (up to 3 verify rounds, then
+// one final best-effort write). The merge being a pure function of
+// (stored, incoming) is what makes the re-merge exact. Residual,
+// honestly: a clobbering write that lands after our final verify,
+// from a writer whose own read predates our first write and whose
+// stall exceeds the settle window on every round, can still win the
+// last write — the same no-CAS class as C-01's documented residual
+// (DESIGN-NOTE §1.6).
+function r3Sleep(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+function r3ProgAbsorbs(fresh, merged) {
+  if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh)) return false;
+  const fl = (fresh.lessons && typeof fresh.lessons === 'object' && !Array.isArray(fresh.lessons)) ? fresh.lessons : {};
+  for (const k of Object.keys(merged.lessons)) {
+    const fs = r3SanitizeLesson(fl[k]);
+    if (!fs) return false;
+    if (JSON.stringify(r3MergeLesson(fl[k], merged.lessons[k])) !== JSON.stringify(r3WithStatus(fs))) return false;
+  }
+  if (typeof merged.lastLesson === 'string' && fresh.lastLesson !== merged.lastLesson) return false;
+  return true;
+}
+function r3MistAbsorbs(fresh, merged) {
+  if (!fresh || typeof fresh !== 'object' || Array.isArray(fresh) || !Array.isArray(fresh.items)) return false;
+  const byQid = new Map();
+  for (const raw of fresh.items) { const s = r3SanitizeMistakeItem(raw); if (s) byQid.set(s.qid, s); }
+  for (const m of merged.items) {
+    const f = byQid.get(m.qid);
+    if (!f) return false;
+    if (m.resolved && !f.resolved) return false;
+    const mr = (typeof m.reviews === 'number' && isFinite(m.reviews)) ? m.reviews : 0;
+    const fr = (typeof f.reviews === 'number' && isFinite(f.reviews)) ? f.reviews : 0;
+    if (fr < mr) return false;
+  }
+  return r3Counter(fresh.totalEver) >= merged.totalEver && r3Counter(fresh.resolvedEver) >= merged.resolvedEver;
+}
+async function r3SyncCommit(env, key, computeMerged, absorbs, stored0) {
+  let merged = computeMerged(stored0);
+  for (let round = 0; round < 3; round++) {
+    await acadKvPut(env, key, JSON.stringify(merged));
+    await r3Sleep(150);
+    const fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
+    if (absorbs(fresh, merged)) return merged;
+    merged = computeMerged(fresh);
+  }
+  await acadKvPut(env, key, JSON.stringify(merged));
+  return merged;
+}
+
 async function academyClearEngineKeys(env, ne) {
   // §4.6 as amended by Scan Line 3 N2 (2026-11-11): reset clears the
   // three engine keys AND every acattempt: record — attempt history
@@ -17487,7 +17357,7 @@ async function academyClearEngineKeys(env, ne) {
     if (await acadKvGet(env, p + ne) !== null) keys.push(p + ne);
     await acadKvDelete(env, p + ne);
   }
-  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':', 500)) {
+  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':')) {
     keys.push(ak.name);
     await acadKvDelete(env, ak.name);
   }
@@ -18384,11 +18254,8 @@ async function bookletServiceOk(request, env) {
     const m = h.match(/^Bearer ([0-9a-f]{48})$/);
     if (!m) return false;
     const svc = await env.LEADS.get('cfg:service', { type: 'json' });
-    if (!svc || (!svc.token && !svc.tokenHash)) return false;
-    /* Pack W-SAFETY (B-04): same dual-verify as scopedAuthed. */
-    if (svc.tokenHash) { const gotH2 = await sha256hex(m[1]); if (timingSafeEqual(gotH2, String(svc.tokenHash))) return true; }
-    if (svc.token) return timingSafeEqual(String(svc.token), m[1]);
-    return false;
+    if (!svc || !svc.token) return false;
+    return timingSafeEqual(String(svc.token), m[1]);
   } catch (e) { return false; }
 }
 /* Student sessions (BookletFix, 2026-11-11): the student portal signs
@@ -21031,7 +20898,7 @@ async function puToday(env) {
     }
     const byDT = function (a, b) { return String(a.date + ' ' + a.time).localeCompare(String(b.date + ' ' + b.time)); };
     t.sort(byDT); tm.sort(byDT); awaiting.sort(byDT);
-    const vres = { today: t, tomorrow: tm, awaiting: awaiting.slice(0, 10), awaitingCount: awaiting.length, total: vs.total }; // W-TRUTH D-12: same merged summary (puViewingSummary over vidxMergedIds) as Desk/Overview
+    const vres = { today: t, tomorrow: tm, awaiting: awaiting.slice(0, 10), awaitingCount: awaiting.length };
     if (vs.partial) vres.truncated = true;
     return vres;
   }));
@@ -22337,33 +22204,6 @@ async function brainUsage(env) {
   } catch (e) {}
   if (brainBuf.day === day) total += brainBuf.usage;
   return total;
-}
-/* W-TRUTH D-18: detailed sibling of brainUsage. brainUsage's numeric
-   return is load-bearing for ~10 callers (cap comparisons, status
-   payloads), so it is unchanged; THIS variant carries the honesty
-   marker: when the stored total cannot be read, used is null and
-   unreadable:true instead of the bare isolate buffer masquerading as
-   the day total (which inflated "left" to the full cap). */
-async function brainUsageDetailed(env) {
-  const day = todayVancouver();
-  let total = 0;
-  try { total = brainUsageParse(await env.LEADS.get('brain:usage:' + day)); }
-  catch (e) { return { used: null, stale: true, unreadable: true, day: day, bufferOnly: (brainBuf.day === day) ? brainBuf.usage : 0 }; }
-  try {
-    const meta = await brainFoldedMap(env);
-    let cursor;
-    do {
-      const page = await kvList(env, { prefix: 'brain:d:' + day + ':', limit: 1000, cursor: cursor });
-      for (const k of page.keys) {
-        if (meta.u[k.name]) continue;
-        const d = await env.LEADS.get(k.name, { type: 'json' }).catch(function () { return null; });
-        if (d && typeof d.usage === 'number' && isFinite(d.usage)) total += d.usage;
-      }
-      cursor = page.list_complete ? undefined : page.cursor;
-    } while (cursor);
-  } catch (e) { return { used: null, stale: true, unreadable: true, day: day, bufferOnly: (brainBuf.day === day) ? brainBuf.usage : 0 }; }
-  if (brainBuf.day === day) total += brainBuf.usage;
-  return { used: total, stale: false, unreadable: false, day: day };
 }
 async function brainLogRead(env) {
   let stored = [];
@@ -24598,10 +24438,6 @@ async function handleRequest(request, env, ctx) {
       const dem = dbd && typeof dbd.email === 'string' ? dbd.email.trim().toLowerCase() : '';
       if (!dem || !EMAIL_RE.test(dem)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
       const dne = normEmail(dem);
-      /* Pack W-SAFETY (C-02): the internal cascade requires the same
-         typed confirm (body.confirm == target email); its only
-         caller, the purge-student proxy, forwards it. */
-      if (!dbd || typeof dbd.confirm !== 'string' || normEmail(dbd.confirm) !== dne) return json({ ok: false, error: 'confirm_required' }, 400, origin);
       const dkey = 'academy:' + dne;
       const dcur = await acadKvGet(env, dkey);
       if (dcur === null || dcur === undefined) return json({ ok: true, deleted: false }, 200, origin);
@@ -24869,10 +24705,10 @@ async function handleRequest(request, env, ctx) {
         uout.tutor = { configured: tutorReady(tcfgU), day: tdayU, globalUsed: await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':_global'), globalCap: capsU.global, perStudentCap: capsU.perStudent, perProvider: provU, voiceUsed: await tutorUsageCount(env, 'tutor:voiceusage:' + tdayU + ':_global') };
       } catch (e) { uout.tutor = null; }
       try {
-        const listedU = await listAllKeysC(env, 'academy:', 5000); const namesU = listedU.keys; // W-TRUTH D-23
+        const namesU = await listAllKeys(env, 'academy:', 5000);
         let nU = 0;
         for (const k of namesU) { const suf = String(k.name || k).slice('academy:'.length); if (suf.indexOf('@') > 0 && suf.indexOf('snap:') !== 0) nU++; }
-        uout.students = nU; uout.studentsTruncated = !listedU.complete; uout.studentsDefinition = 'academy: keys with @ suffix (snap: excluded), cap 5000, unvalidated'; uout.sourceStore = acadD1(env) ? 'd1' : 'kv'; // W-TRUTH D-23/D-24
+        uout.students = nU;
       } catch (e) { uout.students = null; }
       if (env.ACADEMY_VIDEO) {
         try {
@@ -24885,7 +24721,7 @@ async function handleRequest(request, env, ctx) {
             truncated = !!page.truncated;
             cursor = page.truncated ? page.cursor : undefined;
           } while (cursor && pages < 60);
-          uout.r2 = { objects: objects, bytes: bytes, mediaBytes: mediaBytes, overflowObjects: overflow, truncated: truncated || (!!cursor && pages >= 60) }; // W-TRUTH D-25: page-cap exit also counts as truncated
+          uout.r2 = { objects: objects, bytes: bytes, mediaBytes: mediaBytes, overflowObjects: overflow, truncated: truncated };
         } catch (e) { uout.r2 = null; }
       } else uout.r2 = null;
       try { const lvU = await env.LEADS.get('usage:lists:' + utcDay(), { type: 'json' }); uout.kvListsToday = (typeof lvU === 'number') ? lvU : ((lvU && typeof lvU.count === 'number') ? lvU.count : 0); } catch (e) { uout.kvListsToday = null; }
@@ -25890,19 +25726,9 @@ async function handleRequest(request, env, ctx) {
       // ---- public: lightweight site-traffic beacon (aggregates only, no raw logs) ----
       if (path === '/api/track' && request.method === 'POST') {
         if (limited(ip, 600, 3600000)) return json({ ok: true }, 200, origin);
-        // W-TRUTH D-07 + W-TRUTH-FIX Defect 5: cross-origin posts are
-        // dropped silently with a response INDISTINGUISHABLE from an
-        // accepted or bot-dropped beacon ({ok:true} — no dropped flag,
-        // which was an oracle for the origin check's verdict). RESIDUAL
-        // (honest): this stops honest-browser cross-site posts only —
-        // a non-browser caller can spoof an allowlisted Origin or send
-        // none (absent headers pass by design); the bot filter + rate
-        // limit are the remaining gates.
-        if (!trackOriginOk(request)) return json({ ok: true }, 200, origin);
         // PORTAL-ANALYTICS: automation never counts — the beacon only
         // runs in real browsers, so a bot UA here is a script POST.
-        // W-TRUTH D-08: trackIsBot also drops an EMPTY UA.
-        if (trackIsBot(request.headers.get('User-Agent') || '')) return json({ ok: true }, 200, origin);
+        if (TRACK_BOT_UA_RE.test(request.headers.get('User-Agent') || '')) return json({ ok: true }, 200, origin);
         let d = null;
         try { d = await request.json(); } catch (e) {}
         d = d || {};
@@ -27990,39 +27816,120 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, email, false, origin);
         if (g.resp) return g.resp;
+        // Pack R3-P1 (R3-C-02) + FIX ROUND (QC defect 3) + MINI-FIX
+        // (transition-compatible reset detection, DESIGN-NOTE §1.4):
+        // reset semantics fire iff (a) the payload carries the explicit
+        // reset:true marker (the new client contract — the marker is
+        // the intent, so any accompanying shape fires), OR (b) the
+        // TRANSITIONAL legacy rule: the pre-push portal's reset call
+        // site sends NO marker but its payload is FULLY empty (empty
+        // attempts, empty readiness history, empty progress.lessons,
+        // empty mistakes.items, totalEver 0) — that exact all-empty
+        // shape fires too, so the currently-served client keeps a
+        // working reset until the marked client is confirmed live.
+        // A content-carrying payload without the marker (QC defect 3's
+        // smuggle shape: empty attempts/readiness alongside FULL
+        // progress/mistakes) can NEVER fire under (b) and stays a
+        // normal merge sync.
+        const emptyAttemptsShape = d.attempts !== undefined && d.attempts !== null && typeof d.attempts === 'object' && !Array.isArray(d.attempts) && Object.keys(d.attempts).length === 0;
+        const emptyReadinessShape = d.readiness !== undefined && d.readiness !== null && typeof d.readiness === 'object' && !Array.isArray(d.readiness) && (!Array.isArray(d.readiness.history) || d.readiness.history.length === 0);
+        const legacyFullyEmpty = emptyAttemptsShape && emptyReadinessShape && d.progress !== undefined && d.progress !== null && typeof d.progress === 'object' && !Array.isArray(d.progress) && d.progress.lessons !== undefined && d.progress.lessons !== null && typeof d.progress.lessons === 'object' && !Array.isArray(d.progress.lessons) && Object.keys(d.progress.lessons).length === 0 && d.mistakes !== undefined && d.mistakes !== null && typeof d.mistakes === 'object' && !Array.isArray(d.mistakes) && Array.isArray(d.mistakes.items) && d.mistakes.items.length === 0 && (d.mistakes.totalEver === undefined || d.mistakes.totalEver === null ? 0 : d.mistakes.totalEver) === 0;
+        const isResetSync = d.reset === true || legacyFullyEmpty;
         if (d.progress !== undefined && d.progress !== null) {
           const prog = d.progress;
-          if (typeof prog !== 'object' || typeof prog.lessons !== 'object' || prog.lessons === null || JSON.stringify(prog).length > 200000) return json({ ok: false, error: 'validation' }, 400, origin);
-          // Pack R2-1 (R2-A-01): persist lastLesson — the client sends
-          // it inside progress (progressForSync) and hydrate reads it
-          // back from GET /progress; the old write stored {lessons}
-          // only and silently dropped it. An explicit null clears
-          // (the reset payload); an omitted field preserves the
-          // stored value so a partial sync cannot erase it.
-          let lastLesson = null;
-          if (prog.lastLesson === undefined) { const curProg = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null); lastLesson = curProg && typeof curProg.lastLesson === 'string' ? curProg.lastLesson : null; }
-          else if (prog.lastLesson === null) { lastLesson = null; }
-          else if (typeof prog.lastLesson === 'string' && prog.lastLesson.length <= 40 && ACADEMY_VIDEO_LESSON_RE.test(prog.lastLesson)) { lastLesson = prog.lastLesson; }
-          else return json({ ok: false, error: 'validation' }, 400, origin);
-          await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify({ lessons: prog.lessons, lastLesson: lastLesson }));
+          // Pack R3-P1 (R3-C-05): lessons must be a PLAIN object (an
+          // array passed the old typeof check) and nesting is bounded.
+          if (typeof prog !== 'object' || Array.isArray(prog) || typeof prog.lessons !== 'object' || prog.lessons === null || Array.isArray(prog.lessons) || JSON.stringify(prog).length > 200000 || r3Depth(prog) > 20) return json({ ok: false, error: 'validation' }, 400, origin);
+          if (prog.lastLesson !== undefined && prog.lastLesson !== null && !(typeof prog.lastLesson === 'string' && prog.lastLesson.length <= 40 && ACADEMY_VIDEO_LESSON_RE.test(prog.lastLesson))) return json({ ok: false, error: 'validation' }, 400, origin);
+          // Pack R3-P1 (R3-C-03): sanitise every incoming lesson entry;
+          // entries under a non-lesson key or with a non-object value
+          // are dropped, numeric fields are clamped per field.
+          const incLessons = {};
+          for (const lk of Object.keys(prog.lessons)) {
+            if (lk.length > 40 || !ACADEMY_VIDEO_LESSON_RE.test(lk)) continue;
+            const se = r3SanitizeLesson(prog.lessons[lk]);
+            if (se) incLessons[lk] = se;
+          }
+          const storedProg0 = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
+          // The merge is a PURE function of (stored, incoming), so the
+          // contention protocol can re-run it against a fresh stored
+          // record when a concurrent sync's write clobbers ours
+          // (FIX ROUND, QC defect 1; DESIGN-NOTE §1.6).
+          const computeProg = function (storedProg) {
+            const storedLessons = (storedProg && typeof storedProg === 'object' && storedProg.lessons && typeof storedProg.lessons === 'object' && !Array.isArray(storedProg.lessons)) ? storedProg.lessons : {};
+            // Pack R3-P1 (R3-C-02): MERGE, not wholesale replace — a
+            // stale snapshot can no longer erase a completion the
+            // server already holds (algebra: DESIGN-NOTE §1.1). The
+            // reset payload is the one exception (§1.4).
+            let mergedLessons;
+            if (isResetSync) { mergedLessons = {}; for (const lk2 of Object.keys(incLessons)) mergedLessons[lk2] = r3WithStatus(incLessons[lk2]); }
+            else {
+              mergedLessons = {};
+              const allKeys = new Set([].concat(Object.keys(storedLessons), Object.keys(incLessons)));
+              for (const lk3 of allKeys) { const me = r3MergeLesson(storedLessons[lk3], incLessons[lk3]); if (me) mergedLessons[lk3] = me; }
+            }
+            // Pack R2-1 (R2-A-01) + Pack R3-P1 (R3-C-02): lastLesson.
+            // An omitted field preserves the stored value; an explicit
+            // null clears (the reset payload); a valid id is accepted
+            // only when the incoming snapshot is a superset-or-equal
+            // on completed count — an older snapshot merges its
+            // lessons but may not drag the continue-position
+            // backwards (DESIGN-NOTE §1.3; the client sends no
+            // timestamp).
+            let lastLesson = null;
+            if (prog.lastLesson === undefined) { lastLesson = storedProg && typeof storedProg.lastLesson === 'string' ? storedProg.lastLesson : null; }
+            else if (prog.lastLesson === null) { lastLesson = null; }
+            else if (isResetSync || r3CompletedCount(incLessons) >= r3CompletedCount(storedLessons)) lastLesson = prog.lastLesson;
+            else lastLesson = storedProg && typeof storedProg.lastLesson === 'string' ? storedProg.lastLesson : null;
+            return { lessons: mergedLessons, lastLesson: lastLesson };
+          };
+          if (isResetSync) await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(computeProg(storedProg0)));
+          else await r3SyncCommit(env, 'acprogress:' + g.ne, computeProg, r3ProgAbsorbs, storedProg0);
         }
         if (d.mistakes !== undefined && d.mistakes !== null) {
           const mist = d.mistakes;
-          if (typeof mist !== 'object' || !Array.isArray(mist.items) || mist.items.length > 2000 || JSON.stringify(mist).length > 400000) return json({ ok: false, error: 'validation' }, 400, origin);
-          await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify({ items: mist.items, totalEver: Math.max(mist.totalEver | 0, mist.items.length), resolvedEver: mist.resolvedEver | 0 })); // Pack R2-1 (R2-B-03): a wholesale client write can carry a stale totalEver below its own item count (live: 183 vs 193 items) — reconcile on write
+          if (typeof mist !== 'object' || Array.isArray(mist) || !Array.isArray(mist.items) || mist.items.length > 2000 || JSON.stringify(mist).length > 400000 || r3Depth(mist) > 20) return json({ ok: false, error: 'validation' }, 400, origin);
+          // FIX ROUND (QC defect 4): items are sanitised + deduped by
+          // qid before they can reach storage on EITHER path — no
+          // null / non-object / bad-qid item is ever stored verbatim.
+          const incItems = r3SanitizeMistakeList(mist.items);
+          if (isResetSync) {
+            // Wholesale write of the sanitised shape (the R2-1
+            // R2-B-03 reconcile still applies: totalEver never below
+            // the item count — 0 for the real reset payload).
+            await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify({ items: incItems, totalEver: Math.max(r3Counter(mist.totalEver), incItems.length), resolvedEver: r3Counter(mist.resolvedEver) }));
+          } else {
+            // Pack R3-P1 (R3-C-02/C-04) + FIX ROUND (QC defects 1+2):
+            // PURE UNION by qid with sticky resolution — the
+            // snapshot-horizon rule is REMOVED (DESIGN-NOTE §1.2);
+            // counters parsed non-wrapping and reconciled; the write
+            // is committed under the contention protocol (§1.6).
+            const storedMist0 = await acadKvGet(env, 'acmistakes:' + g.ne, { type: 'json' }).catch(() => null);
+            const computeMist = function (storedMist) { return r3MergeMistakes(storedMist, incItems, mist.totalEver, mist.resolvedEver); };
+            await r3SyncCommit(env, 'acmistakes:' + g.ne, computeMist, r3MistAbsorbs, storedMist0);
+          }
         }
-        // Pack R2-1 (R2-B-01): student self-reset — the reset payload
-        // is the ONLY progress-sync that carries attempts + readiness
-        // (both in their empty shapes). Those fields used to be
-        // ignored, so acready: and every acattempt:* record survived
-        // a reset and resurrected on the next GET /progress. Clear
-        // exactly that key set, mirroring academyClearEngineKeys
-        // (the admin reset); progress + mistakes were overwritten
-        // above, and the tutor thread is not part of this contract.
-        const isResetSync = d.attempts !== undefined && d.attempts !== null && typeof d.attempts === 'object' && !Array.isArray(d.attempts) && Object.keys(d.attempts).length === 0 && d.readiness !== undefined && d.readiness !== null && typeof d.readiness === 'object' && !Array.isArray(d.readiness) && (!Array.isArray(d.readiness.history) || d.readiness.history.length === 0);
+        // Pack R2-1 (R2-B-01) + Pack R3-P1 (R3-A-02/A-03): student
+        // self-reset — ONLY a reset payload per §1.4 (the reset:true
+        // marker, or the transitional fully-empty legacy shape)
+        // reaches this branch. Clear exactly the admin reset's key set
+        // (academyClearEngineKeys): acready:, every acattempt:*,
+        // tutor:thread: and tutor:miscon: (A-02 — the tutor's memory
+        // of the student is progress too) — PLUS every in-flight
+        // acquiz:* attempt (A-03: an attempt open at reset time could
+        // otherwise be finished afterwards and resurrect pre-reset
+        // state) and any acfinish:* result record (R3-P1 §2's key,
+        // same reasoning). Progress + mistakes were overwritten above.
         if (isResetSync) {
           await acadKvDelete(env, 'acready:' + g.ne);
-          for (const ak of await listAllKeys(env, 'acattempt:' + g.ne + ':', 500)) { await acadKvDelete(env, ak.name); }
+          // FIX ROUND (QC defect 5): NO 500 cap — listAllKeys with no
+          // cap paginates until each family is exhausted, however
+          // large it is.
+          for (const ak of await listAllKeys(env, 'acattempt:' + g.ne + ':')) { await acadKvDelete(env, ak.name); }
+          await acadKvDelete(env, 'tutor:thread:' + g.ne);
+          await acadKvDelete(env, 'tutor:miscon:' + g.ne);
+          for (const qk of await listAllKeys(env, 'acquiz:' + g.ne + ':')) { await acadRawDelete(env, qk.name); }
+          for (const fk of await listAllKeys(env, 'acfinish:' + g.ne + ':')) { await acadRawDelete(env, fk.name); }
         }
         return json({ ok: true }, 200, origin);
       }
@@ -28200,7 +28107,7 @@ async function handleRequest(request, env, ctx) {
         const startedAtS = Date.now();
         await acadRawPut(env, 'acquiz:' + g.ne + ':' + attemptId, JSON.stringify(Object.assign({ lessonId: lessonId, lang: lang, servedIds: served, answers: {}, answerAt: {}, startedAt: startedAtS }, isMock ? { mock: true, deadlineAt: startedAtS + 3 * 3600 * 1000 } : {})), 86400);
         await acsecEvent(env, g.ne, 'quiz'); // Pack AcademyProtect: harvest counter (awaited; acsecEvent swallows its own errors, so counting never blocks or breaks a serve)
-        const serveResp = { ok: true, attemptId: attemptId, lessonId: lessonId, total: served.length, questions: questions };
+        const serveResp = { ok: true, attemptId: attemptId, lessonId: lessonId, total: served.length, questions: questions, servedLang: lang }; // Pack R3-P1 (R3-B-05): the language actually served after fallback mapping (hi/zh/es requests coerce to en above) — purely additive
         if (isMock) { serveResp.mock = true; serveResp.deadlineAt = startedAtS + 3 * 3600 * 1000; serveResp.durationSecs = 10800; }
         return json(serveResp, 200, origin);
       }
@@ -28266,24 +28173,44 @@ async function handleRequest(request, env, ctx) {
         if (g.resp) return g.resp;
         const attemptId = String(d.attemptId || '');
         const akey = 'acquiz:' + g.ne + ':' + attemptId;
+        // Pack R3-P1 (R3-C-01): result-record-first idempotency
+        // (DESIGN-NOTE §2). The result record acfinish:<ne>:<attemptId>
+        // is claimed BEFORE any counter side-effect and completed
+        // BEFORE them too, so a racing or replayed finisher returns
+        // the stored result verbatim instead of re-counting. The
+        // portal treats any non-200 finish as a lost exam, so a
+        // repeat finish returns 200 + the SAME result (the pre-R3
+        // serial 409 survives only for attempts that never existed).
+        const rkey = 'acfinish:' + g.ne + ':' + attemptId;
+        const r3Done = function (rec) { return (rec && rec.state === 'done' && rec.result && typeof rec.result === 'object') ? rec : null; };
+        let fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+        if (r3Done(fres)) return json(fres.result, 200, origin);
         const att = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
-        if (!att || !Array.isArray(att.servedIds)) return json({ ok: false, error: 'no_active_attempt' }, 409, origin);
+        if (!att || !Array.isArray(att.servedIds)) {
+          // A concurrent finisher may have completed between the two
+          // reads above — check the result record once more before
+          // answering with the legacy 409.
+          fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+          if (r3Done(fres)) return json(fres.result, 200, origin);
+          return json({ ok: false, error: 'no_active_attempt' }, 409, origin);
+        }
+        // Grade PURELY first (bank reads only, no state writes): the
+        // mistake harvest is collected as a work list and applied by
+        // the claim winner only, exactly once.
         const nowF = Date.now();
         const feedback = [];
         let correctCount = 0;
-        const mk = await tutorLoadMistakes(env, g.ne);
-        let mkDirty = false;
+        const wrongQs = [];
         for (const qid of att.servedIds) {
           const qq = await tutorBankQuestion(env, att.lang || 'en', qid);
           if (!qq) continue;
           const chosen = att.answers && att.answers[qid] !== undefined ? att.answers[qid] : null;
           const grade = acadGradePayload(qq, chosen);
-          if (chosen === null) { acadQuizMistakeWrite(mk, qq, null, nowF); mkDirty = true; }
+          if (chosen === null) { wrongQs.push({ qq: qq, chosen: null }); }
           else if (grade.correct) correctCount++;
-          else if (att.mock) { acadQuizMistakeWrite(mk, qq, chosen, nowF); mkDirty = true; } // Pack Line1FixA (F3): mock answers were recorded ungraded — wrong answers join the mistake bank HERE, at finish (lesson answers were already harvested at answer time).
+          else if (att.mock) { wrongQs.push({ qq: qq, chosen: chosen }); } // Pack Line1FixA (F3): mock answers were recorded ungraded — wrong answers join the mistake bank HERE, at finish (lesson answers were already harvested at answer time).
           feedback.push(Object.assign({ qid: qid, concept: qq.concept, trap: qq.trap || null, chosen: chosen }, grade));
         }
-        if (mkDirty) await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mk));
         const total = att.servedIds.length;
         const score = total ? Math.round((correctCount / total) * 100) : 0;
         const route = score >= 80 ? 'mastered' : score >= 70 ? 'advance_with_review' : 'review_and_retry';
@@ -28295,25 +28222,62 @@ async function handleRequest(request, env, ctx) {
         for (const qid of att.servedIds) { if (att.answerAt && att.answerAt[qid]) { perQ.push({ qid: qid, secs: Math.max(0, Math.round((att.answerAt[qid] - prev) / 1000)) }); prev = att.answerAt[qid]; } }
         let timing = null;
         if (perQ.length) { const slowest = perQ.reduce(function (a, b) { return b.secs > a.secs ? b : a; }, perQ[0]); timing = { perQ: perQ, avgSecs: Math.round(perQ.reduce(function (s, x) { return s + x.secs; }, 0) / perQ.length), slowestQid: slowest.qid, slowestSecs: slowest.secs, targetSecsPerQ: 108 }; }
+        const resultBase = { ok: true, attemptId: attemptId, lessonId: att.lessonId, score: score, correctCount: correctCount, total: total, route: route, feedback: feedback, timing: timing, answers: att.answers || {}, servedIds: att.servedIds, readiness: null };
+        // ---- claim the result record (settle-and-observe; KV has no
+        // CAS — residual race width documented in DESIGN-NOTE §2).
+        const myToken = 'fin-' + Date.now().toString(36) + '-' + randHex(8);
+        let iAmWinner = false;
+        const freshForeignClaim = fres && fres.state === 'claimed' && fres.token && fres.token !== myToken && typeof fres.at === 'number' && (Date.now() - fres.at) < 120000;
+        if (!freshForeignClaim) {
+          await acadRawPut(env, rkey, JSON.stringify({ state: 'claimed', token: myToken, at: Date.now() }), 86400);
+          await new Promise(function (res) { setTimeout(res, 250); });
+          const confirm = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+          if (r3Done(confirm)) return json(confirm.result, 200, origin);
+          if (confirm && confirm.state === 'claimed' && confirm.token === myToken) iAmWinner = true;
+        }
+        if (!iAmWinner) {
+          // Loser / latecomer: poll for the winner's FINAL result and
+          // return it verbatim; a non-final done is the degraded
+          // fallback (identical except readiness may be null).
+          let lastDone = null;
+          for (let pi = 0; pi < 50; pi++) {
+            await new Promise(function (res) { setTimeout(res, 100); });
+            const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+            if (r3Done(pr)) { if (pr.final) return json(pr.result, 200, origin); lastDone = pr; }
+            else if (!pr) break;
+          }
+          if (lastDone) return json(lastDone.result, 200, origin);
+          return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
+        }
+        // ---- winner: the completed result lands BEFORE any counter
+        // side-effect, so no later finisher can ever re-count.
+        await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: myToken, at: Date.now(), final: false, result: resultBase }), 86400);
         const arecKey = 'acattempt:' + g.ne + ':' + att.lessonId;
         let arec = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
         if (!arec || !Array.isArray(arec.history)) arec = { lessonId: att.lessonId, count: 0, best: null, last: null, history: [] };
-        arec.history.push({ attemptId: attemptId, at: nowF, servedIds: att.servedIds, answers: att.answers || {}, score: score, total: total, correctCount: correctCount, route: route, timing: timing });
-        arec.count = (arec.count || 0) + 1;
-        arec.best = arec.best == null ? score : Math.max(arec.best, score);
-        arec.last = score;
-        await acadKvPut(env, arecKey, JSON.stringify(arec));
-        let prog = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
-        if (!prog || typeof prog !== 'object') prog = { lessons: {} };
-        if (!prog.lessons) prog.lessons = {};
-        const lp = prog.lessons[att.lessonId] || { status: 'not_started', bestScore: null, mastery: 0, attempts: 0, completedAt: null };
-        lp.attempts = (lp.attempts || 0) + 1;
-        lp.bestScore = lp.bestScore == null ? score : Math.max(lp.bestScore, score);
-        lp.mastery = lp.bestScore;
-        if (score >= 70 && !lp.completedAt) lp.completedAt = nowF;
-        lp.status = lp.mastery >= 80 ? 'mastered' : (lp.completedAt ? 'completed' : 'in_progress');
-        prog.lessons[att.lessonId] = lp;
-        await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(prog));
+        // Crash-recovery guard: if a previous winner already recorded
+        // this attemptId in the history, the counters below were
+        // already applied — never apply them twice.
+        const alreadyCounted = arec.history.some(function (h) { return h && h.attemptId === attemptId; });
+        if (!alreadyCounted) {
+          if (wrongQs.length) { const mk = await tutorLoadMistakes(env, g.ne); for (const w of wrongQs) acadQuizMistakeWrite(mk, w.qq, w.chosen, nowF); await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mk)); }
+          arec.history.push({ attemptId: attemptId, at: nowF, servedIds: att.servedIds, answers: att.answers || {}, score: score, total: total, correctCount: correctCount, route: route, timing: timing });
+          arec.count = (arec.count || 0) + 1;
+          arec.best = arec.best == null ? score : Math.max(arec.best, score);
+          arec.last = score;
+          await acadKvPut(env, arecKey, JSON.stringify(arec));
+          let prog = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
+          if (!prog || typeof prog !== 'object') prog = { lessons: {} };
+          if (!prog.lessons) prog.lessons = {};
+          const lp = prog.lessons[att.lessonId] || { status: 'not_started', bestScore: null, mastery: 0, attempts: 0, completedAt: null };
+          lp.attempts = (lp.attempts || 0) + 1;
+          lp.bestScore = lp.bestScore == null ? score : Math.max(lp.bestScore, score);
+          lp.mastery = lp.bestScore;
+          if (score >= 70 && !lp.completedAt) lp.completedAt = nowF;
+          lp.status = lp.mastery >= 80 ? 'mastered' : (lp.completedAt ? 'completed' : 'in_progress');
+          prog.lessons[att.lessonId] = lp;
+          await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(prog));
+        }
         await acadRawDelete(env, akey);
         // Pack Line1FixA (F2): the readiness snapshot is
         // bookkeeping AFTER every state write has landed — a
@@ -28322,7 +28286,9 @@ async function handleRequest(request, env, ctx) {
         // failure the response simply omits readiness; the next
         // successful snapshot recomputes it from the same records.
         const ready = await acadSnapshotAppend(env, g.ne).catch(function () { return null; });
-        return json({ ok: true, attemptId: attemptId, lessonId: att.lessonId, score: score, correctCount: correctCount, total: total, route: route, feedback: feedback, timing: timing, answers: att.answers || {}, servedIds: att.servedIds, readiness: ready ? { score: ready.score, components: ready.components, history: ready.history, gate: ready.gate } : null }, 200, origin);
+        const finalResult = Object.assign({}, resultBase, { readiness: ready ? { score: ready.score, components: ready.components, history: ready.history, gate: ready.gate } : null });
+        try { await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: myToken, at: Date.now(), final: true, result: finalResult }), 86400); } catch (e) {}
+        return json(finalResult, 200, origin);
       }
       if (path === '/api/academy/review/answer' && request.method === 'POST') {
         if (limited('acreview:' + ip, 240, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
@@ -28879,36 +28845,6 @@ async function handleRequest(request, env, ctx) {
         return json({ ok: false, error: 'unauthorized' }, 401, origin);
       }
 
-      /* Pack W-SAFETY (C-12): optional Idempotency-Key on the EB/brain
-         run endpoints (see wsafIsRunPath). Post-auth by construction
-         (this point is only reached past the gate). A repeat key
-         inside 10 minutes returns the prior result REFERENCE when
-         the first run completed, or 409 in_flight while it is still
-         running — the run is never executed twice for one key. No
-         header = unchanged behaviour. The fetch wrapper flips the
-         record to done (or clears it on a 5xx so a retry may run). */
-      if (request.method === 'POST' && wsafIsRunPath(path)) {
-        const idemH = request.headers.get('Idempotency-Key') || '';
-        if (idemH) {
-          const rk = await wsafRunIdemKey(path, idemH);
-          let rec = null;
-          try { rec = await env.LEADS.get(rk, { type: 'json' }); } catch (e) { rec = null; }
-          if (rec && Date.now() - (Number(rec.atMs) || 0) < 600000) {
-            /* Pack W-SAFETY-FIX (D2): replay ONLY a stored SUCCESS
-               (state 'done' AND a 2xx first status — the fetch wrapper
-               now stores done exclusively for 2xx + ok!==false, so a
-               legacy/other done record with a non-2xx status falls
-               through and the run executes instead of replaying a
-               failure as success). */
-            if (rec.state === 'done' && Number(rec.status) >= 200 && Number(rec.status) < 300) return json({ ok: true, idempotentReplay: true, resultRef: rk, firstStatus: rec.status || 200, firstAt: rec.at || null }, 200, origin);
-            if (rec.state === 'done') { try { await env.LEADS.delete(rk); } catch (e) {} }
-            else return json({ ok: false, error: 'in_flight', resultRef: rk }, 409, origin);
-          }
-          try { await env.LEADS.put(rk, JSON.stringify({ state: 'inflight', at: new Date().toISOString(), atMs: Date.now(), path: path }), { expirationTtl: 600 }); } catch (e) {}
-          wsafIdemReq.set(request, rk);
-        }
-      }
-
       if (path === '/api/leads' && request.method === 'GET') {
         const leads = await adminCachedGen(env, 'leads', async function () {
           const leadIds = await idxGetMerged(env, 'leads', 'lead:');
@@ -28918,7 +28854,7 @@ async function handleRequest(request, env, ctx) {
           out.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
           return out;
         });
-        return json({ ok: true, leads: leads, total: leads.length, count: leads.length, truncated: false }, 200, origin); // W-TRUTH B-07: full list retained for the portal; total/truncated now explicit
+        return json({ ok: true, leads: leads }, 200, origin);
       }
 
       /* Pack PortalAddLead (2026-11-12): manual lead creation from the
@@ -29016,7 +28952,6 @@ async function handleRequest(request, env, ctx) {
           // derived records (brainEraseLead) — the record is read first
           // so its email can drive the style/mail scrub.
           const leadDel = await siteKvGet(env, key, { type: 'json' });
-          await academyAudit(env, 'lead.delete', m[1], ip, { email: leadDel ? (leadDel.email || '') : '', existed: !!leadDel }); // Pack W-SAFETY (C-03): audit entry BEFORE the brainEraseLead cascade
           const erased = leadDel ? await brainEraseLead(env, leadDel) : { deleted: 0, failed: 0, scrubbed: 0 };
           await siteKvDelete(env, key);
           await idxRemove(env, 'leads', m[1]);
@@ -29731,7 +29666,7 @@ async function handleRequest(request, env, ctx) {
       // deployment has no cron, so the fold runs on read first —
       // statFold is idempotent and the site's cron path is unaffected.
       if (path === '/api/admin/academy/stats' && request.method === 'GET') {
-        try { await statFold(env); } catch (e) {} // Pack W-SAFETY (B-08): statFold is overlap-guarded internally (statfold:lock), so this fold-on-read can no longer race the scheduled fold
+        try { await statFold(env); } catch (e) {}
         return json(await adminStatsPayload(env, url.searchParams.get('days')), 200, origin);
       }
 
@@ -29750,16 +29685,7 @@ async function handleRequest(request, env, ctx) {
           const up = Date.parse(c0.updatedAt || c0.lastOkAt || '');
           if (isFinite(up) && (nowMs - up) > 60 * 86400000) { delete doc.cells[ck0]; pruned++; }
         }
-        /* Pack W-SAFETY (B-08): the prune PERSIST is gated behind a
-           KV lock — at most one isolate per hour re-puts the pruned
-           doc; the response view is pruned in memory either way, so
-           the read path is effectively read-only in the common case,
-           and a failed lock read skips the write (fail-safe). */
-        if (pruned) {
-          let lkR = 'held';
-          try { lkR = await env.LEADS.get('radar:prunelock'); } catch (e) { lkR = 'held'; }
-          if (!lkR) { try { await env.LEADS.put('radar:prunelock', String(nowMs), { expirationTtl: 3600 }); await env.LEADS.put('radar:coverage', JSON.stringify(doc)); } catch (e) {} }
-        }
+        if (pruned) { try { await env.LEADS.put('radar:coverage', JSON.stringify(doc)); } catch (e) {} }
         const cells = Object.keys(doc.cells || {}).map(function (ck) {
           const c = doc.cells[ck] || {};
           const tierV = (c.tier === 'deep' || c.tier === 'delta') ? c.tier : 'delta'; // Pack PF4 (PF series close): the view revalidates the STORED tier against the ingest allowlist before it can drive the deepStale flag or reach the portal — a pre-allowlist or foreign-written cell can no longer pose as deep
@@ -29796,7 +29722,7 @@ async function handleRequest(request, env, ctx) {
       // ---- admin: listing performance counters (feature build 2026-10-29) ----
       if (path === '/api/admin/perf' && request.method === 'GET') {
         const doc = await perfRead(env);
-        if (!doc) return json({ ok: false, stale: true, error: 'perf_unavailable' }, 503, origin); // Pack W-SAFETY (B-06): non-200 when ok:false (portal branches on d.ok, verified) // counters unreadable: say so — never fabricate a zero doc (F-01 H3)
+        if (!doc) return json({ ok: false, stale: true, error: 'perf_unavailable' }, 200, origin); // counters unreadable: say so — never fabricate a zero doc (F-01 H3)
         const rows = Object.keys(doc.listings || {}).map(function (mls) {
           const e = doc.listings[mls] || {};
           const h = catalogByMls(mls);
@@ -29862,12 +29788,11 @@ async function handleRequest(request, env, ctx) {
           subs.forEach(function (s) { if (Object.prototype.hasOwnProperty.call(byLang, s.lang)) byLang[s.lang]++; });
           return { subscribers: subs, byLang: byLang, count: subs.length };
         });
-        return json({ ok: true, subscribers: data.subscribers, byLang: data.byLang, count: data.count, total: data.count, truncated: false }, 200, origin); // W-TRUTH B-07
+        return json({ ok: true, subscribers: data.subscribers, byLang: data.byLang, count: data.count }, 200, origin);
       }
       if (path === '/api/admin/newsletter' && request.method === 'DELETE') {
         const em = String(url.searchParams.get('email') || '').trim().toLowerCase();
         if (!em || em.length > 160) return json({ ok: false, error: 'validation' }, 400, origin);
-        await academyAudit(env, 'newsletter.delete', em, ip, {}); // Pack W-SAFETY (C-03): audit before delete
         await env.LEADS.delete('nlsub:' + em);
         await idxRemove(env, 'nlsubs', em);
         await ebConsentSet(env, em, 'email', { status: 'optout', basis: 'unsubscribe', source: 'newsletter-unsubscribe' }); // Pack EB-2 dual-write: removing a subscriber is an opt-out capture for the Consent Ledger
@@ -30059,7 +29984,6 @@ async function handleRequest(request, env, ctx) {
         if (!/^[A-Z0-9-]{3,24}$/.test(mls)) return json({ ok: false, error: 'validation' }, 400, origin);
         const tomb = url.searchParams.get('tombstone') === '1';
         if (tomb && !CATALOG.some(function (c) { return c.mls === mls; })) return json({ ok: false, error: 'validation', field: 'tombstone_non_seed' }, 400, origin);
-        await academyAudit(env, 'listing.delete', mls, ip, { tombstone: tomb }); // Pack W-SAFETY (C-03): audit before the cascade
         if (tomb) {
           await env.LEADS.put('listing:' + mls, JSON.stringify({ mls: mls, _deleted: true, updated_at: new Date().toISOString() }));
         } else {
@@ -30105,24 +30029,7 @@ async function handleRequest(request, env, ctx) {
            overwrite of someone else's edit -> 409 {error:'stale'}.
            Clients that send no baseRev keep the old behaviour. */
         const prevSt = await getSiteSettings(env);
-        const prevStRaw0 = await env.LEADS.get('site:settings').catch(function () { return null; }); // Pack W-SAFETY-FIX (D4): raw existence read, reused for the backup below
-        /* Pack W-SAFETY (C-09) + W-SAFETY-FIX (D4): baseRev is
-           MANDATORY whenever a stored settings record EXISTS at all
-           (the rules-PUT posture) — keyed on record EXISTENCE, not on
-           updated_at, so a legacy/pre-fix stored doc without an
-           updated_at can no longer be whole-overwritten with no rev
-           check. The current rev of such a legacy doc is '' (its
-           absent updated_at), so a client that read it can send
-           baseRev:'' ; a client that sends none gets 409 WITH the
-           current rev instead of a silent last-write-wins overwrite.
-           A first-ever save (no stored record) may omit baseRev —
-           there is nothing to conflict with. The portal already
-           sends baseRev from its settings GET, so its flow is
-           unchanged. */
-        const stExists = prevStRaw0 !== null && prevStRaw0 !== undefined && prevStRaw0 !== '';
-        const stCurRev = stExists ? String(prevSt.updated_at || '') : null;
-        if (stExists && (body.baseRev === undefined || body.baseRev === null)) return json({ ok: false, error: 'stale', detail: 'baseRev_required', rev: stCurRev }, 409, origin);
-        if (stExists && body.baseRev !== undefined && body.baseRev !== null && String(body.baseRev) !== stCurRev) return json({ ok: false, error: 'stale', rev: stCurRev }, 409, origin);
+        if (body.baseRev !== undefined && body.baseRev !== null && prevSt.updated_at && body.baseRev !== prevSt.updated_at) return json({ ok: false, error: 'stale' }, 409, origin);
         /* Omission is judged on the RAW body: cleanSettings() has already
            materialised '' for every language key of the cleaned doc, so
            testing the cleaned doc could never see an omission (the first
@@ -30149,13 +30056,8 @@ async function handleRequest(request, env, ctx) {
         if (st.heroPhoto === 'upload' && !(await env.LEADS.get('lphoto:__hero'))) {
           return json({ ok: false, error: 'validation', field: 'heroPhoto_missing' }, 400, origin);
         }
-        /* Pack W-SAFETY (C-09): backup-before-write + audit entry,
-           mirroring rules/market-stats. */
-        const prevStRaw = prevStRaw0; // Pack W-SAFETY-FIX (D4): the existence read above IS the pre-write value (no write intervenes)
-        const stBk = await wsafCfgBackup(env, 'site:settings', prevStRaw, 'settings_set');
         st.updated_at = new Date().toISOString();
         await env.LEADS.put('site:settings', JSON.stringify(st));
-        try { await acadAuditPut(env, JSON.stringify({ action: 'settings_set', target: 'site:settings', ip: ip, at: new Date().toISOString(), detail: { rev: st.updated_at, prevHash: stBk ? stBk.prevHash : null, prevLen: stBk ? stBk.prevLen : 0, backupKey: stBk ? stBk.backupKey : null } })); } catch (e) {}
         return json({ ok: true, settings: st, rev: st.updated_at }, 200, origin);
       }
 
@@ -30175,7 +30077,7 @@ async function handleRequest(request, env, ctx) {
         const catA = catalogByMls(mlsRaw);
         if (!catA) return json({ ok: false, error: 'not_found' }, 404, origin);
         const mls = catA.mls;
-        if (request.method === 'DELETE') { await academyAudit(env, 'availability.delete', mls, ip, {}); await env.LEADS.delete('avail:' + mls); return json({ ok: true }, 200, origin); } // Pack W-SAFETY (C-03): audit before delete
+        if (request.method === 'DELETE') { await env.LEADS.delete('avail:' + mls); return json({ ok: true }, 200, origin); }
         let d = null;
         try { d = await request.json(); } catch (e) {}
         d = d || {};
@@ -30245,7 +30147,6 @@ async function handleRequest(request, env, ctx) {
         const t = await siteKvGet(env, 'task:' + tkm[1], { type: 'json' });
         if (!t) return json({ ok: false, error: 'not_found' }, 404, origin);
         if (request.method === 'DELETE') {
-          await academyAudit(env, 'task.delete', tkm[1], ip, {}); // Pack W-SAFETY (C-03): audit before delete
           await siteKvDelete(env, 'task:' + tkm[1]);
           await idxRemove(env, 'tasks', tkm[1]);
           adminCache.delete('contacts');
@@ -30433,7 +30334,6 @@ async function handleRequest(request, env, ctx) {
         if (!deal) return json({ ok: false, error: 'not_found' }, 404, origin);
         if (request.method === 'GET') return json({ ok: true, deal: dealPublic(deal) }, 200, origin);
         if (request.method === 'DELETE') {
-          await academyAudit(env, 'deal.delete', deal.id, ip, {}); // Pack W-SAFETY (C-03): audit before the collapse/delete
           deal.stage = 'collapsed'; // reuse the sync to clear its open tasks
           await dealSyncTasks(env, deal);
           await env.LEADS.delete('deal:' + deal.id);
@@ -30506,7 +30406,7 @@ async function handleRequest(request, env, ctx) {
         let rep = null;
         try { rep = await env.LEADS.get('cma:' + cmaM[1], { type: 'json' }); } catch (e) {}
         if (!rep) return json({ ok: false, error: 'not_found' }, 404, origin);
-        if (request.method === 'DELETE') { await academyAudit(env, 'cma.delete', cmaM[1], ip, {}); await env.LEADS.delete('cma:' + cmaM[1]); return json({ ok: true }, 200, origin); } // Pack W-SAFETY (C-03): audit before delete
+        if (request.method === 'DELETE') { await env.LEADS.delete('cma:' + cmaM[1]); return json({ ok: true }, 200, origin); }
         if (cmaM[2] === '/pdf') {
           const bytes = cmaPdfBytes(rep, rep.postLicense === true);
           return new Response(bytes, { status: 200, headers: Object.assign({}, cors(origin), { 'Content-Type': 'application/pdf', 'Content-Disposition': 'attachment; filename="cma-' + rep.id + '.pdf"', 'Cache-Control': 'private, no-store' }) });
@@ -30620,33 +30520,7 @@ async function handleRequest(request, env, ctx) {
         // (queueMail itself throws for internal callers — see its policy).
         const toDom = to.slice(to.lastIndexOf('@') + 1);
         if (/\.(local|internal|invalid|test|example)$/.test(toDom) || !/\.[a-z]{2,}$/.test(toDom)) return json({ ok: false, error: 'validation' }, 400, origin);
-        /* Pack W-SAFETY (C-07) + W-SAFETY-FIX (D3): idempotency for
-           the manual composer. The CONTENT HASH covers
-           (to, subject, body, name, lang) — name/lang now included in
-           the DERIVED key inputs too (QC over-capture: a resend with
-           a different name/lang is a different mail). An explicit
-           client idempotencyKey is BOUND to that content hash: the
-           pointer stored under the key carries the hash, so the same
-           key with the SAME content dedupes to the first queued id,
-           while the same key with DIFFERENT content is refused
-           409 idempotency_conflict and queues NOTHING (no silent
-           cross-recipient suppression, no false deduped id). Without
-           an explicit key the key is derived from the content hash
-           alone, as before. The queueMail record keeps its normal
-           per-kind TTL — only the dedupe pointer is short-lived. */
-        const mqName = String((d || {}).name || '').replace(/[\r\n]+/g, ' ').slice(0, 80);
-        const mqLang = validLang((d || {}).lang);
-        const mqContentHash = await sha256hex(to + '\n' + subject + '\n' + body + '\n' + mqName + '\n' + mqLang);
-        const mqExplicitKey = (d && typeof d.idempotencyKey === 'string' && d.idempotencyKey.trim()) ? d.idempotencyKey.trim().slice(0, 120) : '';
-        const mqIdemSrc = mqExplicitKey ? ('key:' + mqExplicitKey) : ('auto:' + mqContentHash);
-        const mqDedupeKey = 'mailqdd:' + (await sha256hex(mqIdemSrc)).slice(0, 40);
-        const mqPrev = await env.LEADS.get(mqDedupeKey, { type: 'json' }).catch(function () { return null; });
-        if (mqPrev && mqPrev.id) {
-          if (mqExplicitKey && mqPrev.contentHash && mqPrev.contentHash !== mqContentHash) return json({ ok: false, error: 'idempotency_conflict' }, 409, origin);
-          return json({ ok: true, id: mqPrev.id, deduped: true }, 200, origin);
-        }
-        const mid = await queueMail(env, { kind: 'manual', to: to, lang: mqLang, name: mqName, subject: subject, body: body });
-        if (mid) { try { await env.LEADS.put(mqDedupeKey, JSON.stringify({ id: mid, at: Date.now(), contentHash: mqContentHash }), { expirationTtl: 600 }); } catch (e) {} }
+        const mid = await queueMail(env, { kind: 'manual', to: to, lang: validLang((d || {}).lang), name: String((d || {}).name || '').replace(/[\r\n]+/g, ' ').slice(0, 80), subject: subject, body: body });
         // Portal Brain 2 style learning: the portal sends the AI's
         // original text alongside an edited final; the pair teaches
         // the brain Erfan's voice (stored in his KV, capped).
@@ -30764,28 +30638,22 @@ async function handleRequest(request, env, ctx) {
       // ---- admin: viewings ----
       if (path === '/api/admin/viewings' && request.method === 'GET') {
         /* Pack PMV2 (PM P21): optional ?status= and ?from=/?to= (on the
-           booking date) filters + a ?limit= (default 100, max 300).
-           W-TRUTH D-12: the records now come from the SAME spill-merged
-           computation the Desk uses (vidxMergedRecords over
-           vidxMergedIds) — the old raw-'vidx' first-100 scan was a
-           divergent universe. The payload carries the filtered TOTAL
-           and a truncated flag. */
+           booking date) filters + a ?limit= (default 100, max 300) —
+           the portal used to load the newest 100 unconditionally and
+           filter in the browser, so older bookings were unreachable.
+           No params = the exact old behaviour. */
         const fStatus = String(url.searchParams.get('status') || '').slice(0, 20);
         const fFrom = String(url.searchParams.get('from') || '').slice(0, 10);
         const fTo = String(url.searchParams.get('to') || '').slice(0, 10);
         const fLimit = Math.min(300, Math.max(1, parseInt(url.searchParams.get('limit') || '100', 10) || 100));
-        const allIds = await vidxMergedIds(env);
-        const recs = await vidxMergedRecords(env, Math.max(fLimit, Math.min(1000, allIds.length)));
-        const filtered = [];
-        for (const vobj of recs) {
-          if (fStatus && vobj.status !== fStatus) continue;
-          if (fFrom && String(vobj.date || '') < fFrom) continue;
-          if (fTo && String(vobj.date || '') > fTo) continue;
-          try { const ob = await env.LEADS.get('viewing:' + vobj.id + ':aibrief', { type: 'json' }); if (ob) vobj.aiBrief = ob; } catch (e) {}
-          filtered.push(vobj);
+        const vidx = (await env.LEADS.get('vidx', { type: 'json' })) || [];
+        const out = [];
+        for (const id of vidx) {
+          if (out.length >= fLimit) break;
+          const raw = await env.LEADS.get('viewing:' + id);
+          if (raw) { try { const vobj = JSON.parse(raw); if (fStatus && vobj.status !== fStatus) continue; if (fFrom && String(vobj.date || '') < fFrom) continue; if (fTo && String(vobj.date || '') > fTo) continue; try { const ob = await env.LEADS.get('viewing:' + id + ':aibrief', { type: 'json' }); if (ob) vobj.aiBrief = ob; } catch (e) {} out.push(vobj); } catch (e) {} }
         }
-        const out = filtered.slice(0, fLimit);
-        return json({ ok: true, viewings: out, total: filtered.length, totalIds: allIds.length, truncated: filtered.length > out.length || allIds.length > recs.length }, 200, origin);
+        return json({ ok: true, viewings: out }, 200, origin);
       }
       const vwm = path.match(/^\/api\/admin\/viewings\/([A-Za-z0-9_-]+)$/);
       if (vwm && request.method === 'PATCH') {
@@ -30828,13 +30696,7 @@ async function handleRequest(request, env, ctx) {
       // ---- admin: registered visitors (summary) + delete / ban by email ----
       if (path === '/api/admin/users' && request.method === 'GET') {
         const data = await adminCachedGen(env, 'users', async function () {
-        // W-TRUTH-FIX Defect 3: fetch one past the 5000 cap as a
-        // sentinel — exactly 5000 ids is a COMPLETE list, 5001 proves
-        // truncation (the old >= 5000 flag false-alarmed at exactly
-        // 5000). Processing below stays capped at 5000.
-        const userIdsAll = await idxGet(env, 'users', 'user:', 5001);
-        const usersTruncated = userIdsAll.length > 5000;
-        const userIds = userIdsAll.slice(0, 5000);
+        const userIds = await idxGet(env, 'users', 'user:', 5000);
         const banSet = Object.create(null);
         for (const bid of await idxGet(env, 'bans', 'ban:')) { const bv = await env.LEADS.get('ban:' + bid, { type: 'json' }); if (bv) banSet[bid] = bv; }
         const out = [];
@@ -30851,9 +30713,9 @@ async function handleRequest(request, env, ctx) {
         }
         out.sort(function (a, b) { return String(b.created_at).localeCompare(String(a.created_at)); });
         const banList = Object.keys(banSet).map(function (nk) { return { email: banSet[nk].email || nk, normalized: nk, reason: banSet[nk].reason || '', at: banSet[nk].at || '' }; });
-        return { users: out, count: out.length, indexTotal: userIdsAll.length, truncated: usersTruncated, bans: banList }; // W-TRUTH B-07 + W-TRUTH-FIX Defect 3: truncated is exact (sentinel-proven), not a >= cap guess; indexTotal is the fetched index length (exact on the stored-index path; on a rescan it is the 5001 sentinel fetch, with truncated:true signalling at-least-one-more)
+        return { users: out, count: out.length, bans: banList };
         });
-        return json({ ok: true, users: data.users, count: data.count, total: data.count, indexTotal: (data.indexTotal !== undefined ? data.indexTotal : data.count), truncated: !!data.truncated, bans: data.bans }, 200, origin); // W-TRUTH B-07
+        return json({ ok: true, users: data.users, count: data.count, bans: data.bans }, 200, origin);
       }
       const aum = path.match(/^\/api\/admin\/users\/(.+)$/);
       if (aum && (request.method === 'DELETE' || request.method === 'POST')) {
@@ -30916,8 +30778,7 @@ async function handleRequest(request, env, ctx) {
       // also in the read-only SERVICE allowlist, like /api/admin/users).
       if (path === '/api/admin/academy/overview' && request.method === 'GET') {
         const nowMs = Date.now();
-        const listedA = await listAllKeysC(env, 'academy:', 1000); // W-TRUTH D-22: completeness-aware
-        const keys = listedA.keys;
+        const keys = await listAllKeys(env, 'academy:', 1000);
         const counts = { total: 0, active: 0, blocked: 0, expired: 0, expiring14: 0 };
         const expiring = [];
         for (const k of keys) {
@@ -30933,10 +30794,7 @@ async function handleRequest(request, env, ctx) {
         }
         expiring.sort(function (a, b) { return String(a.expiresAt).localeCompare(String(b.expiresAt)); });
         const recentActions = (await academyAuditScan(env, function (v) { return String(v.action || '').indexOf('academy.') === 0; }, undefined, 10, 60)).slice(0, 10);
-        // W-TRUTH D-22/D-23/D-24: truncated flag when the 1000-key cap
-        // bites, the validated-profile count named for what it is, and
-        // the source store that produced the count.
-        return json({ ok: true, counts: counts, studentsValidated: counts.total, scannedKeys: keys.length, truncated: !listedA.complete, sourceStore: acadD1(env) ? 'd1' : 'kv', expiring: expiring, recentActions: recentActions }, 200, origin);
+        return json({ counts: counts, expiring: expiring, recentActions: recentActions }, 200, origin);
       }
       if (path === '/api/admin/academy/students' && request.method === 'GET') {
         const nowMs = Date.now();
@@ -30954,7 +30812,7 @@ async function handleRequest(request, env, ctx) {
         // scan posture, fine at Academy scale) and the PAGE is cut
         // from the filtered set; `cursor` is the opaque offset token
         // this route issues (nextCursor), not a raw KV cursor.
-        const listedS = await listAllKeysC(env, 'academy:', 1000); const allKeys = listedS.keys; // W-TRUTH D-22
+        const allKeys = await listAllKeys(env, 'academy:', 1000);
         const matched = [];
         for (const k of allKeys) {
           const rec = await academyLoadProfile(env, k.name);
@@ -30972,7 +30830,7 @@ async function handleRequest(request, env, ctx) {
         const slice = matched.slice(off, off + limit);
         const students = [];
         for (const rec of slice) students.push(await academySummary(env, rec, nowMs));
-        return json({ ok: true, students: students, totalMatched: matched.length, truncated: !listedS.complete, sourceStore: acadD1(env) ? 'd1' : 'kv', nextCursor: off + limit < matched.length ? String(off + limit) : null }, 200, origin); // W-TRUTH D-22/D-24
+        return json({ students: students, nextCursor: off + limit < matched.length ? String(off + limit) : null }, 200, origin);
       }
       // ---- admin: Academy student purge proxy (Pack StudentPurge,
       // 2026-11-11) — AGENT-ONLY. Admission is scopedAuthed() ONLY,
@@ -30992,17 +30850,12 @@ async function handleRequest(request, env, ctx) {
         const pem = pbd && typeof pbd.email === 'string' ? pbd.email.trim().toLowerCase() : '';
         if (!pem || !EMAIL_RE.test(pem)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
         const pne = normEmail(pem);
-        /* Pack W-SAFETY (C-02): typed confirm — the body must carry
-           confirm equal to the target email (the EB privacy-act
-           pattern). The SERVICE-only admission above is unchanged. */
-        if (!pbd || typeof pbd.confirm !== 'string' || normEmail(pbd.confirm) !== pne) return json({ ok: false, error: 'confirm_required' }, 400, origin);
         const icfgP = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
         if (!icfgP || !icfgP.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
-        if (wsafIsStaging(request, env)) return json({ ok: false, error: 'staging_refused', detail: 'Pack W-SAFETY (C-11): this deployment is staging; refusing to call the production academy host' }, 503, origin);
         let up = null;
         let upBody = null;
         try {
-          up = await fetch('https://advisor-academy.erfanbcrealestate.workers.dev/api/internal/academy/student-delete', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': String(icfgP.secret) }, body: JSON.stringify({ email: pem, confirm: pem }), signal: AbortSignal.timeout(10000) }); // Pack W-SAFETY (C-02): the typed confirm is forwarded — the internal route now requires it
+          up = await fetch('https://advisor-academy.erfanbcrealestate.workers.dev/api/internal/academy/student-delete', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': String(icfgP.secret) }, body: JSON.stringify({ email: pem }), signal: AbortSignal.timeout(10000) });
           upBody = await up.json().catch(() => null);
         } catch (e) { return json({ ok: false, error: 'upstream_failed', upstreamStatus: 0 }, 502, origin); }
         if (!up.ok || !upBody || upBody.ok !== true) return json({ ok: false, error: 'upstream_failed', upstreamStatus: up.status }, 502, origin);
@@ -31023,7 +30876,6 @@ async function handleRequest(request, env, ctx) {
         try { qbd = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         const icfgQ = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
         if (!icfgQ || !icfgQ.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
-        if (wsafIsStaging(request, env)) return json({ ok: false, error: 'staging_refused', detail: 'Pack W-SAFETY (C-11): staging deployment; refusing to call the production academy host' }, 503, origin);
         let up = null;
         let upBody = null;
         try {
@@ -31055,7 +30907,6 @@ async function handleRequest(request, env, ctx) {
         try { tsd = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         const icfgTs = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
         if (!icfgTs || !icfgTs.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
-        if (wsafIsStaging(request, env)) return json({ ok: false, error: 'staging_refused', detail: 'Pack W-SAFETY (C-11): staging deployment; refusing to call the production academy host' }, 503, origin);
         let up = null;
         let upBody = null;
         try {
@@ -31100,7 +30951,6 @@ async function handleRequest(request, env, ctx) {
         try { rmd = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         const icfgR = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
         if (!icfgR || !icfgR.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
-        if (wsafIsStaging(request, env)) return json({ ok: false, error: 'staging_refused', detail: 'Pack W-SAFETY (C-11): staging deployment; refusing to call the production academy host' }, 503, origin);
         let up = null;
         let upBody = null;
         try {
@@ -31198,7 +31048,6 @@ async function handleRequest(request, env, ctx) {
           cur.apiKey = ak;
           cur.provisionedAt = new Date().toISOString();
           cur.repairedAt = cur.provisionedAt;
-          await wsafCfgBackup(env, 'cfg:stripe', await env.LEADS.get('cfg:stripe').catch(function () { return null; }), 'stripe_provision_repair'); // Pack W-SAFETY (C-05): back up the record being repaired over
           await env.LEADS.put('cfg:stripe', JSON.stringify(cur));
           try { await acadAuditPut(env, JSON.stringify({ action: 'stripe_provision_repair', target: 'cfg:stripe', ip: ip, at: new Date().toISOString(), detail: { via: 'service_headers' } })); } catch (e) {}
           return json({ ok: true, apiKeyStored: true, repaired: true }, 200, origin);
@@ -31243,14 +31092,9 @@ async function handleRequest(request, env, ctx) {
         // record answers cleared:false and writes no audit; a real
         // delete writes a stripe_clear audit (via only, never any
         // stored material) with the standard 730-day TTL.
-        /* Pack W-SAFETY (B-05): the SERVICE leg here was DEAD —
-           stripe-clear is not in the scopedAuthed allowlist, so
-           scopedAuthed could never pass. The route is deliberately
-           SESSION-ONLY now; effective access is unchanged. The
-           central gate exempts this route, so this in-handler
-           authed() check remains its full admission control. */
         let viaClear = null;
         if (await authed(request, env)) viaClear = 'session';
+        else if (await scopedAuthed(request, env, path, request.method)) viaClear = 'service';
         else return json({ ok: false, error: 'unauthorized' }, 401, origin);
         let dc = null;
         try { dc = await request.json(); } catch (e) {}
@@ -31285,12 +31129,9 @@ async function handleRequest(request, env, ctx) {
         // cleared:false and writes no audit; a real delete writes
         // a b2_clear audit (via only, never any stored material)
         // with the standard 730-day TTL.
-        /* Pack W-SAFETY (B-05): dead SERVICE leg removed — b2-clear
-           is not in the scopedAuthed allowlist and could never pass;
-           SESSION-ONLY by design (effective access unchanged; the
-           gate-exempt route's in-handler authed() is its control). */
         let viaClearB2 = null;
         if (await authed(request, env)) viaClearB2 = 'session';
+        else if (await scopedAuthed(request, env, path, request.method)) viaClearB2 = 'service';
         else return json({ ok: false, error: 'unauthorized' }, 401, origin);
         let db2 = null;
         try { db2 = await request.json(); } catch (e) {}
@@ -31341,24 +31182,24 @@ async function handleRequest(request, env, ctx) {
         try { d = await request.json(); } catch (e) {}
         d = d || {};
         const email = String(d.email || '').trim().toLowerCase();
-        if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
+        if (!EMAIL_RE.test(email)) return json({ error: 'invalid_email' }, 400, origin);
         const product = d.product === undefined ? 'exam_pass' : String(d.product);
-        if (ACADEMY_PRODUCTS.indexOf(product) === -1) return json({ ok: false, error: 'invalid_product' }, 400, origin);
-        if (d.accessMonths !== undefined && d.expiresAt !== undefined) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+        if (ACADEMY_PRODUCTS.indexOf(product) === -1) return json({ error: 'invalid_product' }, 400, origin);
+        if (d.accessMonths !== undefined && d.expiresAt !== undefined) return json({ error: 'invalid_window' }, 400, origin);
         const nowMs = Date.now();
         const nowIso = new Date(nowMs).toISOString();
         let months = null, expiresAt = null;
         if (d.expiresAt !== undefined) {
           const t = Date.parse(d.expiresAt);
-          if (isNaN(t) || t <= nowMs) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+          if (isNaN(t) || t <= nowMs) return json({ error: 'invalid_window' }, 400, origin);
           expiresAt = new Date(t).toISOString();
         } else {
           months = d.accessMonths === undefined ? (ACADEMY_PRODUCT_DEFAULTS[product] || 6) : Number(d.accessMonths);
-          if (!isFinite(months) || Math.floor(months) !== months || months < 1 || months > 60) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+          if (!isFinite(months) || Math.floor(months) !== months || months < 1 || months > 60) return json({ error: 'invalid_window' }, 400, origin);
           expiresAt = academyAddMonths(nowIso, months);
         }
         const existing = await academyGet(env, email);
-        if (existing) return json({ ok: false, error: 'already_exists' }, 409, origin);
+        if (existing) return json({ error: 'already_exists' }, 409, origin);
         const rec = { email: email, name: acadProfileName(d.name), product: product, status: 'active', accessMonths: months, activatedAt: nowIso, expiresAt: expiresAt, source: ['manual', 'stripe', 'founding'].indexOf(String(d.source || '')) !== -1 ? String(d.source) : 'manual', createdBy: 'admin', createdAt: nowIso, updatedAt: nowIso, blockedAt: null, blockReason: null, note: d.note ? String(d.note).slice(0, 500) : null };
         await acadKvPut(env, 'academy:' + normEmail(email), JSON.stringify(rec));
         // Audit target = the NORMALIZED identity (the KV key suffix) —
@@ -31378,14 +31219,14 @@ async function handleRequest(request, env, ctx) {
       // carries no token). The owner portal's "Copy invite link"
       // action (Line C surface) calls this route.
       if (path === '/api/admin/academy/student-invite-link' && request.method === 'POST') {
-        if (!(await authed(request, env))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        if (!(await authed(request, env))) return json({ error: 'unauthorized' }, 401, origin);
         let d = null;
         try { d = await request.json(); } catch (e) {}
         d = d || {};
         const email = String(d.email || '').trim().toLowerCase();
-        if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
+        if (!EMAIL_RE.test(email)) return json({ error: 'invalid_email' }, 400, origin);
         const rec = await academyGet(env, email);
-        if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+        if (!rec) return json({ error: 'not_found' }, 404, origin);
         const minted = await acadMintSetPwToken(env, normEmail(email));
         await academyAudit(env, 'academy.invite_link', normEmail(email), ip, { expiresAt: minted.expiresAt });
         return json({ ok: true, link: ACAD_PORTAL_BASE + '#setpw=' + minted.token, expiresAt: minted.expiresAt }, 200, origin);
@@ -31393,16 +31234,16 @@ async function handleRequest(request, env, ctx) {
       const acm = path.match(/^\/api\/admin\/academy\/students\/(.+)$/);
       if (acm) {
         let seg = '';
-        try { seg = decodeURIComponent(acm[1]); } catch (e) { return json({ ok: false, error: 'invalid_email' }, 400, origin); }
+        try { seg = decodeURIComponent(acm[1]); } catch (e) { return json({ error: 'invalid_email' }, 400, origin); }
         const parts = seg.split('/');
         const target = (parts[0] || '').trim().toLowerCase();
         const action = parts.length > 1 ? parts[1] : '';
-        if (parts.length > 2 || !EMAIL_RE.test(target)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
+        if (parts.length > 2 || !EMAIL_RE.test(target)) return json({ error: 'invalid_email' }, 400, origin);
         const ne = normEmail(target);
         const rec = await academyGet(env, target);
         const nowMs = Date.now();
         if (!action && request.method === 'GET') {
-          if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+          if (!rec) return json({ error: 'not_found' }, 404, origin);
           const summary = await academySummary(env, rec, nowMs);
           const student = Object.assign({}, summary, { createdAt: rec.createdAt || rec.activatedAt, updatedAt: rec.updatedAt || null, blockedAt: rec.blockedAt || null, blockReason: rec.blockReason || null, note: rec.note || null });
           const prog = await acadKvGet(env, 'acprogress:' + ne, { type: 'json' });
@@ -31439,17 +31280,8 @@ async function handleRequest(request, env, ctx) {
           return json({ student: student, progress: { perModule: perModule, quizHistory: quizHistory.slice(0, 50) }, mistakes: { count: mist && Array.isArray(mist.items) ? mist.items.length : 0, topConcepts: topConcepts }, mocks: mocks, auditTrail: auditTrail }, 200, origin);
         }
         if (!action && request.method === 'DELETE') {
-          if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+          if (!rec) return json({ error: 'not_found' }, 404, origin);
           const purge = new URL(request.url).searchParams.get('purgeProgress') === '1';
-          /* Pack W-SAFETY (C-02): the purgeProgress cascade requires
-             a typed confirm equal to the target email — query
-             ?confirm=<email> or a JSON body {confirm:<email>} (the EB
-             privacy-act pattern). Plain delete is unchanged. */
-          if (purge) {
-            let cTok = new URL(request.url).searchParams.get('confirm') || '';
-            if (!cTok) { try { const cb = await request.clone().json(); if (cb && typeof cb.confirm === 'string') cTok = cb.confirm; } catch (e) {} }
-            if (normEmail(cTok) !== ne) return json({ ok: false, error: 'confirm_required' }, 400, origin);
-          }
           await acadKvDelete(env, 'academy:' + ne);
           let purgedKeys = 0;
           if (purge) { const pr = await acadPurgeStudentData(env, ne); purgedKeys = pr.keys.length + pr.sessionsRevoked; }
@@ -31467,10 +31299,10 @@ async function handleRequest(request, env, ctx) {
                not_configured (503) — the old 501 "mail undecided"
                state is gone. A blocked student never gets an invite;
                an expired one may (the invite is how they renew). */
-            if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (!rec) return json({ error: 'not_found' }, 404, origin);
             const cfgMi = await mailCfg(env);
             if (!cfgMi || cfgMi.provider !== 'resend' || !cfgMi.apiKey) return json({ ok: false, error: 'not_configured' }, 503, origin);
-            if (rec.status === 'blocked') return json({ ok: false, error: 'student_blocked' }, 409, origin);
+            if (rec.status === 'blocked') return json({ error: 'student_blocked' }, 409, origin);
             const invName = String(rec.email || '').split('@')[0];
             // Pack AcademyBuildA (Addendum 3 §3 hook): when the
             // student has no password yet, the invite carries the
@@ -31510,23 +31342,23 @@ async function handleRequest(request, env, ctx) {
             // answer says exactly that — never a fake "sent".
             return json({ ok: true, queued: true, sent: false, release: invRel.body }, invRel.status === 502 ? 502 : 200, origin);
           }
-          if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+          if (!rec) return json({ error: 'not_found' }, 404, origin);
           let d = null;
           try { d = await request.json(); } catch (e) {}
           d = d || {};
           if (action === 'extend') {
-            if (d.months !== undefined && d.expiresAt !== undefined) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+            if (d.months !== undefined && d.expiresAt !== undefined) return json({ error: 'invalid_window' }, 400, origin);
             const prev = rec.expiresAt;
             if (d.expiresAt !== undefined) {
               const t = Date.parse(d.expiresAt);
               const entitledNow = effectiveStatus(rec, nowMs) === 'active';
-              if (isNaN(t) || (entitledNow ? t <= Date.parse(prev) : t <= nowMs)) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+              if (isNaN(t) || (entitledNow ? t <= Date.parse(prev) : t <= nowMs)) return json({ error: 'invalid_window' }, 400, origin);
               rec.expiresAt = new Date(t).toISOString();
               await academyPut(env, rec);
               await academyAudit(env, 'academy.extend', ne, ip, { expiresAt: rec.expiresAt, previousExpiresAt: prev });
             } else {
               const months = Number(d.months);
-              if (!isFinite(months) || Math.floor(months) !== months || months < 1 || months > 60) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+              if (!isFinite(months) || Math.floor(months) !== months || months < 1 || months > 60) return json({ error: 'invalid_window' }, 400, origin);
               // §4.3: from the current expiresAt while the window is in
               // the future (blocked included — extend never unblocks);
               // from now once expired.
@@ -31567,15 +31399,15 @@ async function handleRequest(request, env, ctx) {
             await academyAudit(env, 'academy.reset_progress', ne, ip, { keysRemoved: cleared.count });
             return json({ reset: cleared.keys }, 200, origin);
           }
-          return json({ ok: false, error: 'not_found' }, 404, origin);
+          return json({ error: 'not_found' }, 404, origin);
         }
-        return json({ ok: false, error: 'not_found' }, 404, origin);
+        return json({ error: 'not_found' }, 404, origin);
       }
 
       // ---- admin: unified contacts + desk overview ----
       if (path === '/api/admin/contacts' && request.method === 'GET') {
         const contacts = await buildContacts(env);
-        return json({ ok: true, contacts: contacts, count: contacts.length, total: contacts.length, truncated: false }, 200, origin); // W-TRUTH B-07
+        return json({ ok: true, contacts: contacts, count: contacts.length }, 200, origin);
       }
       if (path === '/api/admin/desk' && request.method === 'GET') {
         const data = await adminCachedGen(env, 'desk', async function () {
@@ -31592,20 +31424,13 @@ async function handleRequest(request, env, ctx) {
         let mailUnsent = 0;
         for (const mid of await idxGetMerged(env, 'mailq', 'mailq:')) { const mm = await siteKvGet(env, 'mailq:' + mid, { type: 'json' }); if (mm && !mm.sent) mailUnsent++; }
         const ulist2 = { keys: await idxGet(env, 'users', 'user:', 5000) };
-        // W-TRUTH D-13: Desk's usersTotal is now the SAME validated
-        // count /api/admin/users reports (records that load + parse),
-        // not the raw index length. The raw length rides along as
-        // usersIndexTotal so dangling ids stay visible, not silent.
-        let usersValidated = 0;
-        for (const uid2 of ulist2.keys) { try { const uraw = await env.LEADS.get('user:' + uid2); if (uraw && JSON.parse(uraw)) usersValidated++; } catch (e) {} }
         const nameByKey = Object.create(null);
         for (const c of contacts2) nameByKey[normEmail(c.email)] = c.name || c.email;
         const tasksDueAll = (await allTasks(env)).filter(function (t) { return !t.done && t.due <= todayStr; })
           .sort(function (a, b) { return String(a.due).localeCompare(String(b.due)); });
-        const vTotalIds = (await vidxMergedIds(env)).length;
         const tasksDue = tasksDueAll.slice(0, 8)
           .map(function (t) { return { id: t.id, email: t.email, name: nameByKey[t.email] || t.email, text: t.text, due: t.due, overdue: t.due < todayStr }; });
-        return { today: todayStr, upcomingViewings: upcoming, viewingsToday: allV.filter(function (v) { return v.date === todayStr && (v.status === 'new' || v.status === 'confirmed'); }).length, viewingsTotal: vTotalIds, viewingsLoaded: allV.length, viewingsTruncated: vTotalIds > allV.length, newLeads24h: newLeads24h, followUps: followUps.slice(0, 5).map(function (c) { return { email: c.email, name: c.name, hours: c.followUp.hours, kind: c.followUp.kind, score: c.score }; }), followUpCount: followUps.length, hotCount: contacts2.filter(function (c) { return c.tier === 'hot'; }).length, usersTotal: usersValidated, usersIndexTotal: ulist2.keys.length, mailUnsent: mailUnsent, tasksDue: tasksDue, tasksDueCount: tasksDueAll.length }; // W-TRUTH D-12/D-13
+        return { today: todayStr, upcomingViewings: upcoming, viewingsToday: allV.filter(function (v) { return v.date === todayStr && (v.status === 'new' || v.status === 'confirmed'); }).length, newLeads24h: newLeads24h, followUps: followUps.slice(0, 5).map(function (c) { return { email: c.email, name: c.name, hours: c.followUp.hours, kind: c.followUp.kind, score: c.score }; }), followUpCount: followUps.length, hotCount: contacts2.filter(function (c) { return c.tier === 'hot'; }).length, usersTotal: ulist2.keys.length, mailUnsent: mailUnsent, tasksDue: tasksDue, tasksDueCount: tasksDueAll.length };
         });
         return json(Object.assign({ ok: true }, data), 200, origin);
       }
@@ -31774,7 +31599,6 @@ async function handleRequest(request, env, ctx) {
         const gd = Number.isInteger(d.globalDaily) ? d.globalDaily : (Number.isInteger(cur.globalDaily) ? cur.globalDaily : null);
         if (psd !== null && psd > 0 && psd <= 10000) next.perStudentDaily = psd;
         if (gd !== null && gd > 0 && gd <= 100000) next.globalDaily = gd;
-        await wsafCfgBackup(env, 'cfg:tutor', await env.LEADS.get('cfg:tutor').catch(function () { return null; }), d.replace === true ? 'tutor_replace' : 'tutor_provision'); // Pack W-SAFETY (C-05): back up the old chain before a replace/provision overwrite
         await env.LEADS.put('cfg:tutor', JSON.stringify(next));
         try { await acadAuditPut(env, JSON.stringify({ action: 'tutor_provision', target: 'cfg:tutor', ip: ip, at: new Date().toISOString(), detail: { providers: clean.map(function (p) { return p.kind; }), replace: d.replace === true, voiceEnabled: !!(next.voice && next.voice.enabled) } })); } catch (e) {}
         return json({ ok: true }, 200, origin);
@@ -32089,8 +31913,7 @@ async function handleRequest(request, env, ctx) {
           // third shape — any non-empty bearer admitted as a VALUE
           // carrier — is closed: the portal's session+body flow is
           // the only provisioning path.
-          /* Pack W-SAFETY (B-05): the SERVICE leg was DEAD — b2-provision is not in the scopedAuthed allowlist, so it could never pass. Admission is deliberately SESSION-ONLY (effective access unchanged); this gate-exempt route's in-handler authed() is its admission control. */
-          const admitted = await authed(request, env);
+          const admitted = (await authed(request, env)) || (await scopedAuthed(request, env, path, request.method));
           if (!admitted) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         }
         let d = null;
@@ -32103,7 +31926,8 @@ async function handleRequest(request, env, ctx) {
         const authH = request.headers.get('Authorization') || '';
         const bm = authH.match(/^Bearer (.+)$/);
         const bearer = bm ? bm[1] : '';
-        let value = ''; // Pack W-SAFETY (B-05): the dead viaService re-check is removed with the dead admission leg above
+        const viaService = await scopedAuthed(request, env, path, request.method);
+        let value = '';
         if (/^[0-9a-f]{64}$/.test(bearer)) {
           // An ADMIN SESSION occupies the Bearer slot (the route sits
           // behind the admin gate, which has already authenticated the
@@ -32307,7 +32131,7 @@ async function handleRequest(request, env, ctx) {
         if (!academyB2Ready(await academyB2Cfg(env))) return json({ ok: false, error: 'not_configured' }, 503, origin);
         const listed = await academyB2List(env, prefix, 1000);
         if (!listed) return json({ ok: false, error: 'b2_list_failed' }, 502, origin);
-        return json({ ok: true, count: listed.count, total: listed.count, bytes: listed.bytes, truncated: listed.truncated, keys: listed.keys }, 200, origin); // W-TRUTH B-07: total alias (truncated flag already existed)
+        return json({ ok: true, count: listed.count, bytes: listed.bytes, truncated: listed.truncated, keys: listed.keys }, 200, origin);
       }
       // Pack R2VideoServe (2026-11-12): object transfer INTO the
       // R2 bucket through the worker — the migration path. No
@@ -32370,7 +32194,7 @@ async function handleRequest(request, env, ctx) {
             if (!cursor) break;
           }
         } catch (e) { return json({ ok: false, error: 'r2_list_failed' }, 502, origin); }
-        return json({ ok: true, count: keys.length, total: keys.length, bytes: bytes, truncated: truncated, keys: keys }, 200, origin); // W-TRUTH B-07: total alias (50-page cap + truncated flag already existed)
+        return json({ ok: true, count: keys.length, bytes: bytes, truncated: truncated, keys: keys }, 200, origin);
       }
       if (path === '/api/admin/brain/provision' && request.method === 'POST') {
         // One-shot: stores the shared secret into cfg:brain (merging
@@ -33156,32 +32980,6 @@ async function handleRequest(request, env, ctx) {
         const key = String(d.key || '');
         if (CFG_KEYS.indexOf(key) === -1 || d.value === null || typeof d.value !== 'object' || Array.isArray(d.value) || JSON.stringify(d.value).length > 8192) return json({ ok: false, error: 'validation' }, 400, origin);
         const cfgPrevS = await env.LEADS.get('cfg:' + key).catch(function () { return null; });
-        /* Pack W-SAFETY (C-01): brick guard — an empty-object {} body
-           may not replace a NON-EMPTY existing record (that shape
-           silently bricks the subsystem reading the record: Brain,
-           mail, Stripe, B2/R2, tutor). cfg:calls is exempt: its
-           documented two-step Clear posts exactly {} deliberately
-           (CallsConfigPreserve below). Writing {} where nothing
-           exists stays allowed. */
-        if (key !== 'calls' && Object.keys(d.value).length === 0 && cfgPrevS) { let prevObjC = null; try { prevObjC = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjC && typeof prevObjC === 'object' && Object.keys(prevObjC).length > 0) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); }
-        /* Pack W-SAFETY-FIX (D6): extend the brick guard to the
-           ALL-EMPTY shape — for non-exempt keys, a body in which
-           EVERY top-level value is an empty string or null
-           (e.g. {apiKey:''}) bricks the subsystem exactly like {}
-           does, so it is refused the same way over a non-empty
-           existing record. cfg:calls keeps its exemption (its Clear
-           contract + merge semantics are documented above/below);
-           backup-before-write below is unchanged and still runs for
-           every accepted write. A body carrying at least one
-           non-empty value (including 0/false, which are meaningful)
-           is not an all-empty overwrite. */
-        if (key !== 'calls' && Object.keys(d.value).length > 0 && cfgPrevS) { const allEmpty = Object.keys(d.value).every(function (kE) { return d.value[kE] === '' || d.value[kE] === null; }); if (allEmpty) { let prevObjD = null; try { prevObjD = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjD && typeof prevObjD === 'object' && Object.keys(prevObjD).length > 0) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } }
-        /* Pack W-SAFETY (B-04): a NEWLY provisioned scoped token is
-           stored ONLY as its SHA-256 hash (tokenHash); scopedAuthed
-           and bookletServiceOk dual-verify (hash first, legacy
-           plaintext fallback), so existing callers keep working and
-           the record migrates to hash storage on rotation. */
-        if ((key === 'service' || key === 'ingest') && typeof d.value.token === 'string' && /^[0-9a-f]{48}$/.test(d.value.token)) { const nvC = Object.assign({}, d.value, { tokenHash: await sha256hex(d.value.token) }); delete nvC.token; d.value = nvC; }
         /* Pack CallsConfigPreserve (2026-11-12): for cfg:calls ONLY, a
            non-empty post MERGES over the stored config instead of
            replacing it wholesale — the portal Calls card posts only its
@@ -33205,9 +33003,8 @@ async function handleRequest(request, env, ctx) {
           if (JSON.stringify(cfgMerged).length > 8192) return json({ ok: false, error: 'validation' }, 400, origin);
           cfgWriteVal = cfgMerged;
         }
-        const cfgBk = await wsafCfgBackup(env, 'cfg:' + key, cfgPrevS, 'config_set'); // Pack W-SAFETY (C-01): backup-before-write (cfgbackup:cfg:<key>:<ts>, newest 5, 90-day TTL)
         await siteKvPut(env, 'cfg:' + key, JSON.stringify(cfgWriteVal), { baseHash: cfgPrevS ? await sha256hex(cfgPrevS) : null }); // Pack SiteKvSpillway: only allow-listed non-secret cfg (cfg:platform) actually spills; secret-bearing keys degrade to the raw put inside siteKvPut
-        await acadAuditPut(env, JSON.stringify({ action: 'config_set', target: key, ip: ip, at: new Date().toISOString(), detail: { prevHash: cfgBk ? cfgBk.prevHash : null, prevLen: cfgBk ? cfgBk.prevLen : 0, backupKey: cfgBk ? cfgBk.backupKey : null } })); // Pack W-SAFETY (C-01): audit carries the previous value's hash/length + backup key
+        await acadAuditPut(env, JSON.stringify({ action: 'config_set', target: key, ip: ip, at: new Date().toISOString() }));
         return json({ ok: true }, 200, origin);
       }
       if (path === '/api/admin/config' && request.method === 'GET') {
@@ -33228,50 +33025,11 @@ async function handleRequest(request, env, ctx) {
       // read (partial:true) instead of a bare failure.
       if (path === '/api/admin/ai-usage' && request.method === 'GET') {
         const bcfg = await brainCfg(env);
-        // W-TRUTH D-17/D-18: every series THIS worker computes is on
-        // the America/Vancouver day. The ai-chat worker's chat/search
-        // counters are upstream UTC-day counters that cannot be
-        // re-windowed from here; they are now LABELLED with their own
-        // day kind instead of being silently mixed into a Vancouver
-        // view, and the payload's canonical day/timezone is Vancouver.
-        const vanDay = todayVancouver();
-        const busedD = await brainUsageDetailed(env);
-        const brainLocal = { configured: !!bcfg.secret, used: busedD.unreadable ? null : busedD.used, cap: bcfg.dailyCap, left: busedD.unreadable ? null : Math.max(0, bcfg.dailyCap - busedD.used), day: vanDay, timezone: 'America/Vancouver', dayKind: 'vancouver-day', stale: !!busedD.stale, unreadable: !!busedD.unreadable };
-        // W-TRUTH D-17: Executive Brain pools (brainServiceCall
-        // consumers over cfg:ebrain with cfg:ebrain-backup failover)
-        // and the Academy tutor pool join the payload as their own
-        // labelled series — they were previously absent entirely.
-        let ebSeries = null;
-        try {
-          const consumers = await ebBrainConsumers(env);
-          let ebTotal = 0; for (const cid of Object.keys(consumers)) ebTotal += (consumers[cid].callsToday || 0);
-          let ebCfg = null, ebBackupCfg = null;
-          try { ebCfg = await env.LEADS.get('cfg:ebrain', { type: 'json' }); } catch (e) {}
-          try { ebBackupCfg = await env.LEADS.get('cfg:ebrain-backup', { type: 'json' }); } catch (e) {}
-          ebSeries = { day: vanDay, timezone: 'America/Vancouver', dayKind: 'vancouver-day', totalCallsToday: ebTotal, consumers: consumers, pools: { primary: { cfgKey: 'cfg:ebrain', configured: !!ebCfg }, backup: { cfgKey: 'cfg:ebrain-backup', configured: !!ebBackupCfg, note: 'failover pool for the same Executive Brain service — its calls are counted in the same per-consumer records, not a separate additive total' } } };
-        } catch (e) { ebSeries = { day: vanDay, timezone: 'America/Vancouver', dayKind: 'vancouver-day', unreadable: true }; }
-        let tutorSeries = { day: vanDay, timezone: 'America/Vancouver', dayKind: 'vancouver-day', unreadable: true };
-        try {
-          const icfgT = await env.LEADS.get('cfg:internal', { type: 'json' });
-          if (icfgT && icfgT.secret) {
-            const ctl = new AbortController(); const tm = setTimeout(function () { ctl.abort(); }, 15000);
-            const rr = await fetch('https://advisor-academy.erfanbcrealestate.workers.dev/api/internal/academy/usage', { method: 'POST', signal: ctl.signal, headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': String(icfgT.secret), 'User-Agent': 'advisor-api/ai-usage' }, body: '{}' });
-            clearTimeout(tm);
-            const jj = await rr.json().catch(function () { return null; });
-            if (rr.ok && jj && jj.ok && jj.tutor) tutorSeries = { day: jj.tutor.day || vanDay, timezone: 'America/Vancouver', dayKind: 'vancouver-day', configured: !!jj.tutor.configured, globalUsed: jj.tutor.globalUsed, globalCap: jj.tutor.globalCap, perStudentCap: jj.tutor.perStudentCap, perProvider: jj.tutor.perProvider || {}, voiceUsed: jj.tutor.voiceUsed };
-          }
-        } catch (e) {}
+        const bused = await brainUsage(env);
+        const brainLocal = { configured: !!bcfg.secret, used: bused, cap: bcfg.dailyCap, left: Math.max(0, bcfg.dailyCap - bused) };
         const ai = await aiInternal(env, '/api/internal/usage', {});
-        if (!ai || !ai.ok) return json({ ok: false, partial: true, error: (ai && ai.error) || 'ai_unavailable', day: vanDay, timezone: 'America/Vancouver', brain: brainLocal, ebBrain: ebSeries, tutor: tutorSeries, note: 'Chat/search counters live in the ai-chat worker and could not be read this time; the portal-brain, Executive Brain and tutor counters are local/Vancouver-day and are shown above.' }, 503, origin); // MERGE (ADMIN-PORTAL-AUDIT R1): W-SAFETY B-06 re-applied — non-200 when ok:false (portal loadMtAi branches on d.ok, verified)
-        // W-TRUTH D-17 double-count fix: ai-chat's brain counter
-        // (remoteBrain) counts the SAME brainCall traffic the local
-        // portal brain counts (brainCall executes through ai-chat's
-        // /internal/brain). It is a BREAKDOWN of the local figure,
-        // never an additive series — labelled as such here.
-        const remoteBrain = ai.brain ? Object.assign({}, ai.brain, { dayKind: 'utc-day', timezone: 'UTC', relationship: 'breakdown-of-portal-brain', note: 'ai-chat-side count of the same brainCall traffic counted locally in brain — do NOT add the two together.' }) : null;
-        const chatSeries = ai.chat ? Object.assign({}, ai.chat, { dayKind: 'utc-day', timezone: 'UTC', note: 'Upstream ai-chat counter window (UTC day); not re-windowed to Vancouver — labelled, not mixed silently.' }) : null;
-        const searchSeries = ai.search ? Object.assign({}, ai.search, { dayKind: 'utc-day', timezone: 'UTC', note: 'Upstream ai-chat counter window (UTC day); not re-windowed to Vancouver — labelled, not mixed silently.' }) : null;
-        return json(Object.assign({}, ai, { day: vanDay, timezone: 'America/Vancouver', chat: chatSeries, search: searchSeries, brain: brainLocal, remoteBrain: remoteBrain, ebBrain: ebSeries, tutor: tutorSeries }), 200, origin);
+        if (!ai || !ai.ok) return json({ ok: false, partial: true, error: (ai && ai.error) || 'ai_unavailable', brain: brainLocal, note: 'Chat/search counters live in the ai-chat worker and could not be read this time; the portal-brain counters above are local to this worker and were read directly.' }, 200, origin);
+        return json(Object.assign({}, ai, { brain: brainLocal, remoteBrain: ai.brain || null }), 200, origin);
       }
 
       // ---- admin: split usage (Pack PortalUsageLeads, 2026-11-12) ----
@@ -33292,7 +33050,7 @@ async function handleRequest(request, env, ctx) {
       // higher than this number (49 listed vs 46 unsent on
       // 2026-11-12).
       if (path === '/api/admin/usage-split' && request.method === 'GET') {
-        return json(await buildUsageSplit(env, request), 200, origin); // Pack W-SAFETY-FIX (D1): thread the live request so the usage bridge leg applies hostname staging detection
+        return json(await buildUsageSplit(env), 200, origin);
       }
 
       /* Pack EB-1: Executive Brain Systems Board. Owner-session auth
@@ -33753,13 +33511,13 @@ async function handleRequest(request, env, ctx) {
       if (path === '/api/admin/eb/itsupport/chat' && request.method === 'POST') {
         let d = null;
         try { d = await request.json(); } catch (e) {}
-        const out = await eb8Chat(env, d || {}, request); // Pack W-SAFETY-FIX (D1): thread the live request
+        const out = await eb8Chat(env, d || {});
         return json(out.body, out.status, origin);
       }
       if (path === '/api/admin/eb/itsupport/probe' && request.method === 'POST') {
         let d = null;
         try { d = await request.json(); } catch (e) {}
-        const results = await eb8RunProbes(env, (d && Array.isArray(d.probes)) ? d.probes : [], { reqCtx: request }); // Pack W-SAFETY-FIX (D1): thread the live request
+        const results = await eb8RunProbes(env, (d && Array.isArray(d.probes)) ? d.probes : [], {});
         return json({ ok: true, results: results }, 200, origin);
       }
       if (path === '/api/admin/eb/itsupport/fix/approve' && request.method === 'POST') {
@@ -33854,11 +33612,11 @@ async function handleRequest(request, env, ctx) {
       if (path === '/api/admin/eb/itsupport/escalate' && request.method === 'POST') {
         let d = null;
         try { d = await request.json(); } catch (e) {}
-        const rec = await eb8Escalate(env, d || {}, request); // Pack W-SAFETY-FIX (D1): thread the live request
+        const rec = await eb8Escalate(env, d || {});
         return json(Object.assign({ ok: true }, rec), 200, origin);
       }
       if (path === '/api/admin/eb/itsupport/proactive/run' && request.method === 'POST') {
-        const out = await eb8ProactiveTick(env, { reqCtx: request }); // Pack W-SAFETY-FIX (D1): thread the live request
+        const out = await eb8ProactiveTick(env, {});
         return json(Object.assign({ ok: true }, out), 200, origin);
       }
       if (path === '/api/admin/eb/itsupport/selftest/run' && request.method === 'POST') {
@@ -33960,22 +33718,7 @@ async function handleRequest(request, env, ctx) {
         let d = null;
         try { d = await request.json(); } catch (e) {}
         d = d || {};
-        // W-TRUTH D-19: the stamp is no longer caller-trusted. Body
-        // shape is validated (keys/bytes must be present, numeric and
-        // sane), the stamp time is the SERVER's receipt time, a
-        // poster-supplied day is kept only when it matches the
-        // server's Vancouver day, and the stamp is cross-checked
-        // against this worker's own backup:log (the shared record the
-        // nightly runFullBackup writes) — a match is recorded as
-        // verifiedAgainstLog, a mismatch stays visible, never hidden.
-        const keysN = (typeof d.keys === 'number') ? d.keys : parseInt(d.keys, 10);
-        const bytesN = (typeof d.bytes === 'number') ? d.bytes : parseInt(d.bytes, 10);
-        if (!isFinite(keysN) || !isFinite(bytesN) || keysN < 0 || bytesN < 0 || keysN > 5000000 || bytesN > 1099511627776 || (keysN === 0 && bytesN === 0)) return json({ ok: false, error: 'validation', detail: 'keys/bytes must be present, numeric and sane' }, 400, origin);
-        const serverDay = vancouverDay();
-        let logEntry = null;
-        try { const bl = await env.LEADS.get('backup:log', { type: 'json' }); if (Array.isArray(bl)) logEntry = bl.filter(function (b) { return b && b.ok && b.day === serverDay; })[0] || null; } catch (e) {}
-        const stamp = { at: new Date().toISOString(), day: serverDay, keys: Math.floor(keysN), bytes: Math.floor(bytesN), note: String(d.note || '').slice(0, 120), stampSource: 'external-stamp', verifiedAgainstLog: !!(logEntry && logEntry.keys === Math.floor(keysN) && logEntry.bytes === Math.floor(bytesN)), logDay: logEntry ? logEntry.day : null };
-        if (d.day !== undefined && String(d.day) !== serverDay) stamp.posterDayMismatch = String(d.day).slice(0, 10);
+        const stamp = { at: new Date().toISOString(), keys: Math.min(5000000, Math.max(0, parseInt(d.keys, 10) || 0)), bytes: Math.min(1099511627776, Math.max(0, parseInt(d.bytes, 10) || 0)), note: String(d.note || '').slice(0, 120) };
         await env.LEADS.put('backup:last', JSON.stringify(stamp));
         return json({ ok: true, stamp: stamp }, 200, origin);
       }
@@ -34005,12 +33748,8 @@ async function handleRequest(request, env, ctx) {
         const to = normPhone(d.to || '');
         const body = String(d.body || '').trim().slice(0, 1600);
         if (phoneLast10(to).length < 10 || !body) return json({ ok: false, error: 'validation' }, 400, origin);
-        /* Pack W-SAFETY (C-06): in-flight/dedupe guard mirroring
-           click-call's c2cflight 409 — the same recipient+body inside
-           the window is refused instead of double-texting a person. */
-        if (!(await wsafSendGuard(env, 'sms', phoneLast10(to), body))) return json({ ok: false, error: 'in_flight' }, 409, origin);
         const sid = await sendSms(env, ccfg, to, body, { statusCallback: 'https://' + new URL(request.url).host + '/api/calls/twilio/msgstatus' }); // Pack TelephonyStronger: delivery receipts land on the shared status route
-        if (!sid) { await wsafSendRelease(env, 'sms', phoneLast10(to), body); return json({ ok: false, error: 'send_failed' }, 502, origin); }
+        if (!sid) return json({ ok: false, error: 'send_failed' }, 502, origin);
         let storedId = '', storeWarn = false;
         try { const stored = await storeSms(env, { provider: ccfg.provider || 'generic', providerMsgId: typeof sid === 'string' ? sid : 'portal-' + randHex(8), direction: 'out', from: ccfg.number, to: to, body: body }, ctx); storedId = stored.id; } catch (e) { storeWarn = true; } // the text is already sent: a store failure must not read as a send failure (a portal retry would double-text) — cycle 30, Claude Low
         return json({ ok: true, id: storedId, warning: storeWarn ? 'sent_but_unstored' : undefined }, 200, origin);
@@ -34067,11 +33806,6 @@ async function handleRequest(request, env, ctx) {
         const body = String(d.body || '').trim().slice(0, 1600);
         const tpl = d.template && typeof d.template === 'object' ? d.template : null;
         if (!!body === !!tpl) return json({ ok: false, error: 'validation' }, 400, origin); // exactly one of free-form body / template
-        /* Pack W-SAFETY (C-06): in-flight/dedupe guard (click-call
-           pattern) — same recipient + same body/template inside the
-           window returns 409 instead of a duplicate WhatsApp send. */
-        const waDedupeText = tpl ? ('tpl:' + String(tpl.name || '') + ':' + String(tpl.lang || '') + ':' + JSON.stringify(Array.isArray(tpl.variables) ? tpl.variables : [])) : body;
-        if (!(await wsafSendGuard(env, 'wa', last, waDedupeText))) return json({ ok: false, error: 'in_flight' }, 409, origin);
         const win = await waWindow(env, last);
         let sid = false, sentBody = body;
         if (tpl) {
@@ -34085,7 +33819,7 @@ async function handleRequest(request, env, ctx) {
           if (!win.open) return json({ ok: false, error: 'outside_24h_window', windowOpen: false, lastInAt: win.lastInAt, closesAt: win.closesAt }, 403, origin);
           sid = await sendWhatsApp(env, ccfg, to, { body: body });
         }
-        if (!sid) { await wsafSendRelease(env, 'wa', last, waDedupeText); return json({ ok: false, error: 'send_failed' }, 502, origin); } // Pack W-SAFETY (C-06): a failed send releases the dedupe guard
+        if (!sid) return json({ ok: false, error: 'send_failed' }, 502, origin);
         let storedId = '', storeWarn = false;
         try { const stored = await storeWa(env, { providerMsgId: typeof sid === 'string' ? sid : 'portal-' + randHex(8), direction: 'out', from: ccfg.number, to: to, body: sentBody }); storedId = stored.id; if (stored.msg) await waThreadTouch(env, stored.msg); } catch (e) { storeWarn = true; } // sent already: a store failure must not read as a send failure (SMS parity)
         return json({ ok: true, id: storedId, warning: storeWarn ? 'sent_but_unstored' : undefined }, 200, origin);
@@ -34252,7 +33986,7 @@ async function handleRequest(request, env, ctx) {
         // render a truthful status for a secret-only cfg:calls
         // (receptionist bridge armed, telephony still inert) —
         // the boolean only; the secret itself never leaves.
-        return json({ ok: true, configured: !!(ccfg && ccfg.number), number: (ccfg && ccfg.number) || '', provider: (ccfg && ccfg.provider) || '', transcribe: !!(ccfg && ccfg.transcribe === true), hasSecret: !!(ccfg && ccfg.secret), calls: listCalls, total: calls.length, truncated: calls.length > listCalls.length, guardian: { day: vancouverDay(), alerts: gAlertsTS } }, 200, origin); // W-TRUTH D-15: total = full filtered count, not the page size
+        return json({ ok: true, configured: !!(ccfg && ccfg.number), number: (ccfg && ccfg.number) || '', provider: (ccfg && ccfg.provider) || '', transcribe: !!(ccfg && ccfg.transcribe === true), hasSecret: !!(ccfg && ccfg.secret), calls: listCalls, guardian: { day: vancouverDay(), alerts: gAlertsTS } }, 200, origin);
       }
       // ---- admin: webhook health guardian (Pack TelephonyStronger) ----
       if (path === '/api/admin/calls/guardian' && request.method === 'GET') {
@@ -34346,31 +34080,9 @@ async function handleRequest(request, env, ctx) {
         const last = await env.LEADS.get('maint:last', { type: 'json' });
         const log = (await env.LEADS.get('maint:log', { type: 'json' })) || [];
         const speedLog = (await env.LEADS.get('speed:log', { type: 'json' })) || [];
-        const backupRaw = (await env.LEADS.get('backup:last', { type: 'json' })) || null;
+        const backup = (await env.LEADS.get('backup:last', { type: 'json' })) || null;
         const backups = (await env.LEADS.get('backup:log', { type: 'json' })) || [];
-        // W-TRUTH D-20: age + staleness vs the same 36h threshold the
-        // maintenance check uses (33954-area). W-TRUTH D-19: the card
-        // also receives what a backup actually covers, so it can stop
-        // claiming "100% of site data".
-        let backup = backupRaw;
-        if (backupRaw) {
-          const atMs = Date.parse(backupRaw.at || '');
-          const ageSeconds = isFinite(atMs) ? Math.max(0, Math.floor((Date.now() - atMs) / 1000)) : null;
-          // W-TRUTH-FIX Defect 4: a stamp that was NOT verified
-          // against backup:log (verifiedAgainstLog === false — the
-          // external-stamp path records this explicitly) is marked
-          // stale + unverified here, the reader the backup card
-          // consumes; stamps written by runFullBackup itself carry
-          // no such field and are unaffected (only === false bites).
-          const unverified = backupRaw.verifiedAgainstLog === false;
-          backup = Object.assign({}, backupRaw, { present: true, ageSeconds: ageSeconds, stale: unverified || !(ageSeconds !== null && ageSeconds <= 36 * 3600), staleThresholdSeconds: 36 * 3600, unverified: unverified });
-        } else {
-          // W-TRUTH-FIX Defect 4: a MISSING stamp is an explicit
-          // stale marker, not a bare null with no signal.
-          backup = { present: false, stale: true, unverified: false, ageSeconds: null, staleThresholdSeconds: 36 * 3600 };
-        }
-        const backupCoverage = { includes: ['leads', 'users', 'CRM data (cmeta:, task:)', 'listings', 'site settings', 'configs (cfg:)', 'availability', 'viewings', 'calls/SMS', 'mail queue', 'radar'], excludes: BACKUP_SKIP_PREFIX.concat(['any key carrying a TTL']), note: 'By design the nightly backup does NOT cover every key: TTL keys and the listed prefixes are excluded.' };
-        return json({ ok: true, last: last, log: log, speedLog: speedLog, backup: backup, backups: backups, backupCoverage: backupCoverage }, 200, origin);
+        return json({ ok: true, last: last, log: log, speedLog: speedLog, backup: backup, backups: backups }, 200, origin);
       }
       if (path === '/api/admin/maintenance' && request.method === 'POST') {
         if ((await env.LEADS.get('maint:lock')) !== null) return json({ ok: false, error: 'busy' }, 429, origin);
@@ -34834,29 +34546,8 @@ async function handleRequest(request, env, ctx) {
 export default {
   async fetch(request, env, ctx) {
     env = countedKvEnv(env); // Pack AdvisorKvFix: write self-counter choke point (no-op on academy scope)
-    /* Pack W-SAFETY-FIX (D1): stamp THIS request's hostname onto the
-       per-request env copy (countedKvEnv returns a fresh shallow copy
-       per fetch on the site scope, so concurrent requests do not
-       share the stamp; on the academy scope env passes through
-       untouched and the stamp is simply absent — academy paths are
-       inert for these legs anyway). Request-less helpers reached
-       during this request (the site-spill bridge via the generic
-       siteKv* accessors) read it through wsafIsStaging's env leg;
-       scheduled() never sets it, so cron paths keep the env-var leg
-       only, as documented in wsafIsStaging. */
-    try { if (env && typeof env === 'object') env.__wsafHost = hostOf(request); } catch (e) {}
     let resp;
     try { resp = await handleRequest(request, env, ctx); } catch (e) { console.error(e); resp = new Response(JSON.stringify({ ok: false, error: 'server' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); } // a preamble throw must not surface as a raw platform error (cycle 30, Claude M8)
-    /* Pack W-SAFETY (C-12) + W-SAFETY-FIX (D2): complete the
-       idempotency record the gate opened for this request — 'done'
-       is stored ONLY for a genuine success: a 2xx status AND a body
-       whose ok is not false (run handlers can answer 200 {ok:false};
-       that is a failure, not a completed run). Every other outcome
-       (5xx as before, any 4xx, and 2xx-with-ok:false) CLEARS the
-       record, so a retry with the same key re-executes and a failed
-       first call is never replayed as success. In-flight behaviour
-       (409 while the first run is still executing) is unchanged. */
-    try { const rkW = wsafIdemReq.get(request); if (rkW && resp) { let wsafOk = false; if (resp.status >= 200 && resp.status < 300) { wsafOk = true; try { const wsafTxt = resp.clone ? await resp.clone().text() : ''; if (wsafTxt) { const wsafJ = JSON.parse(wsafTxt); if (wsafJ && wsafJ.ok === false) wsafOk = false; } } catch (e) {} } if (wsafOk) { await env.LEADS.put(rkW, JSON.stringify({ state: 'done', status: resp.status, at: new Date().toISOString(), atMs: Date.now() }), { expirationTtl: 600 }); } else { await env.LEADS.delete(rkW); } } } catch (e) {}
     // Pack DP12-P2-SERVER (03-M1): a /api/user/* 401 for a request
     // that presented a dead ehsess cookie clears both session
     // cookies, so the stale cookie stops shadowing the client.
