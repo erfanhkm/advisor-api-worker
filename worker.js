@@ -16603,30 +16603,77 @@ async function acadStorePut(env, key, value, ttlSeconds) {
     return true;
   }
   if (p.fam === 'mistakes') {
+    // ACADEMY-D1-WRITE-FIX (2026-12-01): diff-based writes. The old code
+    // DELETEed and re-INSERTed the whole bank on every put (~120 write
+    // statements for a 118-item bank), which burned the D1 free-tier
+    // 100k rows-written/day cap (error 7500). Now: read the stored rows,
+    // emit a per-idx upsert ONLY for items whose item_json changed, ONE
+    // range DELETE for a shrunk tail, and the rollup upsert ONLY when
+    // the totals differ. Final table state is byte-identical to the old
+    // DELETE+INSERT for any input doc (differential-tested vs real
+    // SQLite — see fix-d1-writes/tests/). No changes -> no db.batch.
     const items = Array.isArray(doc.items) ? doc.items : [];
-    const stmts = [db.prepare('DELETE FROM mistake_items WHERE email = ?').bind(p.email)];
+    const exRes = await db.prepare('SELECT idx, item_json FROM mistake_items WHERE email = ? ORDER BY idx ASC').bind(p.email).all();
+    const storedRows = (exRes && exRes.results) || [];
+    const storedByIdx = new Map();
+    for (const r of storedRows) storedByIdx.set(r.idx, r.item_json);
+    const roll = await db.prepare('SELECT total_ever, resolved_ever FROM mistakes_rollup WHERE email = ?').bind(p.email).first();
+    const stmts = [];
     for (let ix = 0; ix < items.length; ix++) {
       const it = items[ix] || {};
-      stmts.push(db.prepare('INSERT INTO mistake_items (email, idx, qid, lesson_id, module_id, concept, trap, chosen, at_ms, stage, due_at_ms, streak, resolved, resolved_at_ms, reviews, item_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
-        .bind(p.email, ix, it.qid || null, it.lessonId || null, it.moduleId || null, it.concept || null, (it.trap === undefined ? null : it.trap), (it.chosen === undefined ? null : it.chosen), (typeof it.at === 'number' ? it.at : null), (typeof it.stage === 'number' ? it.stage : null), (typeof it.dueAt === 'number' ? it.dueAt : null), (typeof it.streak === 'number' ? it.streak : null), (typeof it.resolved === 'boolean' ? (it.resolved ? 1 : 0) : null), (typeof it.resolvedAt === 'number' ? it.resolvedAt : null), (typeof it.reviews === 'number' ? it.reviews : null), JSON.stringify(it)));
+      const itemJson = JSON.stringify(it);
+      if (storedByIdx.get(ix) === itemJson) continue;
+      stmts.push(db.prepare('INSERT INTO mistake_items (email, idx, qid, lesson_id, module_id, concept, trap, chosen, at_ms, stage, due_at_ms, streak, resolved, resolved_at_ms, reviews, item_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (email, idx) DO UPDATE SET qid = excluded.qid, lesson_id = excluded.lesson_id, module_id = excluded.module_id, concept = excluded.concept, trap = excluded.trap, chosen = excluded.chosen, at_ms = excluded.at_ms, stage = excluded.stage, due_at_ms = excluded.due_at_ms, streak = excluded.streak, resolved = excluded.resolved, resolved_at_ms = excluded.resolved_at_ms, reviews = excluded.reviews, item_json = excluded.item_json')
+        .bind(p.email, ix, it.qid || null, it.lessonId || null, it.moduleId || null, it.concept || null, (it.trap === undefined ? null : it.trap), (it.chosen === undefined ? null : it.chosen), (typeof it.at === 'number' ? it.at : null), (typeof it.stage === 'number' ? it.stage : null), (typeof it.dueAt === 'number' ? it.dueAt : null), (typeof it.streak === 'number' ? it.streak : null), (typeof it.resolved === 'boolean' ? (it.resolved ? 1 : 0) : null), (typeof it.resolvedAt === 'number' ? it.resolvedAt : null), (typeof it.reviews === 'number' ? it.reviews : null), itemJson));
     }
-    stmts.push(db.prepare('INSERT INTO mistakes_rollup (email, total_ever, resolved_ever) VALUES (?,?,?) ON CONFLICT (email) DO UPDATE SET total_ever = excluded.total_ever, resolved_ever = excluded.resolved_ever')
-      .bind(p.email, Number(doc.totalEver) || 0, Number(doc.resolvedEver) || 0));
-    await db.batch(stmts);
+    if (storedRows.some(function (r) { return r.idx >= items.length; })) {
+      stmts.push(db.prepare('DELETE FROM mistake_items WHERE email = ? AND idx >= ?').bind(p.email, items.length));
+    }
+    const totalEver = Number(doc.totalEver) || 0;
+    const resolvedEver = Number(doc.resolvedEver) || 0;
+    if (!roll || roll.total_ever !== totalEver || roll.resolved_ever !== resolvedEver) {
+      stmts.push(db.prepare('INSERT INTO mistakes_rollup (email, total_ever, resolved_ever) VALUES (?,?,?) ON CONFLICT (email) DO UPDATE SET total_ever = excluded.total_ever, resolved_ever = excluded.resolved_ever')
+        .bind(p.email, totalEver, resolvedEver));
+    }
+    if (stmts.length) await db.batch(stmts);
     return true;
   }
   if (p.fam === 'ready') {
+    // ACADEMY-D1-WRITE-FIX (2026-12-01): diff-based writes, same defect
+    // class as mistakes above — acadSnapshotAppend rewrites the whole
+    // <=30-entry history on every finish/review. Emit per-idx upserts
+    // ONLY for snapshots whose (at_ms, score) changed, ONE range DELETE
+    // for a shrunk tail, and the readiness rollup upsert ONLY when
+    // (score, components_json, gate_json, updated_at) differ. Final
+    // table state identical to the old DELETE+INSERT (differential-
+    // tested). No changes -> no db.batch.
     const hist = Array.isArray(doc.history) ? doc.history : [];
-    const stmts = [
-      db.prepare('INSERT INTO readiness (email, score, components_json, gate_json, updated_at) VALUES (?,?,?,?,?) ON CONFLICT (email) DO UPDATE SET score = excluded.score, components_json = excluded.components_json, gate_json = excluded.gate_json, updated_at = excluded.updated_at')
-        .bind(p.email, (typeof doc.score === 'number' ? doc.score : null), (doc.components ? JSON.stringify(doc.components) : null), (doc.gate ? JSON.stringify(doc.gate) : null), doc.updatedAt || null),
-      db.prepare('DELETE FROM readiness_snapshots WHERE email = ?').bind(p.email)
-    ];
+    const newScore = (typeof doc.score === 'number' ? doc.score : null);
+    const newComponents = (doc.components ? JSON.stringify(doc.components) : null);
+    const newGate = (doc.gate ? JSON.stringify(doc.gate) : null);
+    const newUpdatedAt = doc.updatedAt || null;
+    const row = await db.prepare('SELECT score, components_json, gate_json, updated_at FROM readiness WHERE email = ?').bind(p.email).first();
+    const snapRes = await db.prepare('SELECT idx, at_ms, score FROM readiness_snapshots WHERE email = ? ORDER BY idx ASC').bind(p.email).all();
+    const storedSnaps = (snapRes && snapRes.results) || [];
+    const storedSnapByIdx = new Map();
+    for (const r of storedSnaps) storedSnapByIdx.set(r.idx, r);
+    const stmts = [];
+    if (!row || row.score !== newScore || row.components_json !== newComponents || row.gate_json !== newGate || row.updated_at !== newUpdatedAt) {
+      stmts.push(db.prepare('INSERT INTO readiness (email, score, components_json, gate_json, updated_at) VALUES (?,?,?,?,?) ON CONFLICT (email) DO UPDATE SET score = excluded.score, components_json = excluded.components_json, gate_json = excluded.gate_json, updated_at = excluded.updated_at')
+        .bind(p.email, newScore, newComponents, newGate, newUpdatedAt));
+    }
     for (let ix = 0; ix < hist.length; ix++) {
       const h = hist[ix] || {};
-      stmts.push(db.prepare('INSERT INTO readiness_snapshots (email, idx, at_ms, score) VALUES (?,?,?,?)').bind(p.email, ix, (typeof h.at === 'number' ? h.at : null), (typeof h.score === 'number' ? h.score : null)));
+      const atMs = (typeof h.at === 'number' ? h.at : null);
+      const hScore = (typeof h.score === 'number' ? h.score : null);
+      const s = storedSnapByIdx.get(ix);
+      if (s && s.at_ms === atMs && s.score === hScore) continue;
+      stmts.push(db.prepare('INSERT INTO readiness_snapshots (email, idx, at_ms, score) VALUES (?,?,?,?) ON CONFLICT (email, idx) DO UPDATE SET at_ms = excluded.at_ms, score = excluded.score').bind(p.email, ix, atMs, hScore));
     }
-    await db.batch(stmts);
+    if (storedSnaps.some(function (r) { return r.idx >= hist.length; })) {
+      stmts.push(db.prepare('DELETE FROM readiness_snapshots WHERE email = ? AND idx >= ?').bind(p.email, hist.length));
+    }
+    if (stmts.length) await db.batch(stmts);
     return true;
   }
   if (p.fam === 'quiz') {
@@ -17670,17 +17717,50 @@ function r3MistAbsorbs(fresh, merged) {
   }
   return r3Counter(fresh.totalEver) >= merged.totalEver && r3Counter(fresh.resolvedEver) >= merged.resolvedEver;
 }
+function r3DeepEq(a, b) {
+  if (a === b) return true;
+  if (!a || !b || typeof a !== 'object' || typeof b !== 'object') return false;
+  if (Array.isArray(a) !== Array.isArray(b)) return false;
+  const ka = Object.keys(a), kb = Object.keys(b);
+  if (ka.length !== kb.length) return false;
+  for (const k of ka) { if (!Object.prototype.hasOwnProperty.call(b, k)) return false; if (!r3DeepEq(a[k], b[k])) return false; }
+  return true;
+}
 async function r3SyncCommit(env, key, computeMerged, absorbs, stored0) {
+  // ACADEMY-D1-WRITE-FIX (2026-12-01): extra puts ONLY on a genuine
+  // contention signal. The old loop re-put whenever absorbs() failed —
+  // including when the verify read merely showed the PRE-put value
+  // (stored0) because of read staleness, which is not contention and
+  // multiplied full puts (each one a whole-bank rewrite in D1). New
+  // protocol: after the put + settle + verify read, absorption returns
+  // as before (happy path = exactly 1 put). If the fresh read is null
+  // or deep-equals stored0, NO competing writer is visible — the read
+  // is stale, not contended — so take ONE extra delayed verify read
+  // (~350 ms); if it absorbs, return; if it STILL shows stored0/null,
+  // return merged anyway: acadKvPut throws on a store error, so a put
+  // that returned is durable, and re-putting the identical merged
+  // value could not change the outcome. ONLY when fresh demonstrably
+  // DIFFERS from stored0 AND does not absorb merged (a competing write
+  // landed) do we recompute merged against fresh and put again,
+  // re-applying the same verify rules, capped at the old worst case
+  // of 4 total puts. Merge algebra is unchanged.
   let merged = computeMerged(stored0);
-  for (let round = 0; round < 3; round++) {
+  let base = stored0;
+  for (let puts = 1; ; puts++) {
     await acadKvPut(env, key, JSON.stringify(merged));
     await r3Sleep(150);
-    const fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
+    let fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
     if (absorbs(fresh, merged)) return merged;
+    if (fresh === null || r3DeepEq(fresh, base)) {
+      await r3Sleep(350);
+      fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
+      if (absorbs(fresh, merged)) return merged;
+      if (fresh === null || r3DeepEq(fresh, base)) return merged;
+    }
+    if (puts >= 4) return merged;
+    base = fresh;
     merged = computeMerged(fresh);
   }
-  await acadKvPut(env, key, JSON.stringify(merged));
-  return merged;
 }
 
 async function academyClearEngineKeys(env, ne) {
