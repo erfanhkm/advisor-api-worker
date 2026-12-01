@@ -25235,6 +25235,7 @@ async function handleRequest(request, env, ctx) {
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         const lang = String(d.lang || '');
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'validation' }, 400, origin);
+        if ((d.part === 'bank-index' || d.part === 'bank-module') && lang !== 'en') return json({ ok: false, error: 'validation' }, 400, origin); // QUIZ-EN-ONLY owner ruling 2026-12-01: question-bank parts are English-only; corpus parts (v2-index/v2-module/glossary/chunks) remain seedable in fa.
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
@@ -28683,6 +28684,7 @@ async function handleRequest(request, env, ctx) {
         const lessonId = String(d.lessonId || '').trim().toLowerCase();
         if (!ACADEMY_VIDEO_LESSON_RE.test(lessonId) || lessonId.length > 40) return json({ ok: false, error: 'invalid_lesson' }, 400, origin);
         const lang = TUTOR_LANGS.indexOf(String(d.lang || 'en').toLowerCase()) !== -1 ? String(d.lang).toLowerCase() : 'en';
+        const bankLang = 'en'; // QUIZ-EN-ONLY owner ruling 2026-12-01: quiz/mock bank reads, the attempt record and servedLang are always English (the real exam is English); lang above is bank-only in this handler, kept for the coercion contract.
         // Pack Line1FixA (F3, 2026-11-12): full mock exams. The
         // stated unlock rules (catalog copy, assets/data.js) are
         // enforced HERE, in the serving path: Mock 1 after Module 8
@@ -28708,7 +28710,7 @@ async function handleRequest(request, env, ctx) {
           }
           if (!unlockedM) return json({ ok: false, error: 'mock_locked', lessonId: lessonId }, 403, origin);
         }
-        const bix = await tutorBankIndex(env, lang);
+        const bix = await tutorBankIndex(env, bankLang); // QUIZ-EN-ONLY owner ruling 2026-12-01
         if (!bix || !bix.qmeta || !Object.keys(bix.qmeta).length) return json({ ok: false, error: 'bank_not_seeded' }, 503, origin);
         let pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x].l === lessonId; }).sort();
         if (isMock && pool.length < 100) {
@@ -28747,16 +28749,16 @@ async function handleRequest(request, env, ctx) {
         // distribution are byte-identical to the sequential path; an
         // unresolved qid keeps the exact bank_incomplete contract.
         const questions = [];
-        const bankRecs = await tutorBankQuestionsBatch(env, lang, served, bix);
+        const bankRecs = await tutorBankQuestionsBatch(env, bankLang, served, bix); // QUIZ-EN-ONLY owner ruling 2026-12-01
         for (const qid of served) {
           const qq = bankRecs[qid];
           if (!qq) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
           questions.push({ qid: qq.id, lessonId: qq.lessonId, moduleId: qq.moduleId, concept: qq.concept, difficulty: qq.difficulty || null, trap: qq.trap || null, stem: qq.stem, options: acadServedOptions(qq, attemptId + ':' + qid) });
         }
         const startedAtS = Date.now();
-        await acadRawPut(env, 'acquiz:' + g.ne + ':' + attemptId, JSON.stringify(Object.assign({ lessonId: lessonId, lang: lang, servedIds: served, answers: {}, answerAt: {}, startedAt: startedAtS }, isMock ? { mock: true, deadlineAt: startedAtS + 3 * 3600 * 1000 } : {})), 86400);
+        await acadRawPut(env, 'acquiz:' + g.ne + ':' + attemptId, JSON.stringify(Object.assign({ lessonId: lessonId, lang: bankLang, servedIds: served, answers: {}, answerAt: {}, startedAt: startedAtS }, isMock ? { mock: true, deadlineAt: startedAtS + 3 * 3600 * 1000 } : {})), 86400); // QUIZ-EN-ONLY owner ruling 2026-12-01: attempt lang is bankLang ('en') so quiz/answer + quiz/finish grade via att.lang against the EN bank
         await acsecEvent(env, g.ne, 'quiz'); // Pack AcademyProtect: harvest counter (awaited; acsecEvent swallows its own errors, so counting never blocks or breaks a serve)
-        const serveResp = { ok: true, attemptId: attemptId, lessonId: lessonId, total: served.length, questions: questions, servedLang: lang }; // Pack R3-P1 (R3-B-05): the language actually served after fallback mapping (hi/zh/es requests coerce to en above) — purely additive
+        const serveResp = { ok: true, attemptId: attemptId, lessonId: lessonId, total: served.length, questions: questions, servedLang: bankLang }; // QUIZ-EN-ONLY owner ruling 2026-12-01 (was lang) — Pack R3-P1 (R3-B-05): the language actually served after fallback mapping (hi/zh/es requests coerce to en above) — purely additive
         if (isMock) { serveResp.mock = true; serveResp.deadlineAt = startedAtS + 3 * 3600 * 1000; serveResp.durationSecs = 10800; }
         return json(serveResp, 200, origin);
       }
@@ -28952,7 +28954,8 @@ async function handleRequest(request, env, ctx) {
         const chosen = String(d.chosen || '').trim().toUpperCase();
         if (!/^[A-E]$/.test(chosen)) return json({ ok: false, error: 'validation' }, 400, origin);
         const lang = TUTOR_LANGS.indexOf(String(d.lang || 'en').toLowerCase()) !== -1 ? String(d.lang).toLowerCase() : 'en';
-        const qq = await tutorBankQuestion(env, lang, qid);
+        const bankLang = 'en'; // QUIZ-EN-ONLY owner ruling 2026-12-01: review bank read is always English; lang is used only for this bank read in this handler, all other behaviour unchanged.
+        const qq = await tutorBankQuestion(env, bankLang, qid); // QUIZ-EN-ONLY owner ruling 2026-12-01 (was lang)
         if (!qq) return json({ ok: false, error: 'question_not_found' }, 404, origin);
         const mk = await tutorLoadMistakes(env, g.ne);
         let item = mk.items.find(function (i) { return i && i.qid === qid && !i.resolved; });
@@ -32799,6 +32802,7 @@ async function handleRequest(request, env, ctx) {
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         const lang = String(d.lang || '');
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'validation' }, 400, origin);
+        if ((d.part === 'bank-index' || d.part === 'bank-module') && lang !== 'en') return json({ ok: false, error: 'validation' }, 400, origin); // QUIZ-EN-ONLY owner ruling 2026-12-01: question-bank parts are English-only; corpus parts (v2-index/v2-module/glossary/chunks) remain seedable in fa.
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
