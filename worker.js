@@ -16482,13 +16482,29 @@ async function spillObjKey(key) { return SPILL_PREFIX + (await sha256hex(key)) +
    matched READ-path result-limit errors (QCX C4: "result set exceeded
    the rows limit") and mislabelled them 503 storage_unavailable. The
    incident shape "rows written limit exceeded for today" still
-   matches; a bare 7500 still does not. */
+   matches; a bare 7500 still does not.
+   R6-DELTA2 (2026-12-01): shape (a) above is the REST/API shape.
+   The IN-WORKER KV BINDING throws a DIFFERENT sentence for the same
+   daily cap — proven live 2026-12-01 by a throwaway probe worker
+   bound to the real ACADEMY KV while the business account's KV
+   daily write cap was exhausted (a REST probe at the same moment
+   returned error 10048): an Error whose message is exactly
+   "KV put() limit exceeded for the day.", with code null, the
+   string "10048" NOWHERE in it, and the API phrase "reached the
+   free usage limit" NOWHERE in it. The classifier therefore also
+   matches the binding sentence family /KV \w+\(\) limit exceeded/i
+   (put/delete/get/list siblings). It deliberately does NOT match
+   value-size or other KV errors: a "KV put() value too large"-style
+   message carries no "limit exceeded" after the verb, and the
+   REST-shaped 10018/10043 cases QC tested carry no "KV <verb>()"
+   prefix — both keep the exact pre-R6 bare 500. */
 function acadStoreCapError(e) {
   if (!e) return false;
   if (typeof e.code === 'number' && e.code === 10048) return true;
   const msg = String((e && e.message) || e || '');
   if (/\b10048\b/.test(msg)) return true;
   if (/reached the free usage limit/i.test(msg)) return true;
+  if (/KV \w+\(\) limit exceeded/i.test(msg)) return true; // R6-DELTA2: in-worker KV binding daily-cap sentence (see note above)
   if (/\b7500\b/.test(msg) && /(rows\s+written|written.{0,40}limit|daily)/i.test(msg)) return true; // R6-DELTA D-QC2 (see note above)
   return false;
 }
