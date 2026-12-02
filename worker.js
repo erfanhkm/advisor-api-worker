@@ -16983,6 +16983,133 @@ async function acadStoreDelete(env, key) {
   return ACAD_STORE_MISS;
 }
 
+/* ---- ACADEMY-P3-SYNC-FIX (2026-12-01): atomic sync-commit primitives.
+   The R3-P1 contention protocol (r3SyncCommit) writes the merged record
+   UNCONDITIONALLY and verifies positionally; the live P3 probe proved
+   two parallel syncs can each verify against a superseded snapshot (or
+   cross their contention re-puts) and silently drop the other's
+   contribution — DESIGN-NOTE §1.6's documented "residual", live-fired
+   2026-12-01 (m8-l2 lost; PHASE-4-CLOSURE §3). The two primitives below
+   remove the class on the D1 store: a compare-and-swap on the
+   single-doc progress row (the write lands ONLY on the exact base the
+   merge was computed from), and a store-level union merge for mistakes
+   whose every write is primary-verified as it lands — an atomically
+   claimed append slot (INSERT ... DO NOTHING + changes check), a
+   per-item CAS on the exact item_json the merge was computed from, or
+   a monotone MAX rollup. No write in either primitive can erase a
+   concurrent writer's contribution, and neither outcome depends on a
+   post-write read being fresh. Non-D1 deployments return
+   ACAD_STORE_MISS and keep the legacy protocol byte-for-byte. */
+async function acadStoreCasDoc(env, key, expectedStr, newStr) {
+  const db = acadD1(env);
+  if (!db) return ACAD_STORE_MISS;
+  const p = acadParseKey(key);
+  if (!p || p.fam !== 'progress' || typeof newStr !== 'string') return ACAD_STORE_MISS;
+  if (expectedStr === null || expectedStr === undefined) {
+    const r = await db.prepare('INSERT INTO progress (email, doc_json) VALUES (?,?) ON CONFLICT (email) DO NOTHING').bind(p.email, newStr).run();
+    return !!(r && r.meta && r.meta.changes === 1);
+  }
+  const r2 = await db.prepare('UPDATE progress SET doc_json = ? WHERE email = ? AND doc_json = ?').bind(newStr, p.email, expectedStr).run();
+  return !!(r2 && r2.meta && r2.meta.changes === 1);
+}
+function acadMistCols(it) {
+  return [it.qid || null, it.lessonId || null, it.moduleId || null, it.concept || null, (it.trap === undefined ? null : it.trap), (it.chosen === undefined ? null : it.chosen), (typeof it.at === 'number' ? it.at : null), (typeof it.stage === 'number' ? it.stage : null), (typeof it.dueAt === 'number' ? it.dueAt : null), (typeof it.streak === 'number' ? it.streak : null), (typeof it.resolved === 'boolean' ? (it.resolved ? 1 : 0) : null), (typeof it.resolvedAt === 'number' ? it.resolvedAt : null), (typeof it.reviews === 'number' ? it.reviews : null), JSON.stringify(it)];
+}
+async function acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResolvedEver) {
+  const db = acadD1(env);
+  if (!db) return ACAD_STORE_MISS;
+  const p = acadParseKey(key);
+  if (!p || p.fam !== 'mistakes') return ACAD_STORE_MISS;
+  const UPD = 'UPDATE mistake_items SET qid = ?, lesson_id = ?, module_id = ?, concept = ?, trap = ?, chosen = ?, at_ms = ?, stage = ?, due_at_ms = ?, streak = ?, resolved = ?, resolved_at_ms = ?, reviews = ?, item_json = ? WHERE email = ? AND idx = ? AND item_json = ?';
+  const INS = 'INSERT INTO mistake_items (email, idx, qid, lesson_id, module_id, concept, trap, chosen, at_ms, stage, due_at_ms, streak, resolved, resolved_at_ms, reviews, item_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (email, idx) DO NOTHING';
+  let lastDoc = null;
+  for (let round = 0; round < 12; round++) {
+    const roll = await db.prepare('SELECT total_ever, resolved_ever FROM mistakes_rollup WHERE email = ?').bind(p.email).first();
+    const res = await db.prepare('SELECT idx, item_json FROM mistake_items WHERE email = ? ORDER BY idx ASC').bind(p.email).all();
+    const rows = (res && res.results) || [];
+    const curItems = rows.map(function (r) { return acadJParse(r.item_json); }).filter(function (x) { return !!x; });
+    const curDoc = { items: curItems, totalEver: roll ? roll.total_ever : 0, resolvedEver: roll ? roll.resolved_ever : 0 };
+    const merged = r3MergeMistakes(curDoc, incItems, incTotalEver, incResolvedEver);
+    lastDoc = merged;
+    const curByQid = new Map();
+    rows.forEach(function (r, i) { const it = curItems[i]; if (it && typeof it.qid === 'string' && !curByQid.has(it.qid)) curByQid.set(it.qid, { idx: r.idx, json: r.item_json }); });
+    let maxIdx = -1;
+    for (const r of rows) if (r.idx > maxIdx) maxIdx = r.idx;
+    let failed = false;
+    const touched = [];
+    // Shared qids whose merged form differs: per-item CAS on the exact
+    // stored item_json. changes === 1 is primary-side proof the update
+    // landed on the value this merge was computed from; 0 means a
+    // concurrent writer touched the item first — re-read and re-merge.
+    for (const mItem of merged.items) {
+      const c = curByQid.get(mItem.qid);
+      if (!c) continue;
+      const mJson = JSON.stringify(mItem);
+      if (c.json === mJson) continue;
+      const cols = acadMistCols(mItem);
+      const rr = await db.prepare(UPD).bind(cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9], cols[10], cols[11], cols[12], cols[13], p.email, c.idx, c.json).run();
+      if (!(rr && rr.meta && rr.meta.changes === 1)) { failed = true; break; }
+      c.json = mJson;
+      touched.push({ qid: mItem.qid, item: mItem });
+    }
+    if (!failed) {
+      // New qids: append, each into an atomically claimed slot. A lost
+      // claim means the slot was taken concurrently — if the holder is
+      // the SAME qid (a competitor appended it too), the next round
+      // merges it through the CAS path instead of duplicating it.
+      let nextIdx = maxIdx + 1;
+      for (const mItem of merged.items) {
+        if (curByQid.has(mItem.qid)) continue;
+        const cols = acadMistCols(mItem);
+        let settled = false;
+        for (let tries = 0; tries < 16 && !settled; tries++) {
+          const rr = await db.prepare(INS).bind(p.email, nextIdx, cols[0], cols[1], cols[2], cols[3], cols[4], cols[5], cols[6], cols[7], cols[8], cols[9], cols[10], cols[11], cols[12], cols[13]).run();
+          if (rr && rr.meta && rr.meta.changes === 1) { curByQid.set(mItem.qid, { idx: nextIdx, json: cols[13] }); touched.push({ qid: mItem.qid, item: mItem }); nextIdx++; settled = true; break; }
+          const holder = await db.prepare('SELECT item_json FROM mistake_items WHERE email = ? AND idx = ?').bind(p.email, nextIdx).first();
+          const hIt = holder ? acadJParse(holder.item_json) : null;
+          if (hIt && hIt.qid === mItem.qid) { settled = true; failed = true; break; }
+          nextIdx++;
+        }
+        if (!settled) { failed = true; break; }
+      }
+    }
+    if (failed) { await r3Sleep(30 + round * 30); continue; }
+    // Monotone rollup: totals move only to the merged maximum (MAX is
+    // concurrency-safe by construction). Skipped when already equal —
+    // an unchanged sync stays at 0 writes.
+    const rollNow = await db.prepare('SELECT total_ever, resolved_ever FROM mistakes_rollup WHERE email = ?').bind(p.email).first();
+    if (!rollNow || rollNow.total_ever !== merged.totalEver || rollNow.resolved_ever !== merged.resolvedEver) {
+      await db.prepare('INSERT INTO mistakes_rollup (email, total_ever, resolved_ever) VALUES (?,?,?) ON CONFLICT (email) DO UPDATE SET total_ever = MAX(total_ever, excluded.total_ever), resolved_ever = MAX(resolved_ever, excluded.resolved_ever)').bind(p.email, merged.totalEver, merged.resolvedEver).run();
+    }
+    // Every write above was primary-verified as it landed (changes
+    // === 1 against the exact base each was computed from), and no
+    // sync-path writer can remove what landed. One residual remains:
+    // a LEGACY full-doc writer (the quiz/finish paths still write
+    // mistakes through acadStorePut's read-modify-write) can land
+    // AFTER this merge and drop rows it never saw — the R3 suite's
+    // contended-sync scenario. Probe the exact items this round wrote
+    // (targeted reads): each must still be present in a form that
+    // absorbs ours, and the rollup must still cover the merged
+    // totals. Any miss re-enters the merge round against the new
+    // current state and repairs it.
+    let repair = false;
+    for (const t of touched) {
+      const row = await db.prepare('SELECT idx, item_json FROM mistake_items WHERE email = ? AND qid = ?').bind(p.email, t.qid).first();
+      const sIt = row ? acadJParse(row.item_json) : null;
+      if (!sIt) { repair = true; break; }
+      const probe = r3MergeMistakes({ items: [sIt], totalEver: 0, resolvedEver: 0 }, [t.item], 0, 0);
+      if (JSON.stringify(probe.items[0]) !== JSON.stringify(sIt)) { repair = true; break; }
+    }
+    if (!repair) {
+      const vRoll = await db.prepare('SELECT total_ever, resolved_ever FROM mistakes_rollup WHERE email = ?').bind(p.email).first();
+      if (!vRoll || vRoll.total_ever < merged.totalEver || vRoll.resolved_ever < merged.resolvedEver) repair = true;
+    }
+    if (!repair) return merged;
+    await r3Sleep(30 + round * 30);
+  }
+  return lastDoc;
+}
+
 /* ---- raw-site facade: D1 when the switch is on, else the exact KV
    call the site used to make. ttlSeconds mirrors KV expirationTtl. */
 async function acadRawGet(env, key, opts) {
@@ -17945,6 +18072,60 @@ async function r3SyncCommit(env, key, computeMerged, absorbs, stored0) {
   }
 }
 
+/* ---- ACADEMY-P3-SYNC-FIX (2026-12-01): sync-commit dispatchers.
+   On the D1 store, the progress commit is a CAS loop over
+   acadStoreCasDoc — the write lands only on the exact base string the
+   merge was computed from, so a concurrent sync's contribution can
+   never be silently overwritten; after every conflict the merge
+   re-runs against the fresh base. The mistakes commit is the
+   store-level union merge (acadStoreMergeMistakes). Off D1 (the KV
+   deployments) the progress commit reduces to the legacy
+   r3SyncCommit protocol, unchanged. If the CAS loop ever exhausts
+   its rounds (reads still not converged — beyond any real D1 lag),
+   it returns the merge UNWRITTEN rather than falling back to an
+   unconditional put: the client's next full-state sync heals its own
+   lesson, while a clobbering put could erase a concurrent sync's
+   contribution permanently (the exact P3 loss). */
+async function r3ProgSyncCommit(env, key, computeMerged, absorbs, stored0) {
+  if (!acadD1(env)) return r3SyncCommit(env, key, computeMerged, absorbs, stored0);
+  let baseStr = await acadKvGet(env, key).catch(function () { return null; });
+  if (typeof baseStr !== 'string') baseStr = null;
+  let merged = null;
+  for (let round = 0; round < 40; round++) {
+    merged = computeMerged(baseStr ? acadJParse(baseStr) : null);
+    const mergedStr = JSON.stringify(merged);
+    if (mergedStr === baseStr) return merged;
+    const ok = await acadStoreCasDoc(env, key, baseStr, mergedStr);
+    if (ok === true) {
+      // Competitor-evidence check, one fresh read: returning our own
+      // written value, the replaced base (pure read lag) or null
+      // needs no action — the CAS landed with primary-side proof. A
+      // THIRD value that does not absorb the merge means a legacy
+      // full-doc writer (quiz/finish paths) landed after us and
+      // dropped our lesson: re-merge against it and CAS again.
+      const vStr = await acadKvGet(env, key).catch(function () { return null; });
+      if (typeof vStr === 'string' && vStr !== mergedStr && vStr !== baseStr) {
+        const vObj = acadJParse(vStr);
+        if (vObj && !absorbs(vObj, merged) && round < 39) { baseStr = vStr; await r3Sleep(50); continue; }
+      }
+      return merged;
+    }
+    if (ok === ACAD_STORE_MISS) return r3SyncCommit(env, key, computeMerged, absorbs, stored0);
+    if (round < 39) {
+      await r3Sleep(Math.min(50 + round * 25, 300) + (round * 13) % 40);
+      const fresh = await acadKvGet(env, key).catch(function () { return null; });
+      baseStr = (typeof fresh === 'string') ? fresh : null;
+    }
+  }
+  return merged;
+}
+async function r3MistSyncCommit(env, key, computeMerged, absorbs, stored0, incItems, incTotalEver, incResolvedEver) {
+  if (acadD1(env)) {
+    const r = await acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResolvedEver);
+    if (r !== ACAD_STORE_MISS) return r;
+  }
+  return r3SyncCommit(env, key, computeMerged, absorbs, stored0);
+}
 async function academyClearEngineKeys(env, ne) {
   // §4.6 as amended by Scan Line 3 N2 (2026-11-11): reset clears the
   // three engine keys AND every acattempt: record — attempt history
@@ -28534,7 +28715,7 @@ async function handleRequest(request, env, ctx) {
             return { lessons: mergedLessons, lastLesson: lastLesson };
           };
           if (isResetSync) await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(computeProg(storedProg0)));
-          else await r3SyncCommit(env, 'acprogress:' + g.ne, computeProg, r3ProgAbsorbs, storedProg0);
+          else await r3ProgSyncCommit(env, 'acprogress:' + g.ne, computeProg, r3ProgAbsorbs, storedProg0);
         }
         if (d.mistakes !== undefined && d.mistakes !== null) {
           const mist = d.mistakes;
@@ -28556,7 +28737,7 @@ async function handleRequest(request, env, ctx) {
             // is committed under the contention protocol (§1.6).
             const storedMist0 = await acadKvGet(env, 'acmistakes:' + g.ne, { type: 'json' }).catch(() => null);
             const computeMist = function (storedMist) { return r3MergeMistakes(storedMist, incItems, mist.totalEver, mist.resolvedEver); };
-            await r3SyncCommit(env, 'acmistakes:' + g.ne, computeMist, r3MistAbsorbs, storedMist0);
+            await r3MistSyncCommit(env, 'acmistakes:' + g.ne, computeMist, r3MistAbsorbs, storedMist0, incItems, mist.totalEver, mist.resolvedEver);
           }
         }
         // Pack R2-1 (R2-B-01) + Pack R3-P1 (R3-A-02/A-03): student
