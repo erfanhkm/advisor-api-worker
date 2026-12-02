@@ -19684,6 +19684,18 @@ async function tutorStudentSnapshot(env, ne) {
   return out;
 }
 
+// GV-FIX-3 (M2, QUIZ-EN-ONLY): seed-part language allowlist, shared by
+// BOTH tutor-seed handler copies (internal + admin). English may seed
+// any part the handlers validate; any other language may seed ONLY
+// corpus parts (v2-index / v2-module / glossary / index / module
+// chunks). Bank parts — and any unknown part — are refused for non-en
+// langs before any write. (Replaces the per-copy bank denylist.)
+const TUTOR_SEED_CORPUS_PARTS = ['v2-index', 'v2-module', 'glossary', 'index', 'module'];
+function tutorSeedPartAllowed(lang, part) {
+  if (lang === 'en') return true;
+  return TUTOR_SEED_CORPUS_PARTS.indexOf(part) !== -1;
+}
+
 // ---------- Tier 1c/2b: the seeded question bank + server grading ----------
 async function tutorBankIndex(env, lang) { try { return await acadRawGet(env, 'tutor:bank:' + lang + ':index', { type: 'json' }); } catch (e) { return null; } }
 async function tutorBankModule(env, lang, mod) { try { return await acadRawGet(env, 'tutor:bank:' + lang + ':' + mod, { type: 'json' }); } catch (e) { return null; } }
@@ -19844,7 +19856,7 @@ async function tutorLatestMockAttempt(env, ne) {
 async function tutorDebriefItem(env, state) {
   const d = state.debrief;
   const qid = d.queue[d.idx];
-  const q = await tutorBankQuestion(env, d.lang || 'en', qid);
+  const q = await tutorBankQuestion(env, 'en', qid); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
   if (!q) return null;
   return { position: d.idx + 1, total: d.queue.length, qid: q.id, lessonId: q.lessonId, concept: q.concept, stem: q.stem, options: (q.options || []).map(function (o) { return { key: o.key, text: o.text, why: o.why || '', isCorrect: o.key === q.correct }; }), chosenKey: d.answers[qid] || null, correctKey: q.correct, explain: q.explain || '' };
 }
@@ -25472,7 +25484,7 @@ async function handleRequest(request, env, ctx) {
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         const lang = String(d.lang || '');
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'validation' }, 400, origin);
-        if ((d.part === 'bank-index' || d.part === 'bank-module') && lang !== 'en') return json({ ok: false, error: 'validation' }, 400, origin); // QUIZ-EN-ONLY owner ruling 2026-12-01: question-bank parts are English-only; corpus parts (v2-index/v2-module/glossary/chunks) remain seedable in fa.
+        if (!tutorSeedPartAllowed(lang, d.part)) return json({ ok: false, error: 'validation' }, 400, origin); // GV-FIX-3 (M2): shared allowlist — non-en langs seed corpus parts only; bank parts English-only (QUIZ-EN-ONLY owner ruling 2026-12-01).
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
@@ -28487,19 +28499,19 @@ async function handleRequest(request, env, ctx) {
           }
           citations = Array.from(keepT);
           try {
-            const bixT = await tutorBankIndex(env, lang);
+            const bixT = await tutorBankIndex(env, 'en'); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
             if (bixT && bixT.qmeta && Object.keys(bixT.qmeta).length) {
               let poolT = [];
               const pcT = String(ret.topConcept || concept || '').trim().toLowerCase();
-              if (pcT) poolT = await tutorBankByConcept(env, lang, pcT);
+              if (pcT) poolT = await tutorBankByConcept(env, 'en', pcT);
               if (!poolT.length && citations.length) poolT = Object.keys(bixT.qmeta).filter(function (x) { return bixT.qmeta[x].l === citations[0]; }).sort();
               if (poolT.length && trimmedSupported && trimmedSupported.length) {
                 if (!thread.state || typeof thread.state !== 'object') thread.state = {};
                 const exT = new Set(thread.state.practice && thread.state.practice.qid ? [thread.state.practice.qid] : []);
                 const qidT = tutorPickDeterministic(poolT, ne + ':' + (thread.state.practiceCount || 0), exT) || poolT[0];
-                const qT = await tutorBankQuestion(env, lang, qidT);
+                const qT = await tutorBankQuestion(env, 'en', qidT);
                 if (qT) {
-                  thread.state.practice = { qid: qT.id, concept: qT.concept, lessonId: qT.lessonId, lang: lang, at: new Date().toISOString() };
+                  thread.state.practice = { qid: qT.id, concept: qT.concept, lessonId: qT.lessonId, lang: 'en', uiLang: lang, at: new Date().toISOString() };
                   thread.state.practiceCount = (thread.state.practiceCount || 0) + 1;
                   const payT = tutorQuestionPayload(qT);
                   reply += '\n\n' + (lang === 'fa' ? 'تمرین کوتاه:' : 'Practice check:') + '\n' + payT.stem + '\n' + payT.options.map(function (o) { return o.key + ') ' + o.text; }).join('\n');
@@ -29314,11 +29326,11 @@ async function handleRequest(request, env, ctx) {
         // check and made practice unusable in the designed no-keys posture.
         const lang = String(d.lang || 'en').trim().toLowerCase();
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'invalid_lang' }, 400, origin);
-        const bix = await tutorBankIndex(env, lang);
+        const bix = await tutorBankIndex(env, 'en'); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
         if (!bix || !bix.qmeta || !Object.keys(bix.qmeta).length) return json({ ok: false, error: 'bank_not_seeded' }, 503, origin);
         let concept = d.concept ? String(d.concept).trim().toLowerCase().slice(0, 80) : '';
         let pool = [];
-        if (concept) pool = await tutorBankByConcept(env, lang, concept);
+        if (concept) pool = await tutorBankByConcept(env, 'en', concept);
         if (!pool.length && d.lessonId && ACADEMY_VIDEO_LESSON_RE.test(String(d.lessonId))) {
           const lid = String(d.lessonId).toLowerCase();
           pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x].l === lid; }).sort();
@@ -29326,16 +29338,16 @@ async function handleRequest(request, env, ctx) {
         }
         if (!pool.length) {
           const snapP = await tutorStudentSnapshot(env, g.ne);
-          if (snapP.topConcepts.length) { concept = snapP.topConcepts[0].concept; pool = await tutorBankByConcept(env, lang, concept); }
+          if (snapP.topConcepts.length) { concept = snapP.topConcepts[0].concept; pool = await tutorBankByConcept(env, 'en', concept); }
         }
         if (!pool.length) return json({ ok: false, error: concept ? 'no_questions_for_concept' : 'no_concept' }, concept ? 404 : 400, origin);
         const thread = await tutorThreadGet(env, g.ne);
         if (!thread.state || typeof thread.state !== 'object') thread.state = {};
         const exclude = new Set(thread.state.practice && thread.state.practice.qid ? [thread.state.practice.qid] : []);
         const qid = tutorPickDeterministic(pool, g.ne + ':' + (thread.state.practiceCount || 0), exclude) || pool[0];
-        const q = await tutorBankQuestion(env, lang, qid);
+        const q = await tutorBankQuestion(env, 'en', qid); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
         if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
-        thread.state.practice = { qid: q.id, concept: q.concept, lessonId: q.lessonId, lang: lang, at: new Date().toISOString() };
+        thread.state.practice = { qid: q.id, concept: q.concept, lessonId: q.lessonId, lang: 'en', uiLang: lang, at: new Date().toISOString() };
         thread.state.practiceCount = (thread.state.practiceCount || 0) + 1;
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
         return json({ ok: true, question: tutorQuestionPayload(q), concept: q.concept }, 200, origin);
@@ -29355,11 +29367,11 @@ async function handleRequest(request, env, ctx) {
         const thread = await tutorThreadGet(env, g.ne);
         const pend = thread.state && thread.state.practice ? thread.state.practice : null;
         if (!pend || pend.qid !== qid) return json({ ok: false, error: 'no_pending_practice' }, 409, origin);
-        const q = await tutorBankQuestion(env, pend.lang || 'en', qid);
+        const q = await tutorBankQuestion(env, 'en', qid); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
         if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         const grade = await tutorGradeBankAnswer(env, g.ne, q, chosen, Date.now());
         thread.state.practice = null;
-        const fbText = tutorFeedbackText(pend.lang || 'en', grade, q);
+        const fbText = tutorFeedbackText(pend.uiLang || pend.lang || 'en', grade, q);
         thread.messages.push({ role: 'assistant', text: fbText, at: new Date().toISOString(), citations: [q.lessonId], kind: 'practice' });
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
         return json({ ok: true, correct: grade.correct, correctKey: grade.correctKey, explain: grade.explain, options: grade.options, resolvedNow: grade.resolvedNow }, 200, origin);
@@ -29380,7 +29392,7 @@ async function handleRequest(request, env, ctx) {
         const lang = String(d.lang || 'en').trim().toLowerCase();
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'invalid_lang' }, 400, origin);
         const snapQ = await tutorStudentSnapshot(env, g.ne);
-        const tiersObj = await tutorQuizTiers(env, lang, g.ne, snapQ);
+        const tiersObj = await tutorQuizTiers(env, 'en', g.ne, snapQ); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
         if (!tiersObj) return json({ ok: false, error: 'bank_not_seeded' }, 503, origin);
         let target = Number.isInteger(d.count) ? d.count : 5;
         target = Math.min(10, Math.max(1, target));
@@ -29388,13 +29400,13 @@ async function handleRequest(request, env, ctx) {
         if (snapQ.weakestModule) difficulty = snapQ.weakestModule.mastery >= 80 ? 3 : (snapQ.weakestModule.mastery >= 50 ? 2 : 1);
         const thread = await tutorThreadGet(env, g.ne);
         if (!thread.state || typeof thread.state !== 'object') thread.state = {};
-        const quiz = { target: target, asked: 0, score: 0, streak: 0, difficulty: difficulty, served: [], currentQid: null, lang: lang, startedAt: new Date().toISOString() };
+        const quiz = { target: target, asked: 0, score: 0, streak: 0, difficulty: difficulty, served: [], currentQid: null, lang: 'en', uiLang: lang, startedAt: new Date().toISOString() };
         const first = tutorQuizPick(tiersObj, g.ne, quiz);
         if (!first) return json({ ok: false, error: 'no_questions' }, 404, origin);
         quiz.currentQid = first; quiz.served.push(first);
         thread.state.quiz = quiz;
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
-        const q = await tutorBankQuestion(env, lang, first);
+        const q = await tutorBankQuestion(env, 'en', first);
         if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         return json({ ok: true, question: tutorQuestionPayload(q), progress: { asked: 0, score: 0, target: target } }, 200, origin);
       }
@@ -29413,24 +29425,24 @@ async function handleRequest(request, env, ctx) {
         const thread = await tutorThreadGet(env, g.ne);
         const quiz = thread.state && thread.state.quiz ? thread.state.quiz : null;
         if (!quiz || quiz.currentQid !== qid) return json({ ok: false, error: 'no_active_quiz_question' }, 409, origin);
-        const q = await tutorBankQuestion(env, quiz.lang || 'en', qid);
+        const q = await tutorBankQuestion(env, 'en', qid); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
         if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         const grade = await tutorGradeBankAnswer(env, g.ne, q, chosen, Date.now());
         quiz.asked++;
         if (grade.correct) { quiz.score++; quiz.streak++; if (quiz.streak >= 2) { quiz.difficulty = Math.min(3, quiz.difficulty + 1); quiz.streak = 0; } }
         else { quiz.streak = 0; quiz.difficulty = Math.max(1, quiz.difficulty - 1); }
-        const fbText = tutorFeedbackText(quiz.lang || 'en', grade, q);
+        const fbText = tutorFeedbackText(quiz.uiLang || quiz.lang || 'en', grade, q);
         if (quiz.asked >= quiz.target) {
           const summary = { asked: quiz.asked, score: quiz.score, target: quiz.target, pct: Math.round(quiz.score / quiz.target * 100) };
           thread.state.quiz = null;
           thread.state.quizSummary = Object.assign({ at: new Date().toISOString() }, summary);
-          const sumText = (quiz.lang === 'fa' ? 'پایان کوئیز: ' : 'Quiz complete: ') + summary.score + '/' + summary.asked + ' (' + summary.pct + '%)';
+          const sumText = ((quiz.uiLang || quiz.lang) === 'fa' ? 'پایان کوئیز: ' : 'Quiz complete: ') + summary.score + '/' + summary.asked + ' (' + summary.pct + '%)';
           thread.messages.push({ role: 'assistant', text: fbText + '\n\n' + sumText, at: new Date().toISOString(), citations: [q.lessonId], kind: 'quiz' });
           await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
           return json({ ok: true, correct: grade.correct, correctKey: grade.correctKey, explain: grade.explain, options: grade.options, done: true, summary: summary }, 200, origin);
         }
         const snapQ2 = await tutorStudentSnapshot(env, g.ne);
-        const tiersObj2 = await tutorQuizTiers(env, quiz.lang || 'en', g.ne, snapQ2);
+        const tiersObj2 = await tutorQuizTiers(env, 'en', g.ne, snapQ2);
         const nextQid = tiersObj2 ? tutorQuizPick(tiersObj2, g.ne, quiz) : null;
         if (!nextQid) {
           const summary = { asked: quiz.asked, score: quiz.score, target: quiz.target, pct: Math.round(quiz.score / Math.max(1, quiz.asked) * 100), endedEarly: true };
@@ -29444,7 +29456,7 @@ async function handleRequest(request, env, ctx) {
         thread.state.quiz = quiz;
         thread.messages.push({ role: 'assistant', text: fbText, at: new Date().toISOString(), citations: [q.lessonId], kind: 'quiz' });
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
-        const nq = await tutorBankQuestion(env, quiz.lang || 'en', nextQid);
+        const nq = await tutorBankQuestion(env, 'en', nextQid);
         if (!nq) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         return json({ ok: true, correct: grade.correct, correctKey: grade.correctKey, explain: grade.explain, options: grade.options, done: false, next: tutorQuestionPayload(nq), progress: { asked: quiz.asked, score: quiz.score, target: quiz.target } }, 200, origin);
       }
@@ -29492,13 +29504,13 @@ async function handleRequest(request, env, ctx) {
         const wrong = [];
         const answers = {};
         for (const qid of latest.attempt.servedIds) {
-          const q = await tutorBankQuestion(env, lang, qid);
+          const q = await tutorBankQuestion(env, 'en', qid); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
           if (!q) continue;
           const chosen = latest.attempt.answers[qid];
           if (chosen !== q.correct) { wrong.push(qid); answers[qid] = chosen || null; }
         }
         if (!wrong.length) return json({ ok: true, done: true, total: 0, perfect: true, mockLesson: latest.lessonId }, 200, origin);
-        thread.state.debrief = { mockLesson: latest.lessonId, attemptAt: latest.at, queue: wrong, idx: 0, lang: lang, answers: answers };
+        thread.state.debrief = { mockLesson: latest.lessonId, attemptAt: latest.at, queue: wrong, idx: 0, lang: 'en', uiLang: lang, answers: answers };
         const intro = lang === 'fa' ? 'مرور آزمون آزمایشی: ' + wrong.length + ' پاسخ نادرست را یکی‌یکی با هم مرور می‌کنیم.' : 'Mock debrief: let\'s walk through your ' + wrong.length + ' wrong answer' + (wrong.length === 1 ? '' : 's') + ' one at a time.';
         thread.messages.push({ role: 'assistant', text: intro, at: new Date().toISOString(), citations: [latest.lessonId], kind: 'debrief' });
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
@@ -29523,7 +29535,7 @@ async function handleRequest(request, env, ctx) {
           const summary = { reviewed: deb.queue.length, mockLesson: deb.mockLesson };
           thread.state.debrief = null;
           thread.state.lastDebrief = Object.assign({ at: new Date().toISOString() }, summary);
-          const doneText = deb.lang === 'fa' ? 'مرور آزمون تمام شد — هر ' + summary.reviewed + ' پاسخ نادرست را دیدی.' : 'Debrief complete — you reviewed all ' + summary.reviewed + ' wrong answers.';
+          const doneText = (deb.uiLang || deb.lang) === 'fa' ? 'مرور آزمون تمام شد — هر ' + summary.reviewed + ' پاسخ نادرست را دیدی.' : 'Debrief complete — you reviewed all ' + summary.reviewed + ' wrong answers.';
           thread.messages.push({ role: 'assistant', text: doneText, at: new Date().toISOString(), kind: 'debrief' });
           await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
           return json({ ok: true, done: true, summary: summary }, 200, origin);
@@ -33159,7 +33171,7 @@ async function handleRequest(request, env, ctx) {
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         const lang = String(d.lang || '');
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'validation' }, 400, origin);
-        if ((d.part === 'bank-index' || d.part === 'bank-module') && lang !== 'en') return json({ ok: false, error: 'validation' }, 400, origin); // QUIZ-EN-ONLY owner ruling 2026-12-01: question-bank parts are English-only; corpus parts (v2-index/v2-module/glossary/chunks) remain seedable in fa.
+        if (!tutorSeedPartAllowed(lang, d.part)) return json({ ok: false, error: 'validation' }, 400, origin); // GV-FIX-3 (M2): shared allowlist — non-en langs seed corpus parts only; bank parts English-only (QUIZ-EN-ONLY owner ruling 2026-12-01).
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
