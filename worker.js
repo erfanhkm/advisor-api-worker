@@ -28043,6 +28043,13 @@ async function handleRequest(request, env, ctx) {
         let d = {};
         if (request.method === 'POST') { try { d = (await request.json()) || {}; } catch (e) { d = {}; } }
         const q = url.searchParams;
+        // Pack R4-LIVE-03: non-string JSON types are refused, not
+        // String()-coerced (live R4 evidence: lessonId 5 + lang ['en']
+        // minted a token for lesson "5"). Query-string values are
+        // always strings, so the GET path is unaffected.
+        if (d.lessonId !== undefined && d.lessonId !== null && typeof d.lessonId !== 'string') return json({ ok: false, error: 'invalid_lesson' }, 400, origin);
+        if (d.lang !== undefined && d.lang !== null && typeof d.lang !== 'string') return json({ ok: false, error: 'invalid_lang' }, 400, origin);
+        if (d.email !== undefined && d.email !== null && typeof d.email !== 'string') return json({ ok: false, error: 'invalid_email' }, 400, origin);
         const lessonId = String(d.lessonId || q.get('lessonId') || '').trim().toLowerCase();
         const lang = String(d.lang || q.get('lang') || 'en').trim().toLowerCase();
         const email = String(d.email || q.get('email') || '').trim().toLowerCase();
@@ -29075,11 +29082,24 @@ async function handleRequest(request, env, ctx) {
         if (r3Done(fres)) return json(fres.result, 200, origin);
         const att = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
         if (!att || !Array.isArray(att.servedIds)) {
-          // A concurrent finisher may have completed between the two
-          // reads above — check the result record once more before
-          // answering with the legacy 409.
-          fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-          if (r3Done(fres)) return json(fres.result, 200, origin);
+          // Pack R4-LIVE-02: a concurrent winner may have consumed the
+          // attempt while its result record is still landing, and D1
+          // read lag can hide a just-written record from the first
+          // reads (live R4 evidence: a serial replay seconds after a
+          // 10-way finish race answered no_active_attempt although the
+          // result record existed). Poll the result record before
+          // answering the legacy 409 — only a total absence of any
+          // record after the poll means the attempt truly never
+          // existed; a claim seen during the poll means a finisher is
+          // genuinely still working.
+          let sawClaim = false;
+          for (let pi = 0; pi < 60; pi++) {
+            const pr2 = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+            if (r3Done(pr2)) return json(pr2.result, 200, origin);
+            if (pr2 && pr2.state === 'claimed') sawClaim = true;
+            await new Promise(function (res) { setTimeout(res, 100); });
+          }
+          if (sawClaim) return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
           return json({ ok: false, error: 'no_active_attempt' }, 409, origin);
         }
         // Grade PURELY first (bank reads only, no state writes): the
@@ -29115,24 +29135,52 @@ async function handleRequest(request, env, ctx) {
         // CAS — residual race width documented in DESIGN-NOTE §2).
         const myToken = 'fin-' + Date.now().toString(36) + '-' + randHex(8);
         let iAmWinner = false;
+        // Pack R4-LIVE-02: decide the claim on a FRESH read, not the
+        // record fetched at the top of the handler — under D1 read lag
+        // the stale read lets several racers all believe no claim
+        // exists and overwrite each other's claims.
+        fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+        if (r3Done(fres)) return json(fres.result, 200, origin);
         const freshForeignClaim = fres && fres.state === 'claimed' && fres.token && fres.token !== myToken && typeof fres.at === 'number' && (Date.now() - fres.at) < 120000;
         if (!freshForeignClaim) {
-          await acadRawPut(env, rkey, JSON.stringify({ state: 'claimed', token: myToken, at: Date.now() }), 86400);
-          await new Promise(function (res) { setTimeout(res, 250); });
-          const confirm = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-          if (r3Done(confirm)) return json(confirm.result, 200, origin);
-          if (confirm && confirm.state === 'claimed' && confirm.token === myToken) iAmWinner = true;
+          const myClaimAt = Date.now();
+          await acadRawPut(env, rkey, JSON.stringify({ state: 'claimed', token: myToken, at: myClaimAt }), 86400);
+          // Pack R4-LIVE-02: confirm LOOP, not a single 250 ms read.
+          // The result record lives in KV (acfinish:* has no D1
+          // family), so under eventual-consistency lag the first
+          // confirm read can miss our own just-written claim — the
+          // old single read then elected NO winner at all and every
+          // racer was answered finish_in_progress (live R4 harness:
+          // 10/10 409 at 1.2 s read lag). Poll until our claim is
+          // visible (we are the surviving claim — winner), a done
+          // record appears (return it), or a LATER foreign claim is
+          // visible (ours was overwritten — join the loser poll). A
+          // visible claim OLDER than ours predates our write in
+          // write order; ours may simply not be visible yet.
+          for (let ci = 0; ci < 34 && !iAmWinner; ci++) {
+            await new Promise(function (res) { setTimeout(res, ci === 0 ? 250 : 150); });
+            const confirm = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+            if (r3Done(confirm)) return json(confirm.result, 200, origin);
+            if (confirm && confirm.state === 'claimed') {
+              if (confirm.token === myToken) iAmWinner = true;
+              else if (typeof confirm.at === 'number' && confirm.at > myClaimAt) break;
+            }
+          }
         }
         if (!iAmWinner) {
           // Loser / latecomer: poll for the winner's FINAL result and
           // return it verbatim; a non-final done is the degraded
           // fallback (identical except readiness may be null).
           let lastDone = null;
-          for (let pi = 0; pi < 50; pi++) {
+          for (let pi = 0; pi < 60; pi++) {
             await new Promise(function (res) { setTimeout(res, 100); });
             const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
             if (r3Done(pr)) { if (pr.final) return json(pr.result, 200, origin); lastDone = pr; }
-            else if (!pr) break;
+            // Pack R4-LIVE-02: a null read here is D1 read lag, not
+            // absence — the winner's claim/done writes may not be
+            // visible to this reader yet (live R4: 3 of 10 racers were
+            // answered finish_in_progress by the old break-on-null
+            // poll). Never break the poll on a null read.
           }
           if (lastDone) return json(lastDone.result, 200, origin);
           return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
