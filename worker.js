@@ -16464,6 +16464,34 @@ function spillBucket(env) {
   return (b && typeof b.put === 'function' && typeof b.get === 'function') ? b : null;
 }
 async function spillObjKey(key) { return SPILL_PREFIX + (await sha256hex(key)) + '.json'; }
+/* ---- Pack R6-LIVE-02 (R5-LIVE-02): store-cap error classification.
+   CONSERVATIVE by design: an error classifies ONLY when it carries a
+   shape actually seen in this codebase or in the R5 incident record —
+   (a) Cloudflare KV error 10048, quoted verbatim in R5 CLOSURE.md §3
+   (HTTP 429, "your account has reached the free usage limit for this
+   operation for today", returned on a KV put to ACADEMY KV while the
+   business account's daily write cap was exhausted), or the same
+   "reached the free usage limit" phrase in a thrown message; or
+   (b) the D1 rows-written daily cap, which the D1 write-fix comment
+   in acadStorePut below identifies as error 7500 — accepted only with
+   limit/usage wording alongside, so an unrelated 7500 cannot trip it.
+   Everything else keeps the exact pre-R6 behaviour (bare 500).
+   R6-DELTA D-QC2: the D1 branch requires a rows-WRITTEN phrase
+   ("rows written", "written ... limit") or "daily" alongside 7500 —
+   the looser R6 wording (any of limit|usage|exceed|cap|rows) also
+   matched READ-path result-limit errors (QCX C4: "result set exceeded
+   the rows limit") and mislabelled them 503 storage_unavailable. The
+   incident shape "rows written limit exceeded for today" still
+   matches; a bare 7500 still does not. */
+function acadStoreCapError(e) {
+  if (!e) return false;
+  if (typeof e.code === 'number' && e.code === 10048) return true;
+  const msg = String((e && e.message) || e || '');
+  if (/\b10048\b/.test(msg)) return true;
+  if (/reached the free usage limit/i.test(msg)) return true;
+  if (/\b7500\b/.test(msg) && /(rows\s+written|written.{0,40}limit|daily)/i.test(msg)) return true; // R6-DELTA D-QC2 (see note above)
+  return false;
+}
 async function acadKvPut(env, key, value, ttlSeconds) {
   if (acadD1(env)) { const rD = await acadStorePut(env, key, value, ttlSeconds); if (rD !== ACAD_STORE_MISS) return; }
   const opts = (typeof ttlSeconds === 'number' && ttlSeconds > 0) ? { expirationTtl: ttlSeconds } : undefined;
@@ -17308,6 +17336,68 @@ async function acadCounterBump(env, key) {
   const row = await db.prepare('INSERT INTO tutor_counters (kind, day, scope, count, expires_at) VALUES (?,?,?,1,?) ON CONFLICT (kind, day, scope) DO UPDATE SET count = count + 1, expires_at = excluded.expires_at RETURNING count')
     .bind(p.kind, p.day, p.scope, exp).first();
   return row ? row.count : 0;
+}
+
+/* ---- Pack R6-B: atomic D1 forms for the bare-RMW dispositions.
+   Each helper returns true when it handled the write in D1 mode
+   (the academy's live mode) and false otherwise, in which case the
+   caller runs its exact pre-R6 KV/RMW code. This mirrors the proven
+   acadCounterBump pattern (B-6): atomic in D1, documented RMW in KV. */
+/* Pack R6-DELTA D-QC1: the locked_until CASE below zeroes a STALE
+   lock (locked_until <= now) on failures 1-4 of the next cycle.
+   Pre-delta it returned the past timestamp unchanged, and the login
+   handler treated any non-zero value as an active lock — a false
+   429 for the whole post-lock window (lock expiry -> row expiry).
+   The handler now ALSO compares lockedUntilL > nowL (defence in
+   depth, same comparison as the login pre-check). */
+async function acadLockBump(env, ne, nowMs) {
+  const db = acadD1(env);
+  if (!db) return null;
+  const exp = nowMs + 3600 * 1000;
+  const lockUntil = nowMs + 15 * 60000;
+  try {
+    const row = await db.prepare('INSERT INTO login_locks (email, fails, locked_until, expires_at) VALUES (?, 1, 0, ?) ON CONFLICT (email) DO UPDATE SET fails = CASE WHEN (expires_at IS NOT NULL AND expires_at <= ?) THEN 1 WHEN fails + 1 >= 5 THEN 0 ELSE fails + 1 END, locked_until = CASE WHEN (expires_at IS NOT NULL AND expires_at <= ?) THEN 0 WHEN fails + 1 >= 5 THEN ? WHEN (locked_until IS NOT NULL AND locked_until <= ?) THEN 0 ELSE locked_until END, expires_at = ? RETURNING fails, locked_until')
+      .bind(ne, exp, nowMs, nowMs, lockUntil, nowMs, exp).first();
+    if (!row) return null;
+    return { fails: Number(row.fails) || 0, lockedUntil: Number(row.locked_until) || 0 };
+  } catch (e) { return null; }
+}
+async function acadWatchBump(env, day, sub, ttlSeconds) {
+  const db = acadD1(env);
+  if (!db) return false;
+  const exp = acadD1Exp(ttlSeconds);
+  try {
+    await db.prepare("INSERT INTO watch_days (day, doc_json, expires_at) VALUES (?, json_object('tokens', 1, 'students', json_object(?, 1)), ?) ON CONFLICT (day) DO UPDATE SET doc_json = json_set(json_set(doc_json, '$.students', COALESCE(json_extract(doc_json, '$.students'), json_object())), '$.tokens', COALESCE(json_extract(doc_json, '$.tokens'), 0) + 1, '$.students.' || ?, COALESCE(json_extract(doc_json, '$.students.' || ?), 0) + 1), expires_at = excluded.expires_at")
+      .bind(day, sub, exp, sub, sub).run();
+    return true;
+  } catch (e) { return false; }
+}
+async function acadFeedbackBump(env, day, vote) {
+  const db = acadD1(env);
+  if (!db) return false;
+  const exp = Date.now() + 45 * 86400 * 1000;
+  try {
+    await db.prepare('INSERT INTO tutor_feedback_days (day, up_count, down_count, expires_at) VALUES (?,?,?,?) ON CONFLICT (day) DO UPDATE SET up_count = up_count + excluded.up_count, down_count = down_count + excluded.down_count, expires_at = excluded.expires_at')
+      .bind(day, vote === 'up' ? 1 : 0, vote === 'down' ? 1 : 0, exp).run();
+    return true;
+  } catch (e) { return false; }
+}
+async function acadFeedbackDownAppend(env, day, item) {
+  const db = acadD1(env);
+  if (!db) return false;
+  const exp = Date.now() + 45 * 86400 * 1000;
+  try {
+    await db.prepare('INSERT INTO tutor_feedback_down_items (day, idx, excerpt, lang, at, expires_at) SELECT ?, COALESCE(MAX(idx), -1) + 1, ?, ?, ?, ? FROM tutor_feedback_down_items WHERE day = ?')
+      .bind(day, item.excerpt, item.lang, item.at, exp, day).run();
+    await db.prepare('DELETE FROM tutor_feedback_down_items WHERE day = ? AND idx <= (SELECT MAX(idx) FROM tutor_feedback_down_items WHERE day = ?) - ?')
+      .bind(day, day, TUTOR_FEEDBACK_DOWN_CAP).run();
+    return true;
+  } catch (e) { return false; }
+}
+async function acadSetpwDeleteForEmail(env, ne) {
+  const db = acadD1(env);
+  if (!db) return false;
+  try { await db.prepare('DELETE FROM setpw_tokens WHERE email = ?').bind(ne).run(); return true; } catch (e) { return false; }
 }
 
 /* ---- booklets: binaries in R2, index in D1 ----------------------------
@@ -18327,7 +18417,15 @@ async function acadRevokeSessions(env, ne, exceptKey) {
 // 'acsetpw:' + sha256(token) → {email, exp}; 48h TTL, single-use.
 // One live token per student: minting a new one retires the old.
 async function acadMintSetPwToken(env, ne) {
-  for (const k of await listAllKeys(env, 'acsetpw:', 1000)) {
+  // Pack R6-B-07 (partial fix): in D1 mode the retire-old-tokens step
+  // is ONE statement (DELETE ... WHERE email = ?) instead of a
+  // 1,000-key scan with a get+delete per token — the scan-and-delete
+  // window shrinks to the delete itself and the write count drops.
+  // The residual (two concurrent mints can still both insert after
+  // both deletes; a consume already in flight still completes) is
+  // dispositioned ACCEPT in the R6 report: closing it needs a
+  // UNIQUE(email) constraint the worker cannot add to the D1 schema.
+  if (!(await acadSetpwDeleteForEmail(env, ne))) for (const k of await listAllKeys(env, 'acsetpw:', 1000)) {
     const rec = await acadRawGet(env, k.name, { type: 'json' }).catch(() => null);
     if (rec && normEmail(rec.email || '') === ne) await acadRawDelete(env, k.name);
   }
@@ -28086,12 +28184,17 @@ async function handleRequest(request, env, ctx) {
           const sClaims = { sub: 'sample', lesson: lessonId, lang: lang, exp: nowMs + ACADEMY_VIDEO_TOKEN_TTL_MS, wm: 'SAMPLE', scope: 'sample' };
           const sToken = await academyVideoMintToken(String(cfgV.tokenSecret), sClaims);
           try {
-            const dayKeyS = 'academy:watch:' + todayVancouver().replace(/-/g, '');
-            const curS = (await acadRawGet(env, dayKeyS, { type: 'json' })) || { tokens: 0, students: {} };
-            curS.tokens = (curS.tokens || 0) + 1;
-            curS.students = curS.students || {};
-            curS.students.sample = (curS.students.sample || 0) + 1;
-            await acadRawPut(env, dayKeyS, JSON.stringify(curS), 90 * 86400);
+            // Pack R6-B-02: atomic D1 increment (watch_days json_set);
+            // KV mode keeps the RMW in the fallback branch.
+            const dayS = todayVancouver().replace(/-/g, '');
+            if (!(await acadWatchBump(env, dayS, 'sample', 90 * 86400))) {
+              const dayKeyS = 'academy:watch:' + dayS;
+              const curS = (await acadRawGet(env, dayKeyS, { type: 'json' })) || { tokens: 0, students: {} };
+              curS.tokens = (curS.tokens || 0) + 1;
+              curS.students = curS.students || {};
+              curS.students.sample = (curS.students.sample || 0) + 1;
+              await acadRawPut(env, dayKeyS, JSON.stringify(curS), 90 * 86400);
+            }
           } catch (e) {}
           return json({ ok: true, token: sToken, expiresAt: new Date(sClaims.exp).toISOString(), playlistUrl: '/api/academy/video/' + lessonId + '/' + lang + '/master.m3u8?t=' + sToken, wm: 'SAMPLE', sample: true }, 200, origin);
         }
@@ -28121,12 +28224,16 @@ async function handleRequest(request, env, ctx) {
         // Scan L1-L4: the day key is a VANCOUVER day (todayVancouver),
         // like every other academy counter — it was a UTC day.
         try {
-          const dayKey = 'academy:watch:' + todayVancouver().replace(/-/g, '');
-          const cur = (await acadRawGet(env, dayKey, { type: 'json' })) || { tokens: 0, students: {} };
-          cur.tokens = (cur.tokens || 0) + 1;
-          cur.students = cur.students || {};
-          cur.students[sub] = (cur.students[sub] || 0) + 1;
-          await acadRawPut(env, dayKey, JSON.stringify(cur), 90 * 86400);
+          // Pack R6-B-02: atomic D1 increment; KV fallback as above.
+          const dayE = todayVancouver().replace(/-/g, '');
+          if (!(await acadWatchBump(env, dayE, sub, 90 * 86400))) {
+            const dayKey = 'academy:watch:' + dayE;
+            const cur = (await acadRawGet(env, dayKey, { type: 'json' })) || { tokens: 0, students: {} };
+            cur.tokens = (cur.tokens || 0) + 1;
+            cur.students = cur.students || {};
+            cur.students[sub] = (cur.students[sub] || 0) + 1;
+            await acadRawPut(env, dayKey, JSON.stringify(cur), 90 * 86400);
+          }
         } catch (e) {}
         await acsecEvent(env, normEmail(email), 'video'); // Pack AcademyProtect: harvest counter on entitled token issues (the public sample path above is never counted)
         const base = '/api/academy/video/' + lessonId + '/' + lang + '/master.m3u8?t=' + token;
@@ -28611,6 +28718,11 @@ async function handleRequest(request, env, ctx) {
         if (limited('acstudlogin:' + ip, 60, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
         let d = {};
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
+        // Pack R6-A-01 (R5-A-01): credential fields are REFUSED, not
+        // String()-coerced — the R4-LIVE-03 pattern on the auth
+        // surface. password:[PW] minted a session live in R5 (P-A1).
+        if (d.email !== undefined && d.email !== null && typeof d.email !== 'string') return json({ ok: false, error: 'invalid_credentials' }, 400, origin);
+        if (d.password !== undefined && d.password !== null && typeof d.password !== 'string') return json({ ok: false, error: 'invalid_credentials' }, 400, origin);
         const email = String(d.email || '').trim().toLowerCase();
         const password = String(d.password || '');
         if (!EMAIL_RE.test(email) || !password) return json({ ok: false, error: 'invalid_credentials' }, 401, origin);
@@ -28626,12 +28738,25 @@ async function handleRequest(request, env, ctx) {
           return json({ ok: false, error: 'password_not_set' }, 403, origin);
         }
         if (!(await acadPwVerify(password, rec.pw))) {
-          const fails = ((lock && Number(lock.fails)) || 0) + 1;
-          const newLock = { fails: fails, lockedUntil: 0 };
-          if (fails >= 5) { newLock.lockedUntil = nowL + 15 * 60000; newLock.fails = 0; }
-          try { await acadRawPut(env, lockKeyL, JSON.stringify(newLock), 3600); } catch (e) {}
-          if (newLock.lockedUntil) return json({ ok: false, error: 'locked', retryAfterMin: 15 }, 429, origin);
-          return json({ ok: false, error: 'invalid_credentials', attemptsLeft: Math.max(0, 5 - fails) }, 401, origin); // Pack R2-1 (R2-A-03): warn before the 5th-failure lock lands
+          // Pack R6-B-01: the fail increment is ATOMIC in D1 mode
+          // (acadLockBump: one INSERT ... ON CONFLICT ... RETURNING
+          // against login_locks, the B-6 tutor-counter shape) — a
+          // parallel wrong-password burst can no longer collapse
+          // increments and delay the 5-strike lock. KV mode (and any
+          // D1 error) keeps the exact pre-R6 RMW below.
+          const bumpedL = await acadLockBump(env, ne, nowL);
+          let failsL, lockedUntilL;
+          if (bumpedL) { failsL = bumpedL.fails; lockedUntilL = bumpedL.lockedUntil; }
+          else {
+            failsL = ((lock && Number(lock.fails)) || 0) + 1;
+            lockedUntilL = 0;
+            const newLock = { fails: failsL, lockedUntil: 0 };
+            if (failsL >= 5) { newLock.lockedUntil = nowL + 15 * 60000; newLock.fails = 0; }
+            try { await acadRawPut(env, lockKeyL, JSON.stringify(newLock), 3600); } catch (e) {}
+            failsL = newLock.fails; lockedUntilL = newLock.lockedUntil;
+          }
+          if (lockedUntilL > nowL) return json({ ok: false, error: 'locked', retryAfterMin: 15 }, 429, origin); // R6-DELTA D-QC1: a stale past locked_until is not a lock (same comparison as the pre-check)
+          return json({ ok: false, error: 'invalid_credentials', attemptsLeft: Math.max(0, 5 - failsL) }, 401, origin); // Pack R2-1 (R2-A-03): warn before the 5th-failure lock lands
         }
         const ent = await academyEntitlement(env, email, { readOnly: true });
         if (!ent.entitled) {
@@ -28654,6 +28779,9 @@ async function handleRequest(request, env, ctx) {
         if (limited('acsetpw:' + ip, 30, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
         let d = {};
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
+        // Pack R6-A-01: token/password refused, not coerced (P-A2 class).
+        if (d.token !== undefined && d.token !== null && typeof d.token !== 'string') return json({ ok: false, error: 'invalid_token' }, 400, origin);
+        if (d.password !== undefined && d.password !== null && typeof d.password !== 'string') return json({ ok: false, error: 'weak_password' }, 400, origin);
         const token = String(d.token || '');
         if (!/^[0-9a-f]{64}$/.test(token)) return json({ ok: false, error: 'invalid_token' }, 400, origin);
         const tkey = 'acsetpw:' + await sha256hex(token);
@@ -28679,6 +28807,9 @@ async function handleRequest(request, env, ctx) {
         if (!sess) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const rec = await academyGet(env, sess.rec.email);
         if (!rec || !rec.pw) return json({ ok: false, error: 'password_not_set' }, 403, origin);
+        // Pack R6-A-01: both password fields refused, not coerced.
+        if (d.currentPassword !== undefined && d.currentPassword !== null && typeof d.currentPassword !== 'string') return json({ ok: false, error: 'invalid_credentials' }, 400, origin);
+        if (d.newPassword !== undefined && d.newPassword !== null && typeof d.newPassword !== 'string') return json({ ok: false, error: 'weak_password' }, 400, origin);
         if (!(await acadPwVerify(String(d.currentPassword || ''), rec.pw))) return json({ ok: false, error: 'invalid_credentials' }, 401, origin);
         if (!acadPwPolicy(d.newPassword, rec.email)) return json({ ok: false, error: 'weak_password' }, 400, origin);
         rec.pw = await acadPwMake(d.newPassword);
@@ -28899,12 +29030,38 @@ async function handleRequest(request, env, ctx) {
         let d = null;
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
         if (String(d.website || '').length > 0) return json({ ok: true }, 200, origin);
+        // Pack R6-A-05 (R5-A-05): diag-lead fields are type-guarded
+        // before any coercion is stored. Legitimate shapes were
+        // checked against the real client (assets/diag.js): email /
+        // name / lang are strings, scorePct is a number, perModule
+        // values are EITHER numbers OR the client's {c, t} count
+        // objects, and plan is a string or a plain object. A plan
+        // object is stored strictly as JSON data (assigned, never
+        // merged — a "__proto__" key stays inert data, see below).
+        if (d.email !== undefined && d.email !== null && typeof d.email !== 'string') return json({ ok: false, error: 'invalid_email' }, 400, origin);
+        if (d.name !== undefined && d.name !== null && typeof d.name !== 'string') return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.lang !== undefined && d.lang !== null && typeof d.lang !== 'string') return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.scorePct !== undefined && d.scorePct !== null && (typeof d.scorePct !== 'number' || !isFinite(d.scorePct))) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.perModule !== undefined && d.perModule !== null) {
+          if (typeof d.perModule !== 'object' || Array.isArray(d.perModule)) return json({ ok: false, error: 'validation' }, 400, origin);
+          for (const pmk of Object.keys(d.perModule)) {
+            if (!/^m[0-8]$/.test(pmk)) continue;
+            const pmv = d.perModule[pmk];
+            const pmOk = (typeof pmv === 'number' && isFinite(pmv)) || (pmv && typeof pmv === 'object' && !Array.isArray(pmv) && (pmv.c === undefined || (typeof pmv.c === 'number' && isFinite(pmv.c))) && (pmv.t === undefined || (typeof pmv.t === 'number' && isFinite(pmv.t))));
+            if (!pmOk) return json({ ok: false, error: 'validation' }, 400, origin);
+          }
+        }
+        if (d.plan !== undefined && d.plan !== null && typeof d.plan !== 'string' && typeof d.plan !== 'object') return json({ ok: false, error: 'validation' }, 400, origin);
         const email = String(d.email || '').trim().toLowerCase();
         if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
         const lang = ['en', 'fa', 'hi', 'zh', 'es'].indexOf(String(d.lang || '').toLowerCase()) !== -1 ? String(d.lang).toLowerCase() : 'en';
         const scorePct = Math.max(0, Math.min(100, Math.round(Number(d.scorePct) || 0)));
         const perModule = {};
         if (d.perModule && typeof d.perModule === 'object') for (const k of Object.keys(d.perModule).slice(0, 16)) { if (/^m[0-8]$/.test(k)) { const v = Number(d.perModule[k]); if (isFinite(v)) perModule[k] = Math.max(0, Math.min(100, Math.round(v))); } }
+        // R6-A-05 note: an object plan (incl. any "__proto__" key the
+        // JSON parser produced as an own property) is only ever
+        // ASSIGNED into the lead record and JSON.stringified — never
+        // merged into a live object — so the key stays inert data.
         let plan = '';
         if (typeof d.plan === 'string') plan = d.plan.slice(0, 200);
         else if (d.plan && typeof d.plan === 'object' && JSON.stringify(d.plan).length <= 4000) plan = d.plan;
@@ -28938,6 +29095,8 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, email, false, origin);
         if (g.resp) return g.resp;
+        // Pack R6-A-02: lessonId refused, not coerced (sweep A-2).
+        if (d.lessonId !== undefined && d.lessonId !== null && typeof d.lessonId !== 'string') return json({ ok: false, error: 'invalid_lesson' }, 400, origin);
         const lessonId = String(d.lessonId || '').trim().toLowerCase();
         if (!ACADEMY_VIDEO_LESSON_RE.test(lessonId) || lessonId.length > 40) return json({ ok: false, error: 'invalid_lesson' }, 400, origin);
         const lang = TUTOR_LANGS.indexOf(String(d.lang || 'en').toLowerCase()) !== -1 ? String(d.lang).toLowerCase() : 'en';
@@ -29028,6 +29187,9 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, email, false, origin);
         if (g.resp) return g.resp;
+        // Pack R6-A-02: grading fields refused, not coerced — array
+        // attemptId/qid/chosen were graded + persisted live in R5 (P-A3).
+        if ((d.attemptId !== undefined && d.attemptId !== null && typeof d.attemptId !== 'string') || (d.qid !== undefined && d.qid !== null && typeof d.qid !== 'string') || (d.chosen !== undefined && d.chosen !== null && typeof d.chosen !== 'string')) return json({ ok: false, error: 'validation' }, 400, origin);
         const attemptId = String(d.attemptId || '');
         const qid = String(d.qid || '').trim().toLowerCase();
         const chosen = String(d.chosen || '').trim().toUpperCase();
@@ -29079,6 +29241,9 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, email, false, origin);
         if (g.resp) return g.resp;
+        // Pack R6-A-02: attemptId refused, not coerced (it builds
+        // both the acquiz: and acfinish: store keys).
+        if (d.attemptId !== undefined && d.attemptId !== null && typeof d.attemptId !== 'string') return json({ ok: false, error: 'validation' }, 400, origin);
         const attemptId = String(d.attemptId || '');
         const akey = 'acquiz:' + g.ne + ':' + attemptId;
         // Pack R3-P1 (R3-C-01): result-record-first idempotency
@@ -29091,6 +29256,55 @@ async function handleRequest(request, env, ctx) {
         // serial 409 survives only for attempts that never existed).
         const rkey = 'acfinish:' + g.ne + ':' + attemptId;
         const r3Done = function (rec) { return (rec && rec.state === 'done' && rec.result && typeof rec.result === 'object') ? rec : null; };
+        // Pack R6-LIVE-01 (R5-LIVE-01): the pre-R6 polls were a flat
+        // 60 x 100 ms (~6 s) — shorter than the KV visibility tail of
+        // the winner's done record under burst, so 2-3 of 10 racers
+        // were answered 409 finish_in_progress although counting was
+        // intact and a delayed replay returned 200. r6PollResult is
+        // the single bounded poll now used by every finish wait:
+        // backoff 100 ms -> 500 ms over a 20 s budget, and a periodic
+        // D1 attempt-history check (the attempt store is D1-backed
+        // and strongly consistent): once THIS attemptId is seen in a
+        // history, the counters have landed and only the KV result
+        // record can still be lagging, so the budget extends by 15 s
+        // instead of expiring into a 409. Happy path is untouched —
+        // no poll runs for the winner or for a stored-result replay.
+        // Pack R6-DELTA D-QC3: ONE shared per-request finish wait
+        // deadline (<= 18 s). The shipped portal client aborts the
+        // finish fetch at 20 s (fetchWithTimeout 20000 in portal.js),
+        // so every wait phase in this handler — claim-confirm, loser
+        // poll, repair settle/confirm and the D1-history budget
+        // extension — is capped by this single deadline instead of
+        // stacking per-phase budgets (pre-delta worst case ~47 s in
+        // one request: 12 s confirm + 35 s poll). On expiry the
+        // handler answers exactly as before (409 finish_in_progress
+        // or the stored non-final fallback); the data stays safe and
+        // a manual retry lands on the stored record / repair path.
+        const r6WaitDeadline = Date.now() + 18000;
+        const r6Sleep = function (ms) { return new Promise(function (res) { setTimeout(res, ms); }); };
+        const r6AttemptCounted = async function () {
+          try {
+            const aks = await listAllKeys(env, 'acattempt:' + g.ne + ':', 200);
+            for (const ak of aks) {
+              const ar = await acadKvGet(env, ak.name, { type: 'json' }).catch(function () { return null; });
+              if (ar && Array.isArray(ar.history) && ar.history.some(function (h) { return h && h.attemptId === attemptId; })) return true;
+            }
+          } catch (e) {}
+          return false;
+        };
+        const r6PollResult = async function (budgetMs, finalOnly) {
+          let deadline = Math.min(Date.now() + budgetMs, r6WaitDeadline); // R6-DELTA D-QC3: shared deadline caps every poll
+          let extended = false, lastDone = null, sawClaim = false, counted = false, lastHist = 0, iter = 0;
+          while (Date.now() < deadline) {
+            const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(function () { return null; });
+            if (r3Done(pr)) { if (pr.final || !finalOnly) return { result: pr.result, lastDone: lastDone, sawClaim: sawClaim, counted: counted }; lastDone = pr; }
+            else if (pr && pr.state === 'claimed') sawClaim = true;
+            if (!counted && Date.now() - lastHist >= 2000) { lastHist = Date.now(); counted = await r6AttemptCounted(); if (counted && !extended) { extended = true; deadline = Math.min(deadline + 15000, r6WaitDeadline); } } // R6-DELTA D-QC3: the +15 s D1-history extension may not pass the shared deadline
+            iter++;
+            await r6Sleep(Math.min(500, 100 + iter * 25));
+          }
+          return { result: null, lastDone: lastDone, sawClaim: sawClaim, counted: counted };
+        };
         // Pack R5-W2-01 (R4-W2-01): REPAIR path for a done record with
         // final === false. Such a record means a previous winner wrote
         // the result, then its counter block threw mid-way (500) — the
@@ -29191,7 +29405,7 @@ async function handleRequest(request, env, ctx) {
         };
         const r5RepairFinish = async function (rec0) {
           let rec = rec0;
-          const settleUntil = (rec && typeof rec.at === 'number' ? rec.at : Date.now()) + 2000;
+          const settleUntil = Math.min((rec && typeof rec.at === 'number' ? rec.at : Date.now()) + 2000, r6WaitDeadline); // R6-DELTA D-QC3
           while (Date.now() < settleUntil) {
             const cur = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
             if (r3Done(cur) && cur.final) return cur.result;
@@ -29202,7 +29416,7 @@ async function handleRequest(request, env, ctx) {
           const repAt = Date.now();
           await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: rec.token || null, at: rec.at || repAt, final: false, result: rec.result, repairToken: repToken, repairAt: repAt }), 86400);
           let iAmRepairer = false;
-          for (let ci = 0; ci < 20 && !iAmRepairer; ci++) {
+          for (let ci = 0; ci < 20 && !iAmRepairer && Date.now() < r6WaitDeadline; ci++) { // R6-DELTA D-QC3
             await new Promise(function (res) { setTimeout(res, ci === 0 ? 250 : 150); });
             const confirm = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
             if (r3Done(confirm) && confirm.final) return confirm.result;
@@ -29212,13 +29426,11 @@ async function handleRequest(request, env, ctx) {
             }
           }
           if (!iAmRepairer) {
-            let lastDone = null;
-            for (let pi = 0; pi < 60; pi++) {
-              await new Promise(function (res) { setTimeout(res, 100); });
-              const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-              if (r3Done(pr)) { if (pr.final) return pr.result; lastDone = pr; }
-            }
-            return lastDone ? lastDone.result : null;
+            // R6-LIVE-01: r6PollResult (20 s backoff + D1-history
+            // extension) replaces the flat 60 x 100 ms poll.
+            const pollR = await r6PollResult(20000, true);
+            if (pollR.result) return pollR.result;
+            return pollR.lastDone ? pollR.lastDone.result : null;
           }
           return await r5ApplyCounters(rec.result, repToken);
         };
@@ -29236,14 +29448,13 @@ async function handleRequest(request, env, ctx) {
           // record after the poll means the attempt truly never
           // existed; a claim seen during the poll means a finisher is
           // genuinely still working.
-          let sawClaim = false;
-          for (let pi = 0; pi < 60; pi++) {
-            const pr2 = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-            if (r3Done(pr2)) return json(pr2.result, 200, origin);
-            if (pr2 && pr2.state === 'claimed') sawClaim = true;
-            await new Promise(function (res) { setTimeout(res, 100); });
-          }
-          if (sawClaim) return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
+          // R6-LIVE-01: r6PollResult (20 s backoff; +15 s once the
+          // D1 attempt history proves this attempt was counted, in
+          // which case a 409 would be a lie — the result record is
+          // merely still lagging in KV).
+          const pollM = await r6PollResult(20000, false);
+          if (pollM.result) return json(pollM.result, 200, origin);
+          if (pollM.sawClaim || pollM.counted) return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
           return json({ ok: false, error: 'no_active_attempt' }, 409, origin);
         }
         // Grade PURELY first (bank reads only, no state writes): the
@@ -29301,7 +29512,11 @@ async function handleRequest(request, env, ctx) {
           // visible (ours was overwritten — join the loser poll). A
           // visible claim OLDER than ours predates our write in
           // write order; ours may simply not be visible yet.
-          for (let ci = 0; ci < 34 && !iAmWinner; ci++) {
+          // R6-LIVE-01: the confirm window is time-bounded at 12 s
+          // (was 34 polls, ~5.4 s) so a winner can still observe its
+          // own claim behind a 5 s KV visibility tail.
+          const claimDeadline = Math.min(Date.now() + 12000, r6WaitDeadline); // R6-DELTA D-QC3: claim-confirm shares the same deadline as the polls
+          for (let ci = 0; (ci === 0 || Date.now() < claimDeadline) && !iAmWinner; ci++) {
             await new Promise(function (res) { setTimeout(res, ci === 0 ? 250 : 150); });
             const confirm = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
             if (r3Done(confirm)) return json(confirm.result, 200, origin);
@@ -29315,18 +29530,15 @@ async function handleRequest(request, env, ctx) {
           // Loser / latecomer: poll for the winner's FINAL result and
           // return it verbatim; a non-final done is the degraded
           // fallback (identical except readiness may be null).
-          let lastDone = null;
-          for (let pi = 0; pi < 60; pi++) {
-            await new Promise(function (res) { setTimeout(res, 100); });
-            const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-            if (r3Done(pr)) { if (pr.final) return json(pr.result, 200, origin); lastDone = pr; }
-            // Pack R4-LIVE-02: a null read here is D1 read lag, not
-            // absence — the winner's claim/done writes may not be
-            // visible to this reader yet (live R4: 3 of 10 racers were
-            // answered finish_in_progress by the old break-on-null
-            // poll). Never break the poll on a null read.
-          }
-          if (lastDone) return json(lastDone.result, 200, origin);
+          // R6-LIVE-01: r6PollResult (20 s backoff + D1-history
+          // extension) replaces the flat 60 x 100 ms poll.
+          const pollL = await r6PollResult(20000, true);
+          if (pollL.result) return json(pollL.result, 200, origin);
+          // Non-final fallback, as pre-R6 (the R4-LIVE-02 poll also
+          // served the last non-final done at expiry): a later call
+          // repairs it (R5-W2-01). r6PollResult never breaks on a
+          // null read — KV lag is not absence.
+          if (pollL.lastDone) return json(pollL.lastDone.result, 200, origin);
           return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
         }
         // ---- winner: the completed result lands BEFORE any counter
@@ -29380,6 +29592,8 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, email, false, origin);
         if (g.resp) return g.resp;
+        // Pack R6-A-02: qid/chosen refused, not coerced.
+        if ((d.qid !== undefined && d.qid !== null && typeof d.qid !== 'string') || (d.chosen !== undefined && d.chosen !== null && typeof d.chosen !== 'string')) return json({ ok: false, error: 'validation' }, 400, origin);
         const qid = String(d.qid || '').trim().toLowerCase();
         const chosen = String(d.chosen || '').trim().toUpperCase();
         if (!/^[A-E]$/.test(chosen)) return json({ ok: false, error: 'validation' }, 400, origin);
@@ -29457,6 +29671,8 @@ async function handleRequest(request, env, ctx) {
         // BANK only, never the tutor provider cfg (the quiz/serve posture) —
         // the provider-config 503 that used to sit here fired before the bank
         // check and made practice unusable in the designed no-keys posture.
+        // Pack R6-A-02: lang/concept/lessonId refused, not coerced.
+        if ((d.lang !== undefined && d.lang !== null && typeof d.lang !== 'string') || (d.concept !== undefined && d.concept !== null && typeof d.concept !== 'string') || (d.lessonId !== undefined && d.lessonId !== null && typeof d.lessonId !== 'string')) return json({ ok: false, error: 'validation' }, 400, origin);
         const lang = String(d.lang || 'en').trim().toLowerCase();
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'invalid_lang' }, 400, origin);
         const bix = await tutorBankIndex(env, 'en'); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
@@ -29494,6 +29710,8 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, emailPre))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, d.email, false, origin);
         if (g.resp) return g.resp;
+        // Pack R6-A-02: qid/chosen refused, not coerced.
+        if ((d.qid !== undefined && d.qid !== null && typeof d.qid !== 'string') || (d.chosen !== undefined && d.chosen !== null && typeof d.chosen !== 'string')) return json({ ok: false, error: 'validation' }, 400, origin);
         const qid = String(d.qid || '').trim().toLowerCase();
         const chosen = String(d.chosen || '').trim().toUpperCase();
         if (!ACADEMY_VIDEO_LESSON_RE.test(qid) || qid.length > 40 || !/^[A-E]$/.test(chosen)) return json({ ok: false, error: 'validation' }, 400, origin);
@@ -29552,6 +29770,8 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, emailPre))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, d.email, false, origin);
         if (g.resp) return g.resp;
+        // Pack R6-A-02: qid/chosen refused, not coerced.
+        if ((d.qid !== undefined && d.qid !== null && typeof d.qid !== 'string') || (d.chosen !== undefined && d.chosen !== null && typeof d.chosen !== 'string')) return json({ ok: false, error: 'validation' }, 400, origin);
         const qid = String(d.qid || '').trim().toLowerCase();
         const chosen = String(d.chosen || '').trim().toUpperCase();
         if (!ACADEMY_VIDEO_LESSON_RE.test(qid) || qid.length > 40 || !/^[A-E]$/.test(chosen)) return json({ ok: false, error: 'validation' }, 400, origin);
@@ -29649,9 +29869,18 @@ async function handleRequest(request, env, ctx) {
         thread.state.debrief = { mockLesson: latest.lessonId, attemptAt: latest.at, queue: wrong, idx: 0, lang: 'en', uiLang: lang, answers: answers };
         const intro = lang === 'fa' ? 'مرور آزمون آزمایشی: ' + wrong.length + ' پاسخ نادرست را یکی‌یکی با هم مرور می‌کنیم.' : 'Mock debrief: let\'s walk through your ' + wrong.length + ' wrong answer' + (wrong.length === 1 ? '' : 's') + ' one at a time.';
         thread.messages.push({ role: 'assistant', text: intro, at: new Date().toISOString(), citations: [latest.lessonId], kind: 'debrief' });
-        await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
+        // Pack R6-Obs-1: the first item is fetched BEFORE the thread
+        // put — the R5-W2-02 reorder this route was missing. The
+        // fetch CAN return null here (the queue was built from bank
+        // reads moments earlier; a record that disappears or fails
+        // in between leaves queue[0] unfetchable), and the resume
+        // branch does NOT cover the fresh-start branch: on null the
+        // route now 503s with NOTHING persisted (no debrief state,
+        // no intro message in the stored thread), so a retry starts
+        // clean instead of resuming into a half-written debrief.
         const item = await tutorDebriefItem(env, thread.state);
         if (!item) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
+        await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
         return json({ ok: true, done: false, item: item }, 200, origin);
       }
       if (path === '/api/academy/tutor/debrief/next' && request.method === 'POST') {
@@ -29717,21 +29946,37 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, emailPre))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, d.email, true, origin);
         if (g.resp) return g.resp;
+        // Pack R6-A-04 (R5-A-04): vote/excerpt are REFUSED, not
+        // coerced — a rejected vote performs NO aggregate increment
+        // and NO down-list write, and an object excerpt can never
+        // reach the admin-visible list as "[object Object]".
+        if (d.vote !== undefined && d.vote !== null && typeof d.vote !== 'string') return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.excerpt !== undefined && d.excerpt !== null && typeof d.excerpt !== 'string') return json({ ok: false, error: 'validation' }, 400, origin);
         const vote = String(d.vote || '');
         if (vote !== 'up' && vote !== 'down') return json({ ok: false, error: 'validation' }, 400, origin);
         const dayF = todayVancouver();
         const fkey = 'tutor:feedback:' + dayF;
-        let agg = { up: 0, down: 0 };
-        try { const v = await acadRawGet(env, fkey, { type: 'json' }); if (v && typeof v === 'object') agg = { up: v.up | 0, down: v.down | 0 }; } catch (e) {}
-        agg[vote]++;
-        try { await acadRawPut(env, fkey, JSON.stringify(agg), 45 * 86400); } catch (e) {}
+        // Pack R6-B-03: D1 mode bumps the aggregate atomically
+        // (tutor_feedback_days up/down columns) and appends a
+        // down-vote excerpt as ONE per-item row (idx allocated in
+        // the INSERT ... SELECT, cap trimmed in the same helper);
+        // KV mode keeps the exact pre-R6 RMWs in the fallbacks.
+        if (!(await acadFeedbackBump(env, dayF, vote))) {
+          let agg = { up: 0, down: 0 };
+          try { const v = await acadRawGet(env, fkey, { type: 'json' }); if (v && typeof v === 'object') agg = { up: v.up | 0, down: v.down | 0 }; } catch (e) {}
+          agg[vote]++;
+          try { await acadRawPut(env, fkey, JSON.stringify(agg), 45 * 86400); } catch (e) {}
+        }
         if (vote === 'down' && d.excerpt) {
-          const dkey = 'tutor:feedback-down:' + dayF;
-          let lst = { items: [] };
-          try { const v = await acadRawGet(env, dkey, { type: 'json' }); if (v && Array.isArray(v.items)) lst = v; } catch (e) {}
-          lst.items.push({ excerpt: String(d.excerpt).slice(0, 500), lang: TUTOR_LANGS.indexOf(String(d.lang || '')) !== -1 ? String(d.lang) : 'en', at: new Date().toISOString() });
-          if (lst.items.length > TUTOR_FEEDBACK_DOWN_CAP) lst.items = lst.items.slice(-TUTOR_FEEDBACK_DOWN_CAP);
-          try { await acadRawPut(env, dkey, JSON.stringify(lst), 45 * 86400); } catch (e) {}
+          const fbItem = { excerpt: String(d.excerpt).slice(0, 500), lang: TUTOR_LANGS.indexOf(String(d.lang || '')) !== -1 ? String(d.lang) : 'en', at: new Date().toISOString() };
+          if (!(await acadFeedbackDownAppend(env, dayF, fbItem))) {
+            const dkey = 'tutor:feedback-down:' + dayF;
+            let lst = { items: [] };
+            try { const v = await acadRawGet(env, dkey, { type: 'json' }); if (v && Array.isArray(v.items)) lst = v; } catch (e) {}
+            lst.items.push(fbItem);
+            if (lst.items.length > TUTOR_FEEDBACK_DOWN_CAP) lst.items = lst.items.slice(-TUTOR_FEEDBACK_DOWN_CAP);
+            try { await acadRawPut(env, dkey, JSON.stringify(lst), 45 * 86400); } catch (e) {}
+          }
         }
         return json({ ok: true }, 200, origin);
       }
@@ -29754,6 +29999,12 @@ async function handleRequest(request, env, ctx) {
         const vc = tutorVoiceCfg(cfg);
         if (!vc.enabled) return json({ ok: false, error: 'voice_disabled' }, 403, origin);
         if (!vc.hasKey) return json({ ok: false, error: 'voice_not_configured' }, 503, origin);
+        // Pack R6-A-03 (R5-A-03): text is REFUSED, not coerced — an
+        // object body must never be spoken as "[object Object]" or
+        // charged. This guard sits BEFORE the usage reads, the
+        // provider call and both counter bumps (the cfg gate above
+        // still answers 403 while voice is disabled, as in R5).
+        if (typeof d.text !== 'string' || !d.text.trim()) return json({ ok: false, error: 'invalid_text' }, 400, origin);
         const lang = String(d.lang || 'en').trim().toLowerCase();
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'invalid_lang' }, 400, origin);
         const text = String(d.text || '').trim();
@@ -36490,6 +36741,14 @@ async function handleRequest(request, env, ctx) {
       // plumbing is configured (a live Twilio token). Fully
       // guarded — the bump can never mask the 500 below.
       try { const famTS = tsTwilioFamily(new URL(request.url).pathname); if (famTS) { const ccfgTS = await getCallsCfg(env); if (ccfgTS && ccfgTS.twilioAuthToken) await tsGuardianBump(env, ctx, 'err', famTS); } } catch (e2) {}
+      // Pack R6-LIVE-02: a store-cap throw on an ACADEMY route (student
+      // or admin-academy) is an honest, retryable 503 — never the bare
+      // 500 that made the R5 KV-cap outage look like a code crash. The
+      // classifier is conservative (see acadStoreCapError): any other
+      // throw keeps the exact bare-500 below, and non-academy routes
+      // are untouched. A failed finish claim put lands here with
+      // nothing written, so the student's retry is exactly-once safe.
+      try { const pthR6 = new URL(request.url).pathname; if (scopeIsAcademyPath(pthR6) && acadStoreCapError(e)) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); } catch (e3) {}
       return json({ ok: false, error: 'server' }, 500, origin);
     }
 }
@@ -36509,7 +36768,7 @@ export default {
        only, as documented in wsafIsStaging. */
     try { if (env && typeof env === 'object') env.__wsafHost = hostOf(request); } catch (e) {}
     let resp;
-    try { resp = await handleRequest(request, env, ctx); } catch (e) { console.error(e); resp = new Response(JSON.stringify({ ok: false, error: 'server' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); } // a preamble throw must not surface as a raw platform error (cycle 30, Claude M8)
+    try { resp = await handleRequest(request, env, ctx); } catch (e) { console.error(e); let capR6 = false; try { capR6 = scopeIsAcademyPath(new URL(request.url).pathname) && acadStoreCapError(e); } catch (e4) {} resp = capR6 ? new Response(JSON.stringify({ ok: false, error: 'storage_unavailable', retryable: true }), { status: 503, headers: { 'Content-Type': 'application/json' } }) : new Response(JSON.stringify({ ok: false, error: 'server' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); } // Pack R6-LIVE-02: preamble cap throws on academy paths get the same honest 503 // a preamble throw must not surface as a raw platform error (cycle 30, Claude M8)
     /* Pack W-SAFETY (C-12) + W-SAFETY-FIX (D2): complete the
        idempotency record the gate opened for this request — 'done'
        is stored ONLY for a genuine success: a 2xx status AND a body
