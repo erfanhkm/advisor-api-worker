@@ -1208,6 +1208,20 @@ async function wsafGuardRelease(env, name, tok) {
   if (!tok || tok === 'open') return;
   try { const k = 'guardlock:' + name; const cur = await env.LEADS.get(k); if (cur === tok) await env.LEADS.delete(k); } catch (e) {}
 }
+/* Pack R3-W1b (R3-W-02/03/04 + market-stats PUT/DELETE): bounded
+   write-verify-retry helpers. The R3-W1 guard lock above narrows the
+   race window but was LIVE-PROVEN on staging to NOT serialise
+   truly-parallel requests across isolates: KV eventual consistency
+   lets two isolates both observe the lock absent, after which a
+   whole-record put silently overwrites the twin's write. The five
+   RMW handlers therefore ALSO verify their own write — re-read after
+   a propagation pause, compare against what this request wrote (the
+   crm/merge RC-07 capture-and-compare discipline extended from
+   pre-write to post-write), and retry / re-base a bounded number of
+   times. The guard locks stay (defence in depth). Pauses are awaited
+   setTimeout promises (workerd-safe); every loop has a hard cap. */
+function wsafRmwPause(ms) { return new Promise(function (res) { setTimeout(res, ms); }); }
+function wsafRmwJitter() { return 350 + Math.floor(Math.random() * 150); }
 /* Pack W2 (RA-03): reserved/undeliverable recipient domain test,
    shared by queueMail, the mailq route and mailReleaseSend. The R1
    regex anchored the reserved word at the domain END (a reserved
@@ -5654,16 +5668,47 @@ function brainDoorResolve(cfg, presented) {
 async function ebBrainDoorProvision(env, consumer, rotate) {
   if (!Object.prototype.hasOwnProperty.call(BRAIN_DOOR_CONSUMERS, consumer)) return { status: 400, body: { ok: false, error: 'validation', detail: 'unknown door consumer' } };
   if (!env || !env.LEADS) return { status: 503, body: { ok: false, error: 'not_configured' } };
-  const cfg = (await brainDoorCfg(env)) || { v: 1, consumers: {} };
-  const cur = cfg.consumers[consumer];
-  if (cur && typeof cur.secret === 'string' && cur.secret && !rotate) return { status: 409, body: { ok: false, error: 'already_provisioned', consumer: consumer } };
+  const bdLock = await wsafGuardAcquire(env, 'provision:braindoor', 15); // Pack R3-W1 (R3-W-04): single-flight lock around the read -> mutate -> put below
+  if (!bdLock) return { status: 409, body: { ok: false, error: 'in_flight' } };
+  try {
+  /* Pack R3-W1b (R3-W-04): bounded write-verify-retry (max 3
+     attempts) around the read -> mutate -> put. The R3-W1 guard lock
+     does not serialise truly-parallel isolates (proven on staging:
+     two consumers provisioned in parallel, both 200, one consumer
+     silently erased by the twin's whole-record put). After each put
+     the record is re-read: if THIS consumer's entry is missing or
+     carries a different secret, a concurrent write clobbered it —
+     loop, re-read the fresh record, re-apply this consumer's entry
+     onto it (preserving consumers added meanwhile) and put again.
+     The secret/mintedAt are minted ONCE for the whole call, so a
+     retry never changes what the caller is told. The
+     already_provisioned check runs per attempt against the fresh
+     read: an entry carrying a DIFFERENT secret with rotate unset is
+     the existing 409; an entry carrying THIS call's secret is our
+     own earlier attempt landing late and passes. ebEmit fires
+     exactly once, only after a verified write. Exhausting the
+     attempts returns 409 in_flight (the lock-contention shape). */
   const secret = randHex(24);
   const mintedAt = new Date().toISOString();
-  cfg.v = 1;
-  cfg.consumers[consumer] = { secret: secret, mintedAt: mintedAt };
-  await env.LEADS.put('cfg:braindoor', JSON.stringify(cfg));
-  try { await ebEmit(env, 'braindoor.provision', { consumer: consumer, rotate: !!rotate }, { source: 'brain-door' }); } catch (e) {}
-  return { status: 200, body: { ok: true, consumer: consumer, secret: secret, mintedAt: mintedAt } };
+  for (let bdAttempt = 0; bdAttempt < 3; bdAttempt++) {
+    if (bdAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+    const cfg = (await brainDoorCfg(env)) || { v: 1, consumers: {} };
+    if (!cfg.consumers || typeof cfg.consumers !== 'object') cfg.consumers = {};
+    const cur = cfg.consumers[consumer];
+    if (cur && typeof cur.secret === 'string' && cur.secret && cur.secret !== secret && !rotate) return { status: 409, body: { ok: false, error: 'already_provisioned', consumer: consumer } };
+    cfg.v = 1;
+    cfg.consumers[consumer] = { secret: secret, mintedAt: mintedAt };
+    await env.LEADS.put('cfg:braindoor', JSON.stringify(cfg));
+    await wsafRmwPause(400);
+    const bdVerify = await brainDoorCfg(env);
+    const bdEntry = (bdVerify && bdVerify.consumers) ? bdVerify.consumers[consumer] : null;
+    if (bdEntry && bdEntry.secret === secret) {
+      try { await ebEmit(env, 'braindoor.provision', { consumer: consumer, rotate: !!rotate }, { source: 'brain-door' }); } catch (e) {}
+      return { status: 200, body: { ok: true, consumer: consumer, secret: secret, mintedAt: mintedAt } };
+    }
+  }
+  return { status: 409, body: { ok: false, error: 'in_flight' } };
+  } finally { await wsafGuardRelease(env, 'provision:braindoor', bdLock); }
 }
 /* GET /api/admin/eb/braindoor/status handler (owner session):
    booleans + mint timestamps only — a secret value is never
@@ -6151,10 +6196,14 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
   const fromMs = Date.parse(fromISO || '') || 0;
   const toMs = Date.parse(toISO || '') || (Date.now() + 7 * 86400000);
   const items = [];
+  const coverage = {}; // Pack R3-W1 (R3-W-08): per-source scan coverage { scanned, capped } — additive payload fields only
+  const counts = { viewings: 0, tasks: 0, promises: 0 }; // Pack R3-W1 (R3-W-08): per-source returned (item) counts
   const inWin = function (s) { return isFinite(s) && s >= fromMs && s < toMs; };
   /* bookings (viewing:) */
+  const calBeforeViewings = items.length;
   try {
     const keys = await listAllKeys(env, 'viewing:', 1000);
+    coverage.viewings = { scanned: keys.length, capped: keys.length >= 1000 }; // Pack R3-W1 (R3-W-08): the scan's 1000-key cap was hit
     for (const k of keys) {
       const name = String((k && k.name) || k);
       const id = name.slice('viewing:'.length);
@@ -6168,9 +6217,12 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       items.push({ start: new Date(start).toISOString(), end: new Date(start + EB4_POINT_SPAN_MS).toISOString(), kind: 'booking', title: 'Viewing — ' + String(v.name || v.email || id) + (v.listingId ? ' · ' + v.listingId : ''), ref: 'viewing:' + (v.id || id), leadRef: null, email: v.email || '' });
     }
   } catch (e) {}
+  counts.viewings = items.length - calBeforeViewings; if (!coverage.viewings) coverage.viewings = { scanned: 0, capped: false };
   /* tasks (task:) */
+  const calBeforeTasks = items.length;
   try {
     const keys = await listAllKeys(env, 'task:', 1000);
+    coverage.tasks = { scanned: keys.length, capped: keys.length >= 1000 }; // Pack R3-W1 (R3-W-08)
     for (const k of keys) {
       const name = String((k && k.name) || k);
       let t = null;
@@ -6182,9 +6234,12 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       items.push({ start: new Date(start).toISOString(), end: null, kind: 'task', title: String(t.text || 'Task'), ref: 'task:' + (t.id || name.slice('task:'.length)), leadRef: t.ref || null, email: t.email || '' });
     }
   } catch (e) {}
+  counts.tasks = items.length - calBeforeTasks; if (!coverage.tasks) coverage.tasks = { scanned: 0, capped: false };
   /* promises (eb:promise:, open with dueAt) */
+  const calBeforePromises = items.length;
   try {
     const keys = await listAllKeys(env, 'eb:promise:', 1000);
+    coverage.promises = { scanned: keys.length, capped: keys.length >= 1000 }; // Pack R3-W1 (R3-W-08)
     for (const k of keys) {
       const name = String((k && k.name) || k);
       let r = null;
@@ -6195,6 +6250,7 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       items.push({ start: new Date(start).toISOString(), end: null, kind: 'promise', title: String(r.quote || 'Promise'), ref: 'promise:' + r.id, leadRef: r.leadRef || null, email: '' });
     }
   } catch (e) {}
+  counts.promises = items.length - calBeforePromises; if (!coverage.promises) coverage.promises = { scanned: 0, capped: false };
   items.sort(function (a, b) { return String(a.start).localeCompare(String(b.start)) || String(a.ref).localeCompare(String(b.ref)); });
   /* conflict detection: overlapping [start, end) pairs; point items
      (end null) use the 30-min default span. Back-to-back items
@@ -6228,7 +6284,7 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       }
     }
   }
-  return { ok: true, generatedAt: new Date().toISOString(), from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), items: items, conflicts: conflicts };
+  return { ok: true, generatedAt: new Date().toISOString(), from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), items: items, conflicts: conflicts, truncated: !!(coverage.viewings.capped || coverage.tasks.capped || coverage.promises.capped), counts: counts, coverage: coverage }; // Pack R3-W1 (R3-W-08): additive coverage fields; items/conflicts computation unchanged
 }
 /* --- Facts assembly (Part 1, deterministic — NO model) ---
    Windows (documented): morning = since yesterday 17:00 Vancouver;
@@ -29811,8 +29867,20 @@ async function handleRequest(request, env, ctx) {
       if (m) {
         const key = 'lead:' + m[1];
         if (request.method === 'PATCH') {
-          const lead = await siteKvGet(env, key, { type: 'json' });
+          const leadLock = await wsafGuardAcquire(env, 'leadpatch:' + m[1], 15); // Pack R3-W1 (R3-W-03): per-lead lock around the whole-record read -> put below, released in the finally at this branch's end
+          if (!leadLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+          try {
+          /* Pack R3-W1b (R3-W-03): the record is read RAW and its
+             hash captured before any write (the crm/merge RC-07
+             single-read capture discipline), so the write-verify
+             loop below can tell its own write apart from a
+             concurrent one. Parse failure = not_found, exactly as
+             the old {type:'json'} read behaved. */
+          const leadRaw0 = await siteKvGet(env, key);
+          let lead = null;
+          try { lead = leadRaw0 ? JSON.parse(leadRaw0) : null; } catch (e) { lead = null; }
           if (!lead) return json({ ok: false, error: 'not_found' }, 404, origin);
+          const leadHash0 = leadRaw0 ? await sha256hex(leadRaw0) : null;
           let d = null;
           try { d = await request.json(); } catch (e) {}
           d = d || {};
@@ -29822,9 +29890,11 @@ async function handleRequest(request, env, ctx) {
              the set may legitimately contain THIS lead's own id —
              only an id OTHER than the lead being updated 409s. */
           let leadixMoveFrom = null;
+          let patchNewNe = null;
           if (d.email !== undefined) {
             const newEmail = String(d.email || '').trim().slice(0, 254);
             const newNe = normEmail(newEmail);
+            patchNewNe = newNe;
             if (!newEmail || newNe.indexOf('@') < 1) return json({ ok: false, error: 'validation' }, 400, origin);
             if (newNe !== normEmail(lead.email || '')) {
               /* Pack W2-fix2 (RD-11/D3): run the SAME lazy backfill
@@ -29839,21 +29909,77 @@ async function handleRequest(request, env, ctx) {
               try { const ixIds = leadixParseSet(await env.LEADS.get('leadix:email:' + newNe)); for (const ixId of ixIds) { if (ixId === m[1]) continue; const ixRec = await siteKvGet(env, 'lead:' + ixId, { type: 'json' }); if (ixRec && ixRec.email && normEmail(ixRec.email) === newNe) { emailDup = ixRec; break; } } } catch (e) {}
               if (emailDup) return json({ ok: false, error: 'already_exists', existing: { type: 'lead', id: emailDup.id, email: emailDup.email, name: emailDup.name || '' } }, 409, origin);
               leadixMoveFrom = lead.email || '';
-              lead.email = newEmail;
             }
           }
           if (d.stage !== undefined) {
             const st = String(d.stage).toLowerCase();
             if (!STAGES.includes(st)) return json({ ok: false, error: 'validation' }, 400, origin);
+          }
+          /* Pack R3-W1b (R3-W-03): the mutation this request applies,
+             captured ONCE from the validated body. A field counts as
+             SET only when applying it would change the record read
+             above (the old code assigned email/stage only on a real
+             change; notes is assigned whenever present). All
+             validation, the email dup check and the leadix backfill
+             above run exactly once, before the loop — retries never
+             repeat them. */
+          const wantEmail = d.email !== undefined ? String(d.email || '').trim().slice(0, 254) : undefined;
+          const wantStage = d.stage !== undefined ? String(d.stage).toLowerCase() : undefined;
+          const wantNotes = d.notes != null ? String(d.notes).slice(0, 2000) : undefined;
+          const emailSet = wantEmail !== undefined && patchNewNe !== null && patchNewNe !== normEmail(lead.email || '');
+          const stageSet = wantStage !== undefined && wantStage !== lead.stage;
+          const notesSet = wantNotes !== undefined;
+          const applyLeadMutation = function (rec) {
+            if (emailSet) rec.email = wantEmail;
             // Pack A: stamp when the stage actually changed, so the
             // follow-up worklist (and later "going cold" views) can
             // tell WHEN a lead entered its current stage.
-            if (st !== lead.stage) { lead.stage = st; lead.stageAt = new Date().toISOString(); }
+            if (stageSet) { rec.stage = wantStage; rec.stageAt = new Date().toISOString(); }
+            if (notesSet) rec.notes = wantNotes;
+          };
+          /* Bounded write-verify-retry (max 3 attempts): the R3-W1
+             per-lead guard lock does not serialise truly-parallel
+             isolates (proven on staging: parallel PATCHes both 200,
+             one field silently lost). Each attempt applies the SAME
+             captured mutation — attempt 0 onto the record read above,
+             retries onto a freshly re-read record (or the original,
+             when the fresh read's hash still equals the pre-write
+             capture, i.e. our put never landed) — puts, pauses
+             ~400 ms, and verifies: the stored record must carry
+             every SET field at this request's value (email compared
+             normalised, as assigned; stage and notes exact). A
+             failed verify means a concurrent whole-record put
+             clobbered ours; re-applying onto the fresh record
+             preserves the twin's other fields. The leadix move and
+             the brain side-effects run exactly ONCE, after the final
+             verified write only. Exhaustion -> 409 in_flight. */
+          let finalLead = null;
+          for (let lpAttempt = 0; lpAttempt < 3 && !finalLead; lpAttempt++) {
+            let base = lead;
+            if (lpAttempt > 0) {
+              await wsafRmwPause(wsafRmwJitter());
+              const fRaw = await siteKvGet(env, key);
+              let fRec = null;
+              try { fRec = fRaw ? JSON.parse(fRaw) : null; } catch (e) { fRec = null; }
+              if (!fRec) return json({ ok: false, error: 'not_found' }, 404, origin);
+              base = (fRaw && leadHash0 && (await sha256hex(fRaw)) === leadHash0) ? lead : fRec;
+            }
+            const rec = JSON.parse(JSON.stringify(base));
+            applyLeadMutation(rec);
+            await siteKvPut(env, key, JSON.stringify(rec));
+            await wsafRmwPause(400);
+            const vRaw = await siteKvGet(env, key);
+            let vRec = null;
+            try { vRec = vRaw ? JSON.parse(vRaw) : null; } catch (e) { vRec = null; }
+            let verified = !!vRec;
+            if (verified && emailSet && normEmail(vRec.email || '') !== patchNewNe) verified = false;
+            if (verified && stageSet && vRec.stage !== wantStage) verified = false;
+            if (verified && notesSet && vRec.notes !== wantNotes) verified = false;
+            if (verified) finalLead = rec;
           }
-          if (d.notes != null) lead.notes = String(d.notes).slice(0, 2000);
-          await siteKvPut(env, key, JSON.stringify(lead));
-          if (leadixMoveFrom !== null) await leadixMove(env, m[1], leadixMoveFrom, lead.email); // Pack W2-fix (RD-11/D3)
-          if (d.stage !== undefined && lead.stageAt && (Date.now() - Date.parse(lead.stageAt)) < 5000) { // stageAt is stamped only on a real change
+          if (!finalLead) return json({ ok: false, error: 'in_flight' }, 409, origin);
+          if (leadixMoveFrom !== null) await leadixMove(env, m[1], leadixMoveFrom, finalLead.email); // Pack W2-fix (RD-11/D3)
+          if (stageSet) { // stageAt is stamped only on a real change (the old <5 s freshness test on a just-stamped stageAt)
             /* Pack PNA-Fix (Stage A V1): the outcome log + memory
                refresh (an LLM call) used to run inline — a stage PATCH
                could hang ~30 s on the brain. They are side-effects of a
@@ -29861,12 +29987,13 @@ async function handleRequest(request, env, ctx) {
                (without a ctx they still run inline, so tests observe
                the same end state). */
             const brainFx = (async () => {
-              try { await brainOutcome(env, { type: 'stage_changed', ref: lead.id, stage: lead.stage }); } catch (e) {}
-              try { await brainMemoryRefresh(env, lead.id, 'stage:' + lead.stage); } catch (e) {}
+              try { await brainOutcome(env, { type: 'stage_changed', ref: finalLead.id, stage: finalLead.stage }); } catch (e) {}
+              try { await brainMemoryRefresh(env, finalLead.id, 'stage:' + finalLead.stage); } catch (e) {}
             })();
             if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(brainFx); else await brainFx;
           }
-          return json({ ok: true, lead: lead }, 200, origin);
+          return json({ ok: true, lead: finalLead }, 200, origin);
+          } finally { await wsafGuardRelease(env, 'leadpatch:' + m[1], leadLock); }
         }
         if (request.method === 'DELETE') {
           // Pack PM7: deleting a lead cascades to its brain memory and
@@ -31442,6 +31569,7 @@ async function handleRequest(request, env, ctx) {
         let tMeta = {};
         if (tRaw0) { try { tMeta = JSON.parse(String(tRaw0)) || {}; } catch (e) { tMeta = {}; } }
         const tHash0 = tRaw0 ? await sha256hex(String(tRaw0)) : null;
+        if (!sRaw0 && !tRaw0) return json({ ok: false, error: 'not_found' }, 404, origin); // Pack R3-W1 (R3-W-09): BOTH cmeta records absent — nothing exists to merge; refuse here, after the existing single reads and before any write (the hash-compare discipline below is unchanged)
         /* Pack W2-fix3 (RC-07/D2): ALL task-record reads are hoisted
            into this input-gathering phase: allTasks() (the tasks index
            read plus every task: record read) runs HERE, before BOTH
@@ -33497,11 +33625,31 @@ async function handleRequest(request, env, ctx) {
         try { d = await request.json(); } catch (e) {}
         const sec = String((d && d.secret) || '');
         if (sec.length < 16 || sec.length > 256) return json({ ok: false, error: 'validation' }, 400, origin);
+        const brainLock = await wsafGuardAcquire(env, 'provision:brain', 15); // Pack R3-W1 (R3-W-02): lock BEFORE the cfg:brain read, released in the finally at this handler's end
+        if (!brainLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const cur = (await env.LEADS.get('cfg:brain', { type: 'json' })) || {};
         if (cur.secret) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
         cur.secret = sec;
+        const brainBk = await wsafCfgBackup(env, 'cfg:brain', await env.LEADS.get('cfg:brain').catch(function () { return null; }), 'brain_provision'); // Pack R3-W1 (R3-W-02): backup-before-write, the same wsafCfgBackup mechanism the config POST uses
         await env.LEADS.put('cfg:brain', JSON.stringify(cur));
+        try { await acadAuditPut(env, JSON.stringify({ action: 'brain_provision', target: 'cfg:brain', ip: ip, at: new Date().toISOString(), detail: { prevHash: brainBk ? brainBk.prevHash : null, prevLen: brainBk ? brainBk.prevLen : 0, backupKey: brainBk ? brainBk.backupKey : null } })); } catch (e) {} // Pack R3-W1 (R3-W-02): audit entry, the config-POST acadAuditPut pattern
+        /* Pack R3-W1b (R3-W-02): write-verify. The guard lock does
+           not serialise truly-parallel isolates (proven on staging),
+           so re-read cfg:brain after a propagation pause: if the
+           stored secret is positively NOT the one this request just
+           wrote, a concurrent provision won the overwrite — report
+           409 already_provisioned instead of a false success (exactly
+           one winner). An absent/unreadable re-read proves no
+           clobber (a rival provision would leave SOME secret stored),
+           so the success below stands. The R3-W1 backup-before-write
+           and audit above run exactly as before; only the reported
+           status changes for the loser. */
+        await wsafRmwPause(400);
+        const brainVerify = await env.LEADS.get('cfg:brain', { type: 'json' }).catch(function () { return null; });
+        if (brainVerify && brainVerify.secret !== sec) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:brain', brainLock); }
       }
       if (path === '/api/admin/brain/smoke' && request.method === 'POST') {
         const r = await brainCall(env, { task: 'classify', prompt: 'Reply with the single word: ok', maxTokens: 16 });
@@ -34302,7 +34450,7 @@ async function handleRequest(request, env, ctx) {
            every accepted write. A body carrying at least one
            non-empty value (including 0/false, which are meaningful)
            is not an all-empty overwrite. */
-        if (key !== 'calls' && Object.keys(d.value).length > 0 && cfgPrevS) { const allEmpty = Object.keys(d.value).every(function (kE) { return d.value[kE] === '' || d.value[kE] === null; }); if (allEmpty) { let prevObjD = null; try { prevObjD = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjD && typeof prevObjD === 'object' && Object.keys(prevObjD).length > 0) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } }
+        if (key !== 'calls' && Object.keys(d.value).length > 0 && cfgPrevS) { const allEmpty = Object.keys(d.value).every(function (kE) { const vE = d.value[kE]; return vE === '' || vE === null || (Array.isArray(vE) && vE.length === 0) || (typeof vE === 'string' && vE.trim() === '') || (vE !== null && typeof vE === 'object' && !Array.isArray(vE) && Object.keys(vE).length === 0); }); /* Pack R3-W1 (R3-W-05): [] / {} / whitespace-only also count as empty; 0 and false remain meaningful */ if (allEmpty) { let prevObjD = null; try { prevObjD = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjD && typeof prevObjD === 'object' && Object.keys(prevObjD).length > 0) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } }
         /* Pack W-SAFETY (B-04): a NEWLY provisioned scoped token is
            stored ONLY as its SHA-256 hash (tokenHash); scopedAuthed
            and bookletServiceOk dual-verify (hash first, legacy
@@ -35096,8 +35244,8 @@ async function handleRequest(request, env, ctx) {
         // against this worker's own backup:log (the shared record the
         // nightly runFullBackup writes) — a match is recorded as
         // verifiedAgainstLog, a mismatch stays visible, never hidden.
-        const keysN = (typeof d.keys === 'number') ? d.keys : parseInt(d.keys, 10);
-        const bytesN = (typeof d.bytes === 'number') ? d.bytes : parseInt(d.bytes, 10);
+        const keysN = (typeof d.keys === 'number') ? d.keys : ((typeof d.keys === 'string' && /^\d+$/.test(d.keys)) ? parseInt(d.keys, 10) : NaN); // Pack R3-W1 (R3-W-07a): strict numerics — a string must be ALL digits; the old parseInt coercion ('123abc' -> 123) is rejected by the validation below
+        const bytesN = (typeof d.bytes === 'number') ? d.bytes : ((typeof d.bytes === 'string' && /^\d+$/.test(d.bytes)) ? parseInt(d.bytes, 10) : NaN);
         if (!isFinite(keysN) || !isFinite(bytesN) || keysN < 0 || bytesN < 0 || keysN > 5000000 || bytesN > 1099511627776 || (keysN === 0 && bytesN === 0)) return json({ ok: false, error: 'validation', detail: 'keys/bytes must be present, numeric and sane' }, 400, origin);
         const serverDay = vancouverDay();
         let logEntry = null;
@@ -35121,6 +35269,14 @@ async function handleRequest(request, env, ctx) {
         if (!logEntry) { const stampViaSvc = await scopedAuthed(request, env, path, request.method); if (!stampViaSvc) return json({ ok: false, error: 'stamp_unverifiable' }, 409, origin); }
         const stamp = { at: new Date().toISOString(), day: serverDay, keys: Math.floor(keysN), bytes: Math.floor(bytesN), note: String(d.note || '').slice(0, 120), stampSource: 'external-stamp', verifiedAgainstLog: !!(logEntry && logEntry.keys === Math.floor(keysN) && logEntry.bytes === Math.floor(bytesN)), logDay: logEntry ? logEntry.day : null };
         if (d.day !== undefined && String(d.day) !== serverDay) stamp.posterDayMismatch = String(d.day).slice(0, 10);
+        /* Pack R3-W1 (R3-W-07b): an UNVERIFIED stamp (no matching
+           backup:log entry for today) may not overwrite an existing
+           backup:last stamp for the same server day — refuse instead
+           of replacing it. Stamps without a stored day are dated by
+           their server receipt time (eb3VanYmd of 'at'), the shape
+           runFullBackup writes. The verified path never reaches this
+           check (its logEntry match already passed above). */
+        if (!stamp.verifiedAgainstLog) { let prevStamp = null; try { prevStamp = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) {} const prevStampDay = prevStamp ? (prevStamp.day || (prevStamp.at && isFinite(Date.parse(prevStamp.at)) ? eb3VanYmd(Date.parse(prevStamp.at)) : null)) : null; if (prevStamp && prevStampDay === serverDay) return json({ ok: false, error: 'stamp_unverifiable' }, 409, origin); }
         await env.LEADS.put('backup:last', JSON.stringify(stamp));
         return json({ ok: true, stamp: stamp }, 200, origin);
       }
@@ -35847,110 +36003,182 @@ async function handleRequest(request, env, ctx) {
       // one month of board statistics; validated so a figure without a
       // source can never enter the dataset) ----
       if (path === '/api/admin/market-stats' && request.method === 'PUT') {
-        if (!(await authed(request, env)) && !(await scopedAuthed(request, env, path, request.method))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        const msSession = await authed(request, env); // Pack R3-W1 (R3-W-06): the session leg is captured at admission — ?confirm=1 is honoured only for it (below)
+        if (!msSession && !(await scopedAuthed(request, env, path, request.method))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         let d = null;
         try { d = await request.json(); } catch (e) {}
         const errs = mpValidateMonth(d);
         if (errs.length) return json({ ok: false, error: 'validation', details: errs.slice(0, 8) }, 400, origin);
-        // Pack I (MP-01 C1): a failed read must never become an
-        // overwrite — refuse the write, dataset untouched.
-        let ds = null;
-        try { ds = await mpReadStats(env); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
-        const curRev = ds.rev || 0;
-        // Pack PI (PI-03 M2): the revision echo is now REQUIRED — a
-        // writer that omits ?rev= no longer gets silent last-write-
-        // wins. Parsed strictly (PI-03 M1): Number('') is 0 and
-        // Number('0x1') is 1, so only plain digits are accepted.
+        /* Pack R3-W1 (R3-W-01): single-flight lock around the whole
+           read -> rev/jump check -> write sequence below, acquired
+           BEFORE the dataset read and released in the finally at the
+           end of this handler (the settings/config pattern). */
+        const msLock = await wsafGuardAcquire(env, 'marketstats', 15);
+        if (!msLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        /* Pack R3-W1b (market-stats): bounded optimistic-concurrency
+           loop (max 3 attempts) around the read -> rev/jump check ->
+           write. The R3-W1 guard lock does not serialise
+           truly-parallel isolates (proven on staging: 3 parallel PUTs
+           at the same rev all returned 200, rev advanced by 1, two
+           months silently lost — every handler read curRev before
+           any write landed, so the rev check passed for all). Each
+           attempt re-reads the dataset fresh and runs the rev +
+           jump/confirm checks against THAT read; after the put it
+           pauses ~400 ms and verifies the stored dataset carries
+           this attempt's rev AND this request's month entry exactly
+           as written.
+           RE-BASE RULE (retries only — attempt 0 is the original
+           strict contract: ?rev missing -> 428 rev_required, ?rev
+           not plain digits or != curRev -> 409 conflict): when a
+           retry's fresh curRev no longer equals the caller's ?rev,
+           the caller's rev is re-based to the fresh rev ONLY IF
+           (a) the stored entry for the caller's month is byte-equal
+           to either the attempt-0 baseline entry or the entry this
+           request itself last wrote (i.e. the concurrent change did
+           NOT touch the caller's month — a different stored entry
+           means the month was concurrently modified -> 409
+           conflict), AND (b) the jump gate, re-run against the FRESH
+           dataset, still passes (or the caller is a session caller
+           with ?confirm=1, the R3-W1 session-only rule) — a gate
+           that newly trips stops the loop with 409 confirm_jump
+           carrying the fresh details. If the fresh read shows this
+           request's own last write intact (rev and month entry both
+           match it), the write is treated as verified and the loop
+           ends in success without writing again. Exhausting the
+           attempts -> 409 in_flight. */
         const revQ = url.searchParams.get('rev');
-        if (revQ === null) return json({ ok: false, error: 'rev_required', rev: curRev }, 428, origin);
-        if (!/^\d+$/.test(revQ) || Number(revQ) !== curRev) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin);
-        const confirm = url.searchParams.get('confirm') === '1';
-        // Pack I (MP-01 H2) + Pack PI (PI-03 M4 / PI-02 M3): the jump
-        // gate compares each block against the latest earlier month
-        // THAT CARRIES THE BLOCK, covers type prices and the other
-        // headline fields, and shares the 409 with the Pct
-        // plausibility gate.
-        if (!confirm) {
-          const jumps = mpJumpDetails(ds, d).concat(mpPctGate(d));
-          if (jumps.length) return json({ ok: false, error: 'confirm_jump', details: jumps }, 409, origin);
-        }
-        // Pack PI (PI-03 M3): the pre-write backup reports its own
-        // success; overwriting an existing month with no backup and
-        // no explicit confirm fails closed instead of silently
-        // losing the only rollback copy.
-        let backupOk = true;
-        if (curRev > 0 || ds.months.length > 0 || !!ds.updatedAt) backupOk = await mpBackupStats(env, ds);
-        // Pack PI (PI-03 H1 + PI-02 H1): stored entries that are not
-        // valid month objects, duplicate a month, or fail validation
-        // are purged on write — the old final sort crashed on a
-        // single null entry and locked every later PUT out.
-        let purged = 0;
-        const seenM = {};
-        ds.months = ds.months.filter(function (mm) {
-          if (!(mm && typeof mm === 'object' && typeof mm.month === 'string' && MP_MONTH_RE.test(mm.month))) { purged++; return false; }
-          if (seenM[mm.month]) { purged++; return false; }
-          seenM[mm.month] = 1;
-          // Pack PI2 (PI-verify L2): only STRUCTURAL garbage is
-          // purged. A month that merely fails today's validator
-          // stays stored — the serve path hides it and counts it in
-          // `skipped` — so a future validator tightening can never
-          // silently delete cited history on the next write.
-          return true;
-        });
-        const ix = ds.months.findIndex(function (mm) { return mm.month === d.month; });
-        // Pack PI2 (PI-verify L1): the backup override is its OWN
-        // parameter (?force=1) — ?confirm=1 is only the jump gate's.
-        if (ix >= 0 && !backupOk && url.searchParams.get('force') !== '1') return json({ ok: false, error: 'backup_failed', rev: curRev }, 409, origin);
-        // Pack PI (PI-02 M4): sources are stored trimmed.
-        for (const b of MP_BLOCK_NAMES) if (d[b] && typeof d[b].source === 'string') d[b].source = d[b].source.trim();
-        // Pack PI2 (PI-verify M2): sourceUrl is stored in its parsed
-        // href form, so the value a future renderer puts into an href
-        // is the canonical one the validator actually checked.
-        for (const b of MP_BLOCK_NAMES) if (d[b] && typeof d[b].sourceUrl === 'string') { try { d[b].sourceUrl = new URL(d[b].sourceUrl).href; } catch (e) {} }
-        // Pack I (MP-01 M2): block-level merge by default — a partial
-        // PUT (one board's block) no longer deletes the month's other
-        // blocks. ?replace=1 restores full replacement and the answer
-        // names the blocks it dropped.
+        const confirm = msSession && url.searchParams.get('confirm') === '1'; // Pack R3-W1 (R3-W-06): a SERVICE caller's confirm=1 is ignored, so its jump PUT still gets 409 confirm_jump
         const replace = url.searchParams.get('replace') === '1';
         const written = MP_BLOCK_NAMES.filter(function (b) { return d[b] !== undefined; });
-        let dropped = [], merged = false, droppedFields = [];
-        const prevStoredJson = ix >= 0 ? JSON.stringify(ds.months[ix]) : null;
-        if (ix >= 0) {
-          if (replace) {
-            dropped = MP_BLOCK_NAMES.filter(function (b) { return ds.months[ix][b] !== undefined && d[b] === undefined; });
-            ds.months[ix] = d;
-          } else {
-            const mrg = Object.assign({}, ds.months[ix]);
-            for (const b of written) {
-              // Pack PI (PI-03 M5): in-block loss is reported, not silent.
-              const old = ds.months[ix][b] || {};
-              for (const f of Object.keys(old)) if (d[b][f] === undefined && f !== 'source' && f !== 'sourceDate' && f !== 'types') droppedFields.push(b + '.' + f);
-              if (old.types && !d[b].types) droppedFields.push(b + '.types');
-              if (old.types && d[b].types) for (const t of Object.keys(old.types)) if (d[b].types[t] === undefined) droppedFields.push(b + '.types.' + t);
-              mrg[b] = d[b];
-            }
-            ds.months[ix] = mrg; merged = true;
+        let msBaseMonthJson; // attempt-0 stored entry for d.month (post-purge): JSON string, or null when the month was absent
+        let msLastWrite = null; // { ds, backupOk, purged, merged, dropped, droppedFields, ixPre, prevStoredJson, monthJson } as last written by THIS request
+        let msDone = null;
+        for (let msAttempt = 0; msAttempt < 3 && !msDone; msAttempt++) {
+          if (msAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+          // Pack I (MP-01 C1): a failed read must never become an
+          // overwrite — refuse the write, dataset untouched.
+          let ds = null;
+          try { ds = await mpReadStats(env); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+          const curRev = ds.rev || 0;
+          // Pack PI (PI-03 M2): the revision echo is now REQUIRED — a
+          // writer that omits ?rev= no longer gets silent last-write-
+          // wins. Parsed strictly (PI-03 M1): Number('') is 0 and
+          // Number('0x1') is 1, so only plain digits are accepted.
+          if (revQ === null) return json({ ok: false, error: 'rev_required', rev: curRev }, 428, origin);
+          if (!/^\d+$/.test(revQ)) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin);
+          if (Number(revQ) !== curRev) {
+            if (msAttempt === 0) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin);
+            // Retry after a clobbered write: apply the RE-BASE RULE.
+            const fEntry = ds.months.filter(function (mm) { return mm && mm.month === d.month; })[0];
+            const fJson = fEntry ? JSON.stringify(fEntry) : null;
+            if (msLastWrite && curRev === msLastWrite.ds.rev && fJson === msLastWrite.monthJson) { msDone = msLastWrite; break; } // our own write landed intact after all
+            if (fJson !== msBaseMonthJson && !(msLastWrite && fJson === msLastWrite.monthJson)) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin); // the caller's month was concurrently modified
+            // Month untouched: fall through and re-base to curRev;
+            // the jump gate below runs against this fresh dataset.
           }
-        } else ds.months.push(d);
-        ds.months.sort(function (a, b) { return String(b.month).localeCompare(String(a.month)); });
-        ds.rev = curRev + 1;
-        ds.version = ds.version || 1; // Pack I (MP-01 M1): never hard-reset the schema version
-        ds.updatedAt = new Date().toISOString();
-        // Pack PI (PI-03 L5): a failed write says so (and whether the
-        // backup exists) instead of surfacing as a generic 500.
-        try { await env.LEADS.put('market:stats', JSON.stringify(ds)); }
-        catch (e) { return json({ ok: false, error: 'write_failed', backup: backupOk }, 500, origin); }
+          // Pack I (MP-01 H2) + Pack PI (PI-03 M4 / PI-02 M3): the jump
+          // gate compares each block against the latest earlier month
+          // THAT CARRIES THE BLOCK, covers type prices and the other
+          // headline fields, and shares the 409 with the Pct
+          // plausibility gate.
+          if (!confirm) {
+            const jumps = mpJumpDetails(ds, d).concat(mpPctGate(d));
+            if (jumps.length) return json({ ok: false, error: 'confirm_jump', details: jumps }, 409, origin);
+          }
+          // Pack PI (PI-03 M3): the pre-write backup reports its own
+          // success; overwriting an existing month with no backup and
+          // no explicit confirm fails closed instead of silently
+          // losing the only rollback copy.
+          let backupOk = true;
+          if (curRev > 0 || ds.months.length > 0 || !!ds.updatedAt) backupOk = await mpBackupStats(env, ds);
+          // Pack PI (PI-03 H1 + PI-02 H1): stored entries that are not
+          // valid month objects, duplicate a month, or fail validation
+          // are purged on write — the old final sort crashed on a
+          // single null entry and locked every later PUT out.
+          let purged = 0;
+          const seenM = {};
+          ds.months = ds.months.filter(function (mm) {
+            if (!(mm && typeof mm === 'object' && typeof mm.month === 'string' && MP_MONTH_RE.test(mm.month))) { purged++; return false; }
+            if (seenM[mm.month]) { purged++; return false; }
+            seenM[mm.month] = 1;
+            // Pack PI2 (PI-verify L2): only STRUCTURAL garbage is
+            // purged. A month that merely fails today's validator
+            // stays stored — the serve path hides it and counts it in
+            // `skipped` — so a future validator tightening can never
+            // silently delete cited history on the next write.
+            return true;
+          });
+          const ix = ds.months.findIndex(function (mm) { return mm.month === d.month; });
+          if (msAttempt === 0) msBaseMonthJson = ix >= 0 ? JSON.stringify(ds.months[ix]) : null; // Pack R3-W1b: re-base baseline, captured pre-merge
+          // Pack PI2 (PI-verify L1): the backup override is its OWN
+          // parameter (?force=1) — ?confirm=1 is only the jump gate's.
+          if (ix >= 0 && !backupOk && url.searchParams.get('force') !== '1') return json({ ok: false, error: 'backup_failed', rev: curRev }, 409, origin);
+          // Pack PI (PI-02 M4): sources are stored trimmed.
+          for (const b of MP_BLOCK_NAMES) if (d[b] && typeof d[b].source === 'string') d[b].source = d[b].source.trim();
+          // Pack PI2 (PI-verify M2): sourceUrl is stored in its parsed
+          // href form, so the value a future renderer puts into an href
+          // is the canonical one the validator actually checked.
+          for (const b of MP_BLOCK_NAMES) if (d[b] && typeof d[b].sourceUrl === 'string') { try { d[b].sourceUrl = new URL(d[b].sourceUrl).href; } catch (e) {} }
+          // Pack I (MP-01 M2): block-level merge by default — a partial
+          // PUT (one board's block) no longer deletes the month's other
+          // blocks. ?replace=1 restores full replacement and the answer
+          // names the blocks it dropped.
+          let dropped = [], merged = false, droppedFields = [];
+          const prevStoredJson = ix >= 0 ? JSON.stringify(ds.months[ix]) : null;
+          if (ix >= 0) {
+            if (replace) {
+              dropped = MP_BLOCK_NAMES.filter(function (b) { return ds.months[ix][b] !== undefined && d[b] === undefined; });
+              ds.months[ix] = d;
+            } else {
+              const mrg = Object.assign({}, ds.months[ix]);
+              for (const b of written) {
+                // Pack PI (PI-03 M5): in-block loss is reported, not silent.
+                const old = ds.months[ix][b] || {};
+                for (const f of Object.keys(old)) if (d[b][f] === undefined && f !== 'source' && f !== 'sourceDate' && f !== 'types') droppedFields.push(b + '.' + f);
+                if (old.types && !d[b].types) droppedFields.push(b + '.types');
+                if (old.types && d[b].types) for (const t of Object.keys(old.types)) if (d[b].types[t] === undefined) droppedFields.push(b + '.types.' + t);
+                mrg[b] = d[b];
+              }
+              ds.months[ix] = mrg; merged = true;
+            }
+          } else ds.months.push(d);
+          ds.months.sort(function (a, b) { return String(b.month).localeCompare(String(a.month)); });
+          ds.rev = curRev + 1;
+          ds.version = ds.version || 1; // Pack I (MP-01 M1): never hard-reset the schema version
+          ds.updatedAt = new Date().toISOString();
+          // Pack PI (PI-03 L5): a failed write says so (and whether the
+          // backup exists) instead of surfacing as a generic 500.
+          try { await env.LEADS.put('market:stats', JSON.stringify(ds)); }
+          catch (e) { return json({ ok: false, error: 'write_failed', backup: backupOk }, 500, origin); }
+          const wIx = ds.months.findIndex(function (mm) { return mm.month === d.month; });
+          msLastWrite = { ds: ds, backupOk: backupOk, purged: purged, merged: merged, dropped: dropped, droppedFields: droppedFields, ixPre: ix, prevStoredJson: prevStoredJson, monthJson: JSON.stringify(ds.months[wIx]) };
+          // Pack R3-W1b: write-verify — after a propagation pause the
+          // stored dataset must carry THIS attempt's rev and this
+          // request's month entry exactly as written; anything else
+          // means a concurrent put clobbered (or shadowed) ours.
+          await wsafRmwPause(400);
+          let vds = null;
+          try { vds = await mpReadStats(env); } catch (e) { vds = null; }
+          if (vds && (vds.rev || 0) === ds.rev) {
+            const vEntry = vds.months.filter(function (mm) { return mm && mm.month === d.month; })[0];
+            if (vEntry && JSON.stringify(vEntry) === msLastWrite.monthJson) msDone = msLastWrite;
+          }
+        }
+        if (!msDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        const ds = msDone.ds;
         // Pack PI (PI-03 M7): the automatic market brief fires only
         // when the written month is the dataset's latest AND its
         // content actually changed, and it receives the written
         // dataset instead of re-reading KV (a stale cross-location
         // read could brief from the pre-write document).
         const ixNow = ds.months.findIndex(function (mm) { return mm.month === d.month; });
-        const monthChanged = ix < 0 || JSON.stringify(ds.months[ixNow]) !== prevStoredJson;
+        const monthChanged = msDone.ixPre < 0 || JSON.stringify(ds.months[ixNow]) !== msDone.prevStoredJson;
         if (ds.months[0] && ds.months[0].month === d.month && monthChanged) {
           try { ctx.waitUntil(brainMarketBrief(env, { auto: true, ds: ds, month: d.month })); } catch (e) {}
         }
-        return json({ ok: true, month: d.month, months: ds.months.length, rev: ds.rev, merged: merged, dropped: dropped, written: written, droppedFields: droppedFields, purged: purged, backup: backupOk }, 200, origin);
+        return json({ ok: true, month: d.month, months: ds.months.length, rev: ds.rev, merged: msDone.merged, dropped: msDone.dropped, written: written, droppedFields: msDone.droppedFields, purged: msDone.purged, backup: msDone.backupOk }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'marketstats', msLock); }
       }
       // Pack I (MP-01 L5): remove a wrongly entered month. Same auth,
       // same revision guard and the same pre-write backup as the PUT —
@@ -35959,31 +36187,83 @@ async function handleRequest(request, env, ctx) {
         if (!(await authed(request, env))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const month = url.searchParams.get('month') || '';
         if (!MP_MONTH_RE.test(month)) return json({ ok: false, error: 'validation', details: ['month must be YYYY-MM'] }, 400, origin);
-        let ds = null;
-        try { ds = await mpReadStats(env); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
-        const curRev = ds.rev || 0;
-        // Pack PI (PI-03 M2/M1): the same required, strictly-parsed
-        // revision contract as the PUT.
+        /* Pack R3-W1 (R3-W-01): same 'marketstats' guard lock as the
+           PUT — acquired BEFORE the dataset read, released in the
+           finally at the end of this handler. */
+        const msDelLock = await wsafGuardAcquire(env, 'marketstats', 15);
+        if (!msDelLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        /* Pack R3-W1b (market-stats): the same bounded
+           optimistic-concurrency loop as the PUT (max 3 attempts).
+           Attempt 0 is the original strict contract (?rev missing
+           -> 428 rev_required; not plain digits or != curRev -> 409
+           conflict; month absent -> 404 not_found). On a retry whose
+           fresh curRev no longer equals the caller's ?rev, the rev
+           is re-based to the fresh rev ONLY IF the stored entries
+           for the target month are byte-equal to the attempt-0
+           baseline (the concurrent change did not touch the month
+           being deleted); a changed entry set -> 409 conflict. If
+           the month is already absent on a retry AND the fresh rev
+           equals the rev this request's own last write produced,
+           the delete landed intact and the loop ends in success
+           with that write's payload; absent at any other rev means
+           someone else removed it -> 409 conflict. After each put
+           the write is verified (~400 ms pause): the stored dataset
+           must carry this attempt's rev and no entry for the month.
+           Exhausting the attempts -> 409 in_flight. */
         const revQ = url.searchParams.get('rev');
-        if (revQ === null) return json({ ok: false, error: 'rev_required', rev: curRev }, 428, origin);
-        if (!/^\d+$/.test(revQ) || Number(revQ) !== curRev) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin);
-        const matches = ds.months.filter(function (mm) { return mm && mm.month === month; }).length;
-        if (!matches) return json({ ok: false, error: 'not_found', month: month }, 404, origin);
-        // Pack PI (PI-03 M3): a delete whose backup failed fails
-        // closed unless explicitly confirmed — the backup is the
-        // only rollback for the removed month.
-        let backupOk = true;
-        if (curRev > 0 || ds.months.length > 0 || !!ds.updatedAt) backupOk = await mpBackupStats(env, ds);
-        if (!backupOk && url.searchParams.get('force') !== '1') return json({ ok: false, error: 'backup_failed', rev: curRev }, 409, origin);
-        // Pack PI (PI-03 M6): every entry for the month goes
-        // (duplicates included; the old findIndex removed only one).
-        ds.months = ds.months.filter(function (mm) { return !(mm && mm.month === month); });
-        ds.rev = curRev + 1;
-        ds.version = ds.version || 1;
-        ds.updatedAt = new Date().toISOString();
-        try { await env.LEADS.put('market:stats', JSON.stringify(ds)); }
-        catch (e) { return json({ ok: false, error: 'write_failed', backup: backupOk }, 500, origin); }
-        return json({ ok: true, month: month, months: ds.months.length, rev: ds.rev, removed: matches, backup: backupOk, warning: 'derived content (auto briefs, cached pages) may still reference this month' }, 200, origin);
+        let msDelBaseJson; // attempt-0 stored entries for `month`, as a JSON string
+        let msDelLast = null; // { ds, backupOk, matches } as last written by THIS request
+        let msDelDone = null;
+        for (let msDelAttempt = 0; msDelAttempt < 3 && !msDelDone; msDelAttempt++) {
+          if (msDelAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+          let ds = null;
+          try { ds = await mpReadStats(env); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+          const curRev = ds.rev || 0;
+          // Pack PI (PI-03 M2/M1): the same required, strictly-parsed
+          // revision contract as the PUT.
+          if (revQ === null) return json({ ok: false, error: 'rev_required', rev: curRev }, 428, origin);
+          if (!/^\d+$/.test(revQ)) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin);
+          const entriesJson = JSON.stringify(ds.months.filter(function (mm) { return mm && mm.month === month; }));
+          if (msDelAttempt === 0) msDelBaseJson = entriesJson;
+          if (Number(revQ) !== curRev) {
+            if (msDelAttempt === 0) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin);
+            // Retry after a clobbered write: apply the re-base rule.
+            const stillThere = ds.months.some(function (mm) { return mm && mm.month === month; });
+            if (!stillThere && msDelLast && curRev === msDelLast.ds.rev) { msDelDone = msDelLast; break; } // our own delete landed intact after all
+            if (!stillThere) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin); // the month was removed by a concurrent writer
+            if (entriesJson !== msDelBaseJson) return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin); // the target month was concurrently modified
+            // Month untouched: fall through and re-base to curRev.
+          }
+          const matches = ds.months.filter(function (mm) { return mm && mm.month === month; }).length;
+          if (!matches) {
+            if (msDelAttempt === 0) return json({ ok: false, error: 'not_found', month: month }, 404, origin);
+            return json({ ok: false, error: 'conflict', rev: curRev }, 409, origin); // rev matched yet the month vanished: not a state this request can claim
+          }
+          // Pack PI (PI-03 M3): a delete whose backup failed fails
+          // closed unless explicitly confirmed — the backup is the
+          // only rollback for the removed month.
+          let backupOk = true;
+          if (curRev > 0 || ds.months.length > 0 || !!ds.updatedAt) backupOk = await mpBackupStats(env, ds);
+          if (!backupOk && url.searchParams.get('force') !== '1') return json({ ok: false, error: 'backup_failed', rev: curRev }, 409, origin);
+          // Pack PI (PI-03 M6): every entry for the month goes
+          // (duplicates included; the old findIndex removed only one).
+          ds.months = ds.months.filter(function (mm) { return !(mm && mm.month === month); });
+          ds.rev = curRev + 1;
+          ds.version = ds.version || 1;
+          ds.updatedAt = new Date().toISOString();
+          try { await env.LEADS.put('market:stats', JSON.stringify(ds)); }
+          catch (e) { return json({ ok: false, error: 'write_failed', backup: backupOk }, 500, origin); }
+          msDelLast = { ds: ds, backupOk: backupOk, matches: matches };
+          // Pack R3-W1b: write-verify (see the loop header above).
+          await wsafRmwPause(400);
+          let vds = null;
+          try { vds = await mpReadStats(env); } catch (e) { vds = null; }
+          if (vds && (vds.rev || 0) === ds.rev && !vds.months.some(function (mm) { return mm && mm.month === month; })) msDelDone = msDelLast;
+        }
+        if (!msDelDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        return json({ ok: true, month: month, months: msDelDone.ds.months.length, rev: msDelDone.ds.rev, removed: msDelDone.matches, backup: msDelDone.backupOk, warning: 'derived content (auto briefs, cached pages) may still reference this month' }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'marketstats', msDelLock); }
       }
       // ---- market radar on/off switch (portal toggle; the daily scan checks this first) ----
       if (path === '/api/radar-settings' && request.method === 'GET') {
