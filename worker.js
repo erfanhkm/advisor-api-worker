@@ -19799,7 +19799,7 @@ async function tutorLoadMistakes(env, ne) {
   try { const m = await acadKvGet(env, 'acmistakes:' + ne, { type: 'json' }); if (m && Array.isArray(m.items)) { if ((m.totalEver || 0) < m.items.length) m.totalEver = m.items.length; return m; } } catch (e) {}
   return { items: [], totalEver: 0, resolvedEver: 0 };
 }
-async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs, deferMistakeWrite) {
+async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs) {
   // Grades against the BANK KEY and writes the outcome with the quiz
   // engine's EXACT semantics (academy-platform/src/engine.js):
   // wrong → recordMistake (an open item resets to stage 0 / due
@@ -19811,13 +19811,12 @@ async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs, deferMistakeWrite
   // grader — this function is the only grading path.
   const correct = chosen === q.correct;
   const mk = await tutorLoadMistakes(env, ne);
-  let pendingMk = null; // R5-W2-02: when deferMistakeWrite is set, the mutated mistake doc is RETURNED (grade._pendingMk) instead of written, so the caller can persist it only after its next bank fetch succeeds; a 503 retry then re-grades cleanly (no double streak/reviews increment).
   let resolvedNow = false;
   if (!correct) {
     const ex = mk.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
     if (ex) { ex.stage = 0; ex.streak = 0; ex.chosen = chosen; ex.at = nowMs; ex.dueAt = nowMs + TUTOR_DAY_MS; ex.reviews = (ex.reviews || 0) + 1; }
     else { mk.items.push({ qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, trap: q.trap || null, chosen: chosen, at: nowMs, stage: 0, dueAt: nowMs + TUTOR_SPACING_DAYS[0] * TUTOR_DAY_MS, streak: 0, resolved: false, resolvedAt: null, reviews: 0 }); mk.totalEver = (mk.totalEver || 0) + 1; }
-    if (deferMistakeWrite) pendingMk = mk; else try { await acadKvPut(env, 'acmistakes:' + ne, JSON.stringify(mk)); } catch (e) {}
+    try { await acadKvPut(env, 'acmistakes:' + ne, JSON.stringify(mk)); } catch (e) {}
   } else {
     const ex = mk.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
     if (ex) {
@@ -19825,10 +19824,10 @@ async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs, deferMistakeWrite
       ex.streak = (ex.streak || 0) + 1;
       if (ex.streak >= 2) { ex.resolved = true; ex.resolvedAt = nowMs; mk.resolvedEver = (mk.resolvedEver || 0) + 1; resolvedNow = true; }
       else { ex.stage = Math.min((ex.stage || 0) + 1, TUTOR_SPACING_DAYS.length - 1); ex.dueAt = nowMs + TUTOR_SPACING_DAYS[ex.stage] * TUTOR_DAY_MS; }
-      if (deferMistakeWrite) pendingMk = mk; else try { await acadKvPut(env, 'acmistakes:' + ne, JSON.stringify(mk)); } catch (e) {}
+      try { await acadKvPut(env, 'acmistakes:' + ne, JSON.stringify(mk)); } catch (e) {}
     }
   }
-  return { correct: correct, correctKey: q.correct, explain: q.explain || '', resolvedNow: resolvedNow, _pendingMk: pendingMk, options: (q.options || []).map(function (o) { return { key: o.key, text: o.text, why: o.why || '', isCorrect: o.key === q.correct }; }) };
+  return { correct: correct, correctKey: q.correct, explain: q.explain || '', resolvedNow: resolvedNow, options: (q.options || []).map(function (o) { return { key: o.key, text: o.text, why: o.why || '', isCorrect: o.key === q.correct }; }) };
 }
 function tutorFeedbackText(lang, grade, q) {
   if (grade.correct) return (lang === 'fa' ? 'درست است. ' : 'Correct. ') + grade.explain;
@@ -29091,139 +29090,8 @@ async function handleRequest(request, env, ctx) {
         // serial 409 survives only for attempts that never existed).
         const rkey = 'acfinish:' + g.ne + ':' + attemptId;
         const r3Done = function (rec) { return (rec && rec.state === 'done' && rec.result && typeof rec.result === 'object') ? rec : null; };
-        // Pack R5-W2-01 (R4-W2-01): REPAIR path for a done record with
-        // final === false. Such a record means a previous winner wrote
-        // the result, then its counter block threw mid-way (500) — the
-        // counters may be wholly or partly unapplied and every old
-        // retry served the stored record, losing them forever. A later
-        // finish call must REPAIR: apply the counter block exactly once
-        // (alreadyCounted history guard is the ultimate backstop), then
-        // write the final record. Repair first SETTLES (polls until the
-        // record is ~2 s old or turns final — a still-live winner is
-        // never raced), then elects ONE repairer via the same
-        // settle-and-observe claim pattern as the winner election (a
-        // repair token written onto the record, confirmed on a fresh
-        // read + poll); losers join the loser poll for the final
-        // result. If the counter block throws AGAIN, the error
-        // propagates (500) and the record stays final === false, so a
-        // later call can repair again — final is never written before
-        // the counters land.
-        const r5ApplyCounters = async function (stored, repToken) {
-          const nowR = Date.now();
-          const attLive = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
-          const haveAtt = !!(attLive && Array.isArray(attLive.servedIds));
-          const lessonIdR = stored.lessonId || (haveAtt ? attLive.lessonId : null);
-          const servedR = Array.isArray(stored.servedIds) ? stored.servedIds : (haveAtt ? attLive.servedIds : []);
-          const answersR = stored.answers || (haveAtt ? (attLive.answers || {}) : {});
-          // Mistake harvest work list, re-derived under the winner's
-          // rules. Live attempt present: unanswered always harvest,
-          // wrong answers harvest only for mocks (attLive.mock).
-          // Attempt gone (its delete is the LAST counter step, so the
-          // counters almost certainly landed and alreadyCounted below
-          // will skip): unanswered still always harvest from the
-          // stored feedback; a wrong answer is harvested ONLY when no
-          // open mistake item exists for it yet — lesson wrongs were
-          // already harvested at answer time (an open item exists, so
-          // they are skipped, never reset twice), while mock wrongs
-          // were never harvested anywhere else (no item, so they are
-          // harvested here). Documented fallback for the no-attempt
-          // case in BUILD-REPORT (R5).
-          const wrongQs = [];
-          if (haveAtt) {
-            for (const qid of attLive.servedIds) {
-              const qq = await tutorBankQuestion(env, attLive.lang || 'en', qid);
-              if (!qq) continue;
-              const chosen = attLive.answers && attLive.answers[qid] !== undefined ? attLive.answers[qid] : null;
-              if (chosen === null) wrongQs.push({ qq: qq, chosen: null, cond: false });
-              else if (chosen !== qq.correct && attLive.mock) wrongQs.push({ qq: qq, chosen: chosen, cond: false });
-            }
-          } else if (Array.isArray(stored.feedback)) {
-            for (const fb of stored.feedback) {
-              if (!fb || !fb.qid) continue;
-              const isUn = fb.chosen === null || fb.chosen === undefined;
-              if (!isUn && fb.correct !== false) continue;
-              const qq = await tutorBankQuestion(env, 'en', fb.qid);
-              if (!qq) continue;
-              wrongQs.push({ qq: qq, chosen: isUn ? null : fb.chosen, cond: !isUn });
-            }
-          }
-          const arecKeyR = 'acattempt:' + g.ne + ':' + lessonIdR;
-          let arecR = await acadKvGet(env, arecKeyR, { type: 'json' }).catch(() => null);
-          if (!arecR || !Array.isArray(arecR.history)) arecR = { lessonId: lessonIdR, count: 0, best: null, last: null, history: [] };
-          const alreadyCountedR = arecR.history.some(function (h) { return h && h.attemptId === attemptId; });
-          let progR = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
-          if (!progR || typeof progR !== 'object') progR = { lessons: {} };
-          if (!progR.lessons) progR.lessons = {};
-          const lpPreR = progR.lessons[lessonIdR] || null;
-          const progAppliedR = !!(lpPreR && lpPreR.lastAttemptId === attemptId);
-          if (!alreadyCountedR) {
-            if (wrongQs.length) {
-              const mkR = await tutorLoadMistakes(env, g.ne);
-              let touchedR = false;
-              for (const w of wrongQs) {
-                if (w.cond && mkR.items.some(function (i) { return i && i.qid === w.qq.id && !i.resolved; })) continue;
-                acadQuizMistakeWrite(mkR, w.qq, w.chosen, nowR); touchedR = true;
-              }
-              if (touchedR) await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mkR));
-            }
-            arecR.history.push({ attemptId: attemptId, at: nowR, servedIds: servedR, answers: answersR, score: stored.score, total: stored.total, correctCount: stored.correctCount, route: stored.route, timing: stored.timing || null });
-            arecR.count = (arecR.count || 0) + 1;
-            arecR.best = arecR.best == null ? stored.score : Math.max(arecR.best, stored.score);
-            arecR.last = stored.score;
-            await acadKvPut(env, arecKeyR, JSON.stringify(arecR));
-          }
-          if (!progAppliedR) {
-            const lpR = progR.lessons[lessonIdR] || { status: 'not_started', bestScore: null, mastery: 0, attempts: 0, completedAt: null };
-            lpR.attempts = (lpR.attempts || 0) + 1;
-            lpR.bestScore = lpR.bestScore == null ? stored.score : Math.max(lpR.bestScore, stored.score);
-            lpR.mastery = lpR.bestScore;
-            if (stored.score >= 70 && !lpR.completedAt) lpR.completedAt = nowR;
-            lpR.status = lpR.mastery >= 80 ? 'mastered' : (lpR.completedAt ? 'completed' : 'in_progress');
-            lpR.lastAttemptId = attemptId;
-            progR.lessons[lessonIdR] = lpR;
-            await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(progR));
-          }
-          if (haveAtt) await acadRawDelete(env, akey);
-          const readyR = await acadSnapshotAppend(env, g.ne).catch(function () { return null; });
-          const finalResultR = Object.assign({}, stored, { readiness: readyR ? { score: readyR.score, components: readyR.components, history: readyR.history, gate: readyR.gate } : null });
-          try { await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: repToken, at: Date.now(), final: true, result: finalResultR }), 86400); } catch (e) {}
-          return finalResultR;
-        };
-        const r5RepairFinish = async function (rec0) {
-          let rec = rec0;
-          const settleUntil = (rec && typeof rec.at === 'number' ? rec.at : Date.now()) + 2000;
-          while (Date.now() < settleUntil) {
-            const cur = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-            if (r3Done(cur) && cur.final) return cur.result;
-            if (r3Done(cur)) rec = cur;
-            await new Promise(function (res) { setTimeout(res, 100); });
-          }
-          const repToken = 'rep-' + Date.now().toString(36) + '-' + randHex(8);
-          const repAt = Date.now();
-          await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: rec.token || null, at: rec.at || repAt, final: false, result: rec.result, repairToken: repToken, repairAt: repAt }), 86400);
-          let iAmRepairer = false;
-          for (let ci = 0; ci < 20 && !iAmRepairer; ci++) {
-            await new Promise(function (res) { setTimeout(res, ci === 0 ? 250 : 150); });
-            const confirm = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-            if (r3Done(confirm) && confirm.final) return confirm.result;
-            if (confirm && confirm.repairToken) {
-              if (confirm.repairToken === repToken) iAmRepairer = true;
-              else if (typeof confirm.repairAt === 'number' && confirm.repairAt > repAt) break;
-            }
-          }
-          if (!iAmRepairer) {
-            let lastDone = null;
-            for (let pi = 0; pi < 60; pi++) {
-              await new Promise(function (res) { setTimeout(res, 100); });
-              const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-              if (r3Done(pr)) { if (pr.final) return pr.result; lastDone = pr; }
-            }
-            return lastDone ? lastDone.result : null;
-          }
-          return await r5ApplyCounters(rec.result, repToken);
-        };
         let fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-        if (r3Done(fres)) { if (fres.final) return json(fres.result, 200, origin); const repResA = await r5RepairFinish(fres); if (repResA) return json(repResA, 200, origin); return json({ ok: false, error: 'finish_in_progress' }, 409, origin); }
+        if (r3Done(fres)) return json(fres.result, 200, origin);
         const att = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
         if (!att || !Array.isArray(att.servedIds)) {
           // Pack R4-LIVE-02: a concurrent winner may have consumed the
@@ -29284,7 +29152,7 @@ async function handleRequest(request, env, ctx) {
         // the stale read lets several racers all believe no claim
         // exists and overwrite each other's claims.
         fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
-        if (r3Done(fres)) { if (fres.final) return json(fres.result, 200, origin); const repResB = await r5RepairFinish(fres); if (repResB) return json(repResB, 200, origin); return json({ ok: false, error: 'finish_in_progress' }, 409, origin); }
+        if (r3Done(fres)) return json(fres.result, 200, origin);
         const freshForeignClaim = fres && fres.state === 'claimed' && fres.token && fres.token !== myToken && typeof fres.at === 'number' && (Date.now() - fres.at) < 120000;
         if (!freshForeignClaim) {
           const myClaimAt = Date.now();
@@ -29355,7 +29223,6 @@ async function handleRequest(request, env, ctx) {
           lp.mastery = lp.bestScore;
           if (score >= 70 && !lp.completedAt) lp.completedAt = nowF;
           lp.status = lp.mastery >= 80 ? 'mastered' : (lp.completedAt ? 'completed' : 'in_progress');
-          lp.lastAttemptId = attemptId; // R5-W2-01: progress-applied marker, written atomically in this same put — the finish REPAIR path applies the progress increment iff this marker is not this attemptId (the arec history guard alone cannot tell a progress-put throw from a delete throw).
           prog.lessons[att.lessonId] = lp;
           await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(prog));
         }
@@ -29536,11 +29403,11 @@ async function handleRequest(request, env, ctx) {
         const quiz = { target: target, asked: 0, score: 0, streak: 0, difficulty: difficulty, served: [], currentQid: null, lang: 'en', uiLang: lang, startedAt: new Date().toISOString() };
         const first = tutorQuizPick(tiersObj, g.ne, quiz);
         if (!first) return json({ ok: false, error: 'no_questions' }, 404, origin);
-        const q = await tutorBankQuestion(env, 'en', first); // R5-W2-02: fetch BEFORE persisting — a missing record 503s with NO orphan quiz state stored.
-        if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         quiz.currentQid = first; quiz.served.push(first);
         thread.state.quiz = quiz;
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
+        const q = await tutorBankQuestion(env, 'en', first);
+        if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         return json({ ok: true, question: tutorQuestionPayload(q), progress: { asked: 0, score: 0, target: target } }, 200, origin);
       }
       if (path === '/api/academy/tutor/quiz/answer' && request.method === 'POST') {
@@ -29560,13 +29427,12 @@ async function handleRequest(request, env, ctx) {
         if (!quiz || quiz.currentQid !== qid) return json({ ok: false, error: 'no_active_quiz_question' }, 409, origin);
         const q = await tutorBankQuestion(env, 'en', qid); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
         if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
-        const grade = await tutorGradeBankAnswer(env, g.ne, q, chosen, Date.now(), true); // R5-W2-02: mistake write DEFERRED (grade._pendingMk) until the next-question fetch succeeds — a bank_incomplete 503 leaves no grade side-effect, so the retry re-grades cleanly.
+        const grade = await tutorGradeBankAnswer(env, g.ne, q, chosen, Date.now());
         quiz.asked++;
         if (grade.correct) { quiz.score++; quiz.streak++; if (quiz.streak >= 2) { quiz.difficulty = Math.min(3, quiz.difficulty + 1); quiz.streak = 0; } }
         else { quiz.streak = 0; quiz.difficulty = Math.max(1, quiz.difficulty - 1); }
         const fbText = tutorFeedbackText(quiz.uiLang || quiz.lang || 'en', grade, q);
         if (quiz.asked >= quiz.target) {
-          if (grade._pendingMk) { try { await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(grade._pendingMk)); } catch (e) {} }
           const summary = { asked: quiz.asked, score: quiz.score, target: quiz.target, pct: Math.round(quiz.score / quiz.target * 100) };
           thread.state.quiz = null;
           thread.state.quizSummary = Object.assign({ at: new Date().toISOString() }, summary);
@@ -29579,7 +29445,6 @@ async function handleRequest(request, env, ctx) {
         const tiersObj2 = await tutorQuizTiers(env, 'en', g.ne, snapQ2);
         const nextQid = tiersObj2 ? tutorQuizPick(tiersObj2, g.ne, quiz) : null;
         if (!nextQid) {
-          if (grade._pendingMk) { try { await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(grade._pendingMk)); } catch (e) {} }
           const summary = { asked: quiz.asked, score: quiz.score, target: quiz.target, pct: Math.round(quiz.score / Math.max(1, quiz.asked) * 100), endedEarly: true };
           thread.state.quiz = null;
           thread.state.quizSummary = Object.assign({ at: new Date().toISOString() }, summary);
@@ -29590,10 +29455,9 @@ async function handleRequest(request, env, ctx) {
         quiz.currentQid = nextQid; quiz.served.push(nextQid);
         thread.state.quiz = quiz;
         thread.messages.push({ role: 'assistant', text: fbText, at: new Date().toISOString(), citations: [q.lessonId], kind: 'quiz' });
-        const nq = await tutorBankQuestion(env, 'en', nextQid); // R5-W2-02: fetch BEFORE the thread put — on null, 503 with the stored thread byte-identical (no advance, no feedback message), so a retry works.
-        if (!nq) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
-        if (grade._pendingMk) { try { await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(grade._pendingMk)); } catch (e) {} }
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
+        const nq = await tutorBankQuestion(env, 'en', nextQid);
+        if (!nq) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         return json({ ok: true, correct: grade.correct, correctKey: grade.correctKey, explain: grade.explain, options: grade.options, done: false, next: tutorQuestionPayload(nq), progress: { asked: quiz.asked, score: quiz.score, target: quiz.target } }, 200, origin);
       }
       if (path === '/api/academy/tutor/quiz/stop' && request.method === 'POST') {
@@ -29677,9 +29541,9 @@ async function handleRequest(request, env, ctx) {
           return json({ ok: true, done: true, summary: summary }, 200, origin);
         }
         thread.state.debrief = deb;
-        const item = await tutorDebriefItem(env, thread.state); // R5-W2-02: fetch the idx+1 item BEFORE persisting the advance — on null, 503 with idx unchanged in the stored thread.
-        if (!item) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
+        const item = await tutorDebriefItem(env, thread.state);
+        if (!item) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         return json({ ok: true, done: false, item: item }, 200, origin);
       }
       if (path === '/api/academy/tutor/coach' && request.method === 'GET') {
