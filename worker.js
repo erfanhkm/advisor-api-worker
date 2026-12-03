@@ -4111,7 +4111,35 @@ async function ebConsentGet(env, contact) {
 }
 /* Dual-write target for every existing opt-out capture point (ban,
    CRM DNC, newsletter unsubscribe) plus the new STOP capture in the
-   SMS/WhatsApp ingest. Fail-open: returns the record or null. */
+   SMS/WhatsApp ingest. Fail-open: returns the record or null.
+   U-29 (ADMIN-PORTAL-AUDIT Round 7): write-verify-retry, the house
+   W1b discipline (R4-W1 / R5-W2). The old body was a single
+   read-merge-put: two parallel calls for DIFFERENT channels of one
+   contact each merged onto the same stale read, and the second put
+   silently erased the first call's channel — the bad direction is a
+   lost opt-out (a STOP / unsubscribe / DNC / ban overwritten by a
+   concurrent event writer resurrecting the pre-opt-out record).
+   Now: the mutation (channel, basis, source, linkedKey) is captured
+   once from opts; each attempt re-reads fresh, re-applies this call's
+   channel onto the fresh record (preserving a twin's other
+   channels), puts, pauses ~400 ms, re-reads and verifies THIS call's
+   channel is stored with this call's values (status + basis + the
+   at-stamp minted once for the whole call). Max 3 attempts.
+   Same-channel precedence: 'optout' wins over a CONCURRENT 'ok'. An
+   'ok' write whose entry read predates a stored opt-out (the stored
+   channel's at-stamp is not the one this call observed at entry)
+   aborts on retry and returns the standing record instead of
+   overwriting the opt-out; an 'ok' write that SEQUENTIALLY follows
+   the opt-out it means to clear (admin-unban: the entry read already
+   carries that exact opt-out) is unaffected. An 'optout' write is
+   never blocked by a concurrent 'ok'. Suppression (ebSuppressed) is
+   re-checked per attempt, so a privacy suppression landing mid-race
+   still forces 'optout'. Side-effects: none inside this function
+   (callers emit after it returns, unchanged). Exhaustion returns the
+   freshest record read, or the last record built — fail-open, the
+   exact old return contract (record or null); the residual after 3
+   attempts is a still-possible loss under sustained contention,
+   bounded and documented in ROUND7 BUILD-REPORT. */
 async function ebConsentSet(env, contact, channel, opts) {
   opts = opts || {};
   try {
@@ -4119,26 +4147,48 @@ async function ebConsentSet(env, contact, channel, opts) {
     if (!k) return null;
     const ch = ['email', 'sms', 'whatsapp', 'call'].indexOf(channel) !== -1 ? channel : 'email';
     const nowIso = new Date().toISOString();
-    let rec = null;
-    try { rec = await env.LEADS.get('eb:consent:' + k.key, { type: 'json' }); } catch (e) {}
-    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) rec = { key: k.key, kind: k.kind, channels: {}, source: '', updatedAt: '' };
-    rec.key = k.key; rec.kind = k.kind;
-    if (!rec.channels || typeof rec.channels !== 'object') rec.channels = {};
-    const prev = (rec.channels[ch] && typeof rec.channels[ch] === 'object') ? rec.channels[ch] : {};
-    /* QC F3: a privacy-suppressed contact can never be written back
-       to 'ok' by a re-engagement capture — the opt-out survives. */
-    const suppressedNow = await ebSuppressed(env, contact);
-    rec.channels[ch] = {
-      status: (opts.status === 'optout' || suppressedNow) ? 'optout' : 'ok',
-      basis: String(opts.basis !== undefined ? opts.basis : (prev.basis || '')).slice(0, 60),
-      at: nowIso,
-      expiresAt: (opts.expiresAt !== undefined ? opts.expiresAt : (prev.expiresAt || null))
-    };
-    if (opts.source) rec.source = String(opts.source).slice(0, 80);
-    if (opts.linkedContact) { const lk = ebConsentKeyOf(opts.linkedContact); if (lk && lk.key !== k.key) rec.linkedKey = lk.key; }
-    rec.updatedAt = nowIso;
-    await env.LEADS.put('eb:consent:' + k.key, JSON.stringify(rec));
-    return rec;
+    const kvKey = 'eb:consent:' + k.key;
+    let entryChStatus = undefined, entryChAt = undefined;
+    let lastRec = null, freshest = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await wsafRmwPause(wsafRmwJitter());
+      let rec = null;
+      try { rec = await env.LEADS.get(kvKey, { type: 'json' }); } catch (e) {}
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) rec = { key: k.key, kind: k.kind, channels: {}, source: '', updatedAt: '' };
+      rec.key = k.key; rec.kind = k.kind;
+      if (!rec.channels || typeof rec.channels !== 'object') rec.channels = {};
+      const prev = (rec.channels[ch] && typeof rec.channels[ch] === 'object') ? rec.channels[ch] : {};
+      if (attempt === 0) { entryChStatus = prev.status; entryChAt = prev.at; }
+      /* QC F3: a privacy-suppressed contact can never be written back
+         to 'ok' by a re-engagement capture — the opt-out survives. */
+      const suppressedNow = await ebSuppressed(env, contact);
+      const wantStatus = (opts.status === 'optout' || suppressedNow) ? 'optout' : 'ok';
+      /* U-29 precedence: never let a retry overwrite an opt-out that
+         landed after this call's entry read with an 'ok'. */
+      if (attempt > 0 && wantStatus === 'ok' && prev.status === 'optout' && !(entryChStatus === 'optout' && entryChAt === prev.at)) {
+        return rec;
+      }
+      const mine = {
+        status: wantStatus,
+        basis: String(opts.basis !== undefined ? opts.basis : (prev.basis || '')).slice(0, 60),
+        at: nowIso,
+        expiresAt: (opts.expiresAt !== undefined ? opts.expiresAt : (prev.expiresAt || null))
+      };
+      rec.channels[ch] = mine;
+      if (opts.source) rec.source = String(opts.source).slice(0, 80);
+      if (opts.linkedContact) { const lk = ebConsentKeyOf(opts.linkedContact); if (lk && lk.key !== k.key) rec.linkedKey = lk.key; }
+      rec.updatedAt = nowIso;
+      lastRec = rec;
+      await env.LEADS.put(kvKey, JSON.stringify(rec));
+      await wsafRmwPause(400);
+      let vrec = null;
+      try { vrec = await env.LEADS.get(kvKey, { type: 'json' }); } catch (e) {}
+      if (!vrec || typeof vrec !== 'object' || Array.isArray(vrec)) { freshest = null; continue; }
+      freshest = vrec;
+      const vch = (vrec.channels && typeof vrec.channels === 'object') ? vrec.channels[ch] : null;
+      if (vch && vch.status === mine.status && vch.at === mine.at && vch.basis === mine.basis) return rec;
+    }
+    return freshest || lastRec;
   } catch (e) { return null; }
 }
 /* {allowed, reason}: optout → never allowed; an expired consent entry
