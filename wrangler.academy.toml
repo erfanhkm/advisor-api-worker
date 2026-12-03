@@ -36,7 +36,7 @@ ACADEMY_STORE = "d1"
 # in both postures, so flipping back to "kv" is a safe rollback that
 # orphans nothing. Shipped as "kv" here so a deploy from this file can
 # never silently change the finish store before the schema lands.
-ACAD_FINISH_STORE = "kv"
+ACAD_FINISH_STORE = "d1"
 
 # The business account's ACADEMY namespace, bound under the SAME name
 # the code expects (env.LEADS). Academy data only: academy:* student
