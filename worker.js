@@ -275,6 +275,7 @@ const GEN_BUMP_EXEMPT = [
   // as the migration routes above.
   ['POST', '/api/internal/academy/kv-drain'],
   ['POST', '/api/internal/site/kv-spill'],
+  ['POST', '/api/internal/site/diag-lead'], // Pack R7-A1: machine bridge write into the leads pipeline — exempt like its kv-spill sibling
   ['POST', '/api/internal/site/kv-drain'],
   // Pack Tutor2 (2026-11-11): practice/quiz/debrief/feedback/voice
   // writes land only on tutor:/ac* keys of the caller's own record.
@@ -15757,7 +15758,7 @@ async function catalogSnapRebuild(env) {
 }
 async function listAllKeys(env, prefix, cap) {
   const d1k = await acadListKeys(env, prefix, cap);
-  if (d1k !== null) return d1k;
+  if (d1k !== null && !(typeof prefix === 'string' && prefix.indexOf('acfinish:') === 0)) return d1k; // Pack R7-B1: acfinish: listings MERGE the D1 names with the KV names below (dual-store era)
   const keys = [];
   let cursor;
   do {
@@ -15765,6 +15766,7 @@ async function listAllKeys(env, prefix, cap) {
     for (const k of page.keys) { keys.push(k); if (cap && keys.length >= cap) return keys; }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
+  if (d1k) { const seen = {}; for (const k of keys) seen[k.name] = 1; for (const k of d1k) { if (!seen[k.name]) { keys.push(k); if (cap && keys.length >= cap) break; } } }
   return keys;
 }
 // Completeness-aware variant: `complete` is true only when the listing
@@ -15910,7 +15912,7 @@ async function seedRunUsed(env, runId) { if (!runId) return 0; try { const c = a
 async function seedRunGuard(env, runId, projected) { const used = await seedRunUsed(env, runId); return (used + projected > SEED_PUT_BUDGET) ? { ok: false, used: used } : { ok: true, used: used }; }
 async function seedRunCommit(env, runId, used, puts) { if (!runId) return; try { await acadRawPut(env, 'seedrun:' + runId, JSON.stringify({ puts: used + puts, updatedAt: new Date().toISOString() }), 7 * 86400); } catch (e) {} }
 function scopeIsAcademyPath(path) { return path === '/api/academy' || path.indexOf('/api/academy/') === 0 || path === '/api/admin/academy' || path.indexOf('/api/admin/academy/') === 0 || path === '/api/health'; }
-function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/track') return true; /* PORTAL-ANALYTICS: each deployment counts its OWN traffic into its OWN KV */ if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
+function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/track') return true; /* PORTAL-ANALYTICS: each deployment counts its OWN traffic into its OWN KV */ if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/site/diag-lead') return sc === 'site'; /* Pack R7-A1: site-side receiver only */ if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
 /* Bridge positive cache (per isolate, 60 s): a validated admin token
    is re-asked at most once a minute; logout on the site side therefore
    takes ≤60 s to bite on the academy side. Negatives are NEVER cached
@@ -16639,6 +16641,7 @@ function acadParseKey(key) {
   if (key.indexOf('acmistakes:') === 0) return { fam: 'mistakes', email: key.slice(11) };
   if (key.indexOf('acready:') === 0) return { fam: 'ready', email: key.slice(8) };
   if (key.indexOf('acquiz:') === 0) { rest = key.slice(7); i = rest.indexOf(':'); if (i < 1) return null; return { fam: 'quiz', email: rest.slice(0, i), attempt: rest.slice(i + 1) }; }
+  if (key.indexOf('acfinish:') === 0) { rest = key.slice(9); i = rest.indexOf(':'); if (i < 1) return null; return { fam: 'finish', email: rest.slice(0, i), attempt: rest.slice(i + 1) }; } // Pack R7-B1: finish result records (D1 finish_records, dual-read vs KV)
   if (key.indexOf('acsec:count:') === 0) { rest = key.slice(12); if (rest.charAt(10) !== ':') return null; return { fam: 'acsec_count', day: rest.slice(0, 10), email: rest.slice(11) }; }
   if (key.indexOf('acsec:flag:') === 0) { rest = key.slice(11); if (rest.charAt(10) !== ':') return null; return { fam: 'acsec_flag', day: rest.slice(0, 10), email: rest.slice(11) }; }
   if (key.indexOf('tutor:thread:') === 0) return { fam: 'thread', email: key.slice(13) };
@@ -16756,6 +16759,12 @@ async function acadStoreGet(env, key, opts) {
     const row = await db.prepare('SELECT doc_json, expires_at FROM quiz_sessions WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).first();
     if (row && !acadExpired(row, now)) str = row.doc_json;
     else if (row) expiredStmt = db.prepare('DELETE FROM quiz_sessions WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt);
+  } else if (p.fam === 'finish') {
+    // Pack R7-B1 hardening: schema-not-applied -> ACAD_STORE_MISS (KV fallback), never a throw.
+    let row = null;
+    try { row = await db.prepare('SELECT doc_json, expires_at FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).first(); } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; }
+    if (row && !acadExpired(row, now)) str = row.doc_json;
+    else if (row) expiredStmt = db.prepare('DELETE FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt);
   } else if (p.fam === 'acsec_count' || p.fam === 'acsec_flag') {
     const row = await db.prepare('SELECT * FROM acsec_daily WHERE day = ? AND email = ?').bind(p.day, p.email).first();
     if (row && !acadExpired(row, now)) {
@@ -16963,6 +16972,19 @@ async function acadStorePut(env, key, value, ttlSeconds) {
       .bind(p.email, p.attempt, doc.lessonId || null, doc.lang || null, value, exp).run();
     return true;
   }
+  if (p.fam === 'finish') {
+    // Pack R7-B1: finish writes land in D1 ONLY when the finish gate
+    // flag is flipped (env.ACAD_FINISH_STORE === 'd1', set in
+    // wrangler.academy.toml AFTER the finish_records schema lands —
+    // see packs/ACADEMY-FULL-AUDIT-R7 DEPLOY-SEQUENCE). Gate closed ->
+    // ACAD_STORE_MISS -> the exact pre-R7 KV put. Reads are NOT gated
+    // (acadStoreGet above always checks D1 first), so flipping the
+    // gate back never orphans a D1-written record: rollback is safe.
+    if (String(env.ACAD_FINISH_STORE || '') !== 'd1') return ACAD_STORE_MISS;
+    try { await db.prepare('INSERT INTO finish_records (email, attempt_id, doc_json, expires_at) VALUES (?,?,?,?) ON CONFLICT (email, attempt_id) DO UPDATE SET doc_json = excluded.doc_json, expires_at = excluded.expires_at')
+      .bind(p.email, p.attempt, value, exp).run(); } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; } // Pack R7-B1 hardening: schema-not-applied -> KV fallback
+    return true;
+  }
   if (p.fam === 'acsec_count') {
     await db.prepare('INSERT INTO acsec_daily (day, email, booklet_gets, booklets_json, quiz_serves, video_tokens, count_updated_at, expires_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (day, email) DO UPDATE SET booklet_gets = excluded.booklet_gets, booklets_json = excluded.booklets_json, quiz_serves = excluded.quiz_serves, video_tokens = excluded.video_tokens, count_updated_at = excluded.count_updated_at, expires_at = excluded.expires_at')
       .bind(p.day, p.email, Number(doc.bookletGets) || 0, JSON.stringify(Array.isArray(doc.booklets) ? doc.booklets : []), Number(doc.quizServes) || 0, Number(doc.videoTokens) || 0, doc.updatedAt || null, exp).run();
@@ -16994,14 +17016,40 @@ async function acadStorePut(env, key, value, ttlSeconds) {
     return true;
   }
   if (p.fam === 'gaps') {
+    // Pack R7-B3 (R6-B3 remainder): diff-based writes, the exact
+    // ACADEMY-D1-WRITE-FIX pattern the mistakes/readiness families
+    // already use. The pre-R7 code DELETEed and re-INSERTed the whole
+    // list on every gap event (up to ~600 written rows at the 300
+    // cap, paid by EVERY event). Now: per-idx upsert ONLY for items
+    // whose stored tuple changed, ONE range DELETE for a shrunk tail,
+    // no batch at all when nothing changed. A tutorLogGap append
+    // below the cap therefore costs 1 statement. (At the cap the
+    // caller's slice(-300) shifts every idx, so a capped append still
+    // rewrites positionally — bounded by the cap, never worse than
+    // the old shape, and the common sub-cap path is O(1).) Final table
+    // state matches the old DELETE+INSERT: content columns identical
+    // for any input doc, and expires_at identical too except that an
+    // unchanged row's expiry is refreshed only once it lags the put's
+    // exp by >24 h (Pack R7-Delta Q4) — never earlier than the old
+    // shape would have kept it, never statement-costly on same-day puts.
     const items = Array.isArray(doc.items) ? doc.items : [];
-    const stmts = [db.prepare('DELETE FROM tutor_gap_items WHERE day = ?').bind(p.day)];
+    const exRes = await db.prepare('SELECT idx, q, lang, lesson_id, reason, at, expires_at FROM tutor_gap_items WHERE day = ? ORDER BY idx ASC').bind(p.day).all(); // Pack R7-Delta Q4 (QC N6): expires_at joins the change test below
+    const storedRows = (exRes && exRes.results) || [];
+    const storedByIdx = new Map();
+    for (const r of storedRows) storedByIdx.set(r.idx, r);
+    const stmts = [];
     for (let ix = 0; ix < items.length; ix++) {
       const it = items[ix] || {};
-      stmts.push(db.prepare('INSERT INTO tutor_gap_items (day, idx, q, lang, lesson_id, reason, at, expires_at) VALUES (?,?,?,?,?,?,?,?)')
-        .bind(p.day, ix, (it.q === undefined ? null : it.q), it.lang || null, (it.lessonId === undefined ? null : it.lessonId), it.reason || null, it.at || null, exp));
+      const q = (it.q === undefined ? null : it.q), lang = it.lang || null, lid = (it.lessonId === undefined ? null : it.lessonId), reason = it.reason || null, at = it.at || null;
+      const s = storedByIdx.get(ix);
+      if (s && s.q === q && s.lang === lang && s.lesson_id === lid && s.reason === reason && s.at === at) { if (typeof s.expires_at === 'number' && typeof exp === 'number' && exp - s.expires_at > 86400000) stmts.push(db.prepare('UPDATE tutor_gap_items SET expires_at = ? WHERE day = ? AND idx = ?').bind(exp, p.day, ix)); continue; } // Pack R7-Delta Q4 (QC N6): content unchanged but the stored expiry is materially stale (>24 h behind this put's refreshed exp) — refresh ONLY the expiry, so an unchanged early item cannot expire out from under a live doc; a same-day put stays statement-free for unchanged rows
+      stmts.push(db.prepare('INSERT INTO tutor_gap_items (day, idx, q, lang, lesson_id, reason, at, expires_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (day, idx) DO UPDATE SET q = excluded.q, lang = excluded.lang, lesson_id = excluded.lesson_id, reason = excluded.reason, at = excluded.at, expires_at = excluded.expires_at')
+        .bind(p.day, ix, q, lang, lid, reason, at, exp));
     }
-    await db.batch(stmts);
+    if (storedRows.some(function (r) { return r.idx >= items.length; })) {
+      stmts.push(db.prepare('DELETE FROM tutor_gap_items WHERE day = ? AND idx >= ?').bind(p.day, items.length));
+    }
+    if (stmts.length) await db.batch(stmts);
     return true;
   }
   if (p.fam === 'feedback') {
@@ -17066,6 +17114,7 @@ async function acadStoreDelete(env, key) {
   if (p.fam === 'mistakes') { await db.batch([db.prepare('DELETE FROM mistake_items WHERE email = ?').bind(p.email), db.prepare('DELETE FROM mistakes_rollup WHERE email = ?').bind(p.email)]); return true; }
   if (p.fam === 'ready') { await db.batch([db.prepare('DELETE FROM readiness_snapshots WHERE email = ?').bind(p.email), db.prepare('DELETE FROM readiness WHERE email = ?').bind(p.email)]); return true; }
   if (p.fam === 'quiz') { await db.prepare('DELETE FROM quiz_sessions WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).run(); return true; }
+  if (p.fam === 'finish') { try { await db.prepare('DELETE FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).run(); } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; } return true; } // Pack R7-B1 hardening: schema-not-applied -> KV fallback
   if (p.fam === 'acsec_count') { await db.prepare("UPDATE acsec_daily SET booklet_gets = NULL, booklets_json = NULL, quiz_serves = NULL, video_tokens = NULL, count_updated_at = NULL WHERE day = ? AND email = ?").bind(p.day, p.email).run(); return true; }
   if (p.fam === 'acsec_flag') { await db.prepare("UPDATE acsec_daily SET flag_reasons_json = NULL, flagged_at = NULL WHERE day = ? AND email = ?").bind(p.day, p.email).run(); return true; }
   if (p.fam === 'thread') { await db.prepare('DELETE FROM tutor_threads WHERE email = ?').bind(p.email).run(); return true; }
@@ -17213,7 +17262,7 @@ async function acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResol
 /* ---- raw-site facade: D1 when the switch is on, else the exact KV
    call the site used to make. ttlSeconds mirrors KV expirationTtl. */
 async function acadRawGet(env, key, opts) {
-  if (acadD1(env)) { const r = await acadStoreGet(env, key, opts); if (r !== ACAD_STORE_MISS) return r; }
+  if (acadD1(env)) { const r = await acadStoreGet(env, key, opts); if (r !== ACAD_STORE_MISS) { if (r !== null && r !== undefined) return r; if (!(typeof key === 'string' && key.indexOf('acfinish:') === 0)) return r; /* Pack R7-B1 dual-read: a D1 miss on a finish record falls through to the legacy KV copy (pre-flip records, and records written while the gate was closed) */ } }
   return await env.LEADS.get(key, opts);
 }
 async function acadRawPut(env, key, value, ttlSeconds) {
@@ -17222,6 +17271,7 @@ async function acadRawPut(env, key, value, ttlSeconds) {
   await env.LEADS.put(key, value, o);
 }
 async function acadRawDelete(env, key) {
+  if (typeof key === 'string' && key.indexOf('acfinish:') === 0 && acadD1(env)) { const rF = await acadStoreDelete(env, key); if (rF !== ACAD_STORE_MISS) { await env.LEADS.delete(key); return; } /* Pack R7-B1: a finish record may live in EITHER store (dual-read era) — a delete must clear both */ }
   if (acadD1(env)) { const r = await acadStoreDelete(env, key); if (r !== ACAD_STORE_MISS) return; }
   await env.LEADS.delete(key);
 }
@@ -17263,7 +17313,7 @@ async function acadD1Names(env, db, prefix) {
   const names = [];
   const push = function (arr) { for (const n of arr) if (n.indexOf(prefix) === 0) names.push(n); };
   const all = async function (sql, fmt) { const r = await db.prepare(sql).all(); return ((r && r.results) || []).map(fmt); };
-  const heads = ['academy:', 'stok:', 'acsetpw:', 'acloginlock:', 'acprogress:', 'acattempt:', 'acmistakes:', 'acready:', 'acquiz:', 'acsec:', 'tutor:', 'stripe:evt:', 'audit:', 'seedrun:', 'booklet:'];
+  const heads = ['academy:', 'stok:', 'acsetpw:', 'acloginlock:', 'acprogress:', 'acattempt:', 'acmistakes:', 'acready:', 'acquiz:', 'acfinish:', 'acsec:', 'tutor:', 'stripe:evt:', 'audit:', 'seedrun:', 'booklet:'];
   let inScope = prefix === '';
   if (!inScope) for (const h of heads) { if (prefix.indexOf(h) === 0 || h.indexOf(prefix) === 0) { inScope = true; break; } }
   if (!inScope) return null;
@@ -17282,6 +17332,7 @@ async function acadD1Names(env, db, prefix) {
   if ('acmistakes:'.indexOf(prefix) === 0 || prefix.indexOf('acmistakes:') === 0 || prefix === '') push(await all('SELECT email FROM mistakes_rollup', function (r) { return 'acmistakes:' + r.email; }));
   if ('acready:'.indexOf(prefix) === 0 || prefix.indexOf('acready:') === 0 || prefix === '') push(await all('SELECT email FROM readiness', function (r) { return 'acready:' + r.email; }));
   if ('acquiz:'.indexOf(prefix) === 0 || prefix.indexOf('acquiz:') === 0 || prefix === '') push(await all('SELECT email, attempt_id FROM quiz_sessions WHERE ' + LIVE, function (r) { return 'acquiz:' + r.email + ':' + r.attempt_id; }));
+  if ('acfinish:'.indexOf(prefix) === 0 || prefix.indexOf('acfinish:') === 0 || prefix === '') { try { push(await all('SELECT email, attempt_id FROM finish_records WHERE ' + LIVE, function (r) { return 'acfinish:' + r.email + ':' + r.attempt_id; })); } catch (e) { if (!/no such table: finish_records/.test(String((e && e.message) || e))) throw e; } } // Pack R7-B1 hardening: schema-not-applied -> no D1 names (KV listing still merged by listAllKeys)
   if ('acsec:'.indexOf(prefix) === 0 || prefix.indexOf('acsec:') === 0 || prefix === '') {
     push(await all('SELECT day, email FROM acsec_daily WHERE booklet_gets IS NOT NULL AND ' + LIVE, function (r) { return 'acsec:count:' + r.day + ':' + r.email; }));
     push(await all('SELECT day, email FROM acsec_daily WHERE flag_reasons_json IS NOT NULL AND ' + LIVE, function (r) { return 'acsec:flag:' + r.day + ':' + r.email; }));
@@ -17974,7 +18025,7 @@ async function academyAuditScan(env, pred, cap, limit, budget) {
   // in production even after the TilesInvite fix. Callers may now
   // pass BUDGET, a hard cap on records EXAMINED; the scan stops at
   // whichever bound hits first.
-  const keys = await listAllKeys(env, 'audit:', typeof cap === 'number' ? cap : 10000);
+  const keys = await listAllKeys(env, 'audit:', typeof cap === 'number' ? cap : 10000).catch(() => []); // Pack R7-C2 sweep: an audit list error answers with an empty trail instead of 500ing every caller (admin detail/overview)
   const out = [];
   const max = typeof limit === 'number' && limit > 0 ? limit : Infinity;
   const maxExamined = typeof budget === 'number' && budget > 0 ? budget : Infinity;
@@ -18305,7 +18356,7 @@ async function academyClearEngineKeys(env, ne) {
     if (await acadKvGet(env, p + ne) !== null) keys.push(p + ne);
     await acadKvDelete(env, p + ne);
   }
-  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':')) {
+  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':').catch(() => [])) { // Pack R7-C2 sweep: a list error must not abort the clear cascade halfway (the single-key deletes above already landed) — the caller can re-run the clear; attempt records it could not list are reported by their absence from the returned key list
     keys.push(ak.name);
     await acadKvDelete(env, ak.name);
   }
@@ -18390,6 +18441,40 @@ async function acadIssueSession(env, ne, remember) {
   try { await acadRevokeSessions(env, ne, newKey); } catch (e) {}
   return { token: token, expiresAt: new Date(exp).toISOString(), remember: !!remember };
 }
+/* Pack R7-A1 (R6-A1): diag-lead bridge to the SITE leads pipeline.
+   Diagnostic leads are submitted to the ACADEMY deployment, whose
+   LEADS binding is the ACADEMY KV on the BUSINESS account — but the
+   owner portal's leads pipeline (GET /api/leads) reads the SITE KV
+   on the PERSONAL account, and /api/leads 404s under academy scope,
+   so a lead written to ACADEMY KV is invisible to the owner forever.
+   The academy worker holds NO site-KV binding (cross-account), so
+   the least-bad in-radius bridge is the established cross-deployment
+   pattern: a server-to-server POST to the SITE deployment's internal
+   route /api/internal/site/diag-lead under the shared cfg:internal
+   secret (the session-check / student-delete pattern). Returns true
+   only when the site deployment confirmed the store. On ANY failure
+   the caller falls back to the pre-R7 local ACADEMY-KV write, so a
+   lead is never lost — it is merely back in the invisible store
+   until the bridge recovers (and the fallback is greppable in logs
+   via the diag_lead_bridge_fallback event). */
+async function acadDiagLeadBridge(env, rec) {
+  try {
+    if (scopeOf(env) !== 'academy') return false;
+    const base = env.SITE_API_BASE ? String(env.SITE_API_BASE) : '';
+    if (!base) return false;
+    const icfg = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
+    if (!icfg || !icfg.secret) return false;
+    const r = await fetch(base.replace(/\/+$/, '') + '/api/internal/site/diag-lead', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Internal-Secret': String(icfg.secret), 'User-Agent': 'advisor-academy/diag-lead-bridge' },
+      body: JSON.stringify({ rec: rec }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!r.ok) return false;
+    const j = await r.json().catch(() => null);
+    return !!(j && j.ok === true);
+  } catch (e) { return false; }
+}
 async function acadSessionRecord(env, request) {
   const h = request.headers.get('Authorization') || '';
   const m = h.match(/^Bearer ([0-9a-f]{64})$/);
@@ -18430,6 +18515,25 @@ async function acadRevokeSessions(env, ne, exceptKey) {
 }
 
 // ---- one-time set-password tokens ----
+// Pack R7-Delta Q2 (QC R7-Q2): revoke EVERY live set-password token
+// bound to a student. Block and plain delete must sweep this family
+// too — pre-delta they revoked only stok: sessions, so an unexpired
+// acsetpw: token survived a plain delete and, after the same email
+// re-enrolled, student-set-password (which checked only that SOME
+// account exists) let it overwrite the NEW account's password and
+// mint a session: the exact R6-D1 resurrection through the one
+// unswept credential family. D1 mode retires by email in ONE
+// statement (the acadMintSetPwToken pattern); the KV fallback is the
+// purge loop's scan, factored out. Fail-LOUD by design (callers wrap)
+// — a silently partial revocation would misstate the posture, the
+// same disposition the R7 sweep recorded for acadRevokeSessions.
+async function acadRevokeSetPwTokens(env, ne) {
+  if (await acadSetpwDeleteForEmail(env, ne)) return;
+  for (const k of await listAllKeys(env, 'acsetpw:', 1000)) {
+    const rec = await acadRawGet(env, k.name, { type: 'json' }).catch(() => null);
+    if (rec && normEmail(rec.email || '') === ne) await acadRawDelete(env, k.name);
+  }
+}
 // 'acsetpw:' + sha256(token) → {email, exp}; 48h TTL, single-use.
 // One live token per student: minting a new one retires the old.
 async function acadMintSetPwToken(env, ne) {
@@ -18460,7 +18564,7 @@ async function acadReadinessCompute(env, ne) {
   const lessons = prog && prog.lessons ? Object.values(prog.lessons) : [];
   const mastery = lessons.length ? Math.round(lessons.reduce(function (s, l) { return s + ((l && l.mastery) || 0); }, 0) / lessons.length) : 0;
   const mockScores = [];
-  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':', 200)) {
+  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':', 200).catch(() => [])) { // Pack R7-C2 sweep: readiness computation fails soft (mock component reads as no-mocks) instead of throwing into finish/review completions
     if (ak.name.slice(('acattempt:' + ne + ':').length).indexOf('mock-') !== 0) continue;
     const rec = await acadKvGet(env, ak.name, { type: 'json' }).catch(() => null);
     if (rec && Array.isArray(rec.history)) for (const h of rec.history) if (h && typeof h.score === 'number') mockScores.push({ at: h.at || 0, score: h.score });
@@ -25387,6 +25491,35 @@ async function handleRequest(request, env, ctx) {
        cfg:internal secret (X-Internal-Secret, the Turnstile-delegation
        pattern) is the credential, and the answer is a bare boolean —
        no session data ever crosses. Fail-closed throughout. */
+    /* Pack R7-A1 (R6-A1): diag-lead bridge RECEIVER — the site side
+       of acadDiagLeadBridge. The academy deployment POSTs the fully
+       built lead record here under the shared cfg:internal secret
+       (timing-safe compare; fail closed: cfg absent -> 503, wrong or
+       missing secret -> 401, nothing stored). Validation is strict
+       and shape-only: the record must carry the worker-minted id
+       form, a valid email and the fixed 'academy-diagnostic' source;
+       the record is then stored VERBATIM as lead:<id> in THIS
+       deployment's LEADS (SITE KV — the namespace GET /api/leads and
+       the owner portal actually read) plus the standard leads index,
+       so the diagnostic lead finally surfaces in the portal pipeline.
+       diag.plan inside the record stays inert JSON data (never
+       merged, never rendered raw — the R6-A3 standing warning). */
+    if (path === '/api/internal/site/diag-lead' && request.method === 'POST') {
+      const icfgDL = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
+      if (!icfgDL || !icfgDL.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
+      const isecDL = request.headers.get('X-Internal-Secret') || '';
+      if (!isecDL || !timingSafeEqual(isecDL, String(icfgDL.secret))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+      let bdDL = null;
+      try { bdDL = await request.json(); } catch (e) {}
+      const recDL = bdDL && typeof bdDL === 'object' ? bdDL.rec : null;
+      if (!recDL || typeof recDL !== 'object' || Array.isArray(recDL)) return json({ ok: false, error: 'validation' }, 400, origin);
+      if (typeof recDL.id !== 'string' || !/^[a-z0-9]+-[0-9a-f]{12}$/.test(recDL.id)) return json({ ok: false, error: 'validation' }, 400, origin);
+      if (typeof recDL.email !== 'string' || !EMAIL_RE.test(recDL.email)) return json({ ok: false, error: 'validation' }, 400, origin);
+      if (recDL.source !== 'academy-diagnostic') return json({ ok: false, error: 'validation' }, 400, origin);
+      await env.LEADS.put('lead:' + recDL.id, JSON.stringify(recDL));
+      await idxAdd(env, 'leads', recDL.id);
+      return json({ ok: true, stored: true }, 200, origin);
+    }
     if (path === '/api/internal/session-check' && request.method === 'POST') {
       const icfgS = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
       const isec = request.headers.get('X-Internal-Secret') || '';
@@ -28705,6 +28838,18 @@ async function handleRequest(request, env, ctx) {
         // (renewedDay), so an active student is never bounced.
         const sess = await acadSessionRecord(env, request);
         if (!sess) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        // Pack R7-D1 (R6-D1): renewal now checks ENTITLEMENT — the
+        // pre-R7 route validated only the session record, so a
+        // remember session could be renewed daily through a block and
+        // resurrected on unblock, or after a plain delete +
+        // re-enrolment of the same email, without the new password.
+        // tutorGate (readOnly posture, matching the other read
+        // routes) answers blocked / not_enrolled / expired here, and
+        // the renewal below only runs for an entitled student. (The
+        // admin block/delete actions now ALSO revoke sessions — see
+        // E11b — so this gate is the second, independent barrier.)
+        const gSess = await tutorGate(env, sess.rec.email, true, origin);
+        if (gSess.resp) return gSess.resp;
         let exp = Number(sess.rec.exp);
         let renewed = false;
         if (sess.rec.remember) {
@@ -28805,6 +28950,16 @@ async function handleRequest(request, env, ctx) {
         if (!trec || !trec.email || !(Number(trec.exp) > Date.now())) return json({ ok: false, error: 'invalid_token' }, 400, origin);
         const rec = await academyGet(env, trec.email);
         if (!rec) return json({ ok: false, error: 'invalid_token' }, 400, origin);
+        // Pack R7-Delta Q2: incarnation binding — a token minted for a
+        // PREVIOUS enrolment of this email must not set the password
+        // of the current one, even if it somehow survived revocation.
+        // Both stores persist only {email, exp}; the mint instant is
+        // exp - TTL, so a profile created after the token was minted
+        // (5 s clock-skew tolerance) is a different incarnation and
+        // the token is refused. Legitimate flow is unaffected: tokens
+        // are only ever minted for an already-existing profile.
+        const incMs = Date.parse(rec.createdAt || rec.activatedAt || '');
+        if (isFinite(incMs) && incMs > Number(trec.exp) - ACAD_SETPW_TTL_MS + 5000) return json({ ok: false, error: 'invalid_token' }, 400, origin);
         if (!acadPwPolicy(d.password, rec.email)) return json({ ok: false, error: 'weak_password' }, 400, origin);
         rec.pw = await acadPwMake(d.password);
         await academyPut(env, rec);
@@ -28855,7 +29010,7 @@ async function handleRequest(request, env, ctx) {
         if (mistakes && Array.isArray(mistakes.items) && (mistakes.totalEver || 0) < mistakes.items.length) mistakes.totalEver = mistakes.items.length; // Pack R2-1 (R2-B-03): read-side reconcile — totalEver never below the live item count
         const readiness = await acadKvGet(env, 'acready:' + g.ne, { type: 'json' }).catch(() => null);
         const attempts = {};
-        for (const ak of await listAllKeys(env, 'acattempt:' + g.ne + ':', 200)) {
+        for (const ak of await listAllKeys(env, 'acattempt:' + g.ne + ':', 200).catch(() => [])) { // Pack R7-C2 (R6-C2): a store LIST error fails soft (empty attempts) like the per-record gets already do — the list was the one unguarded call on this read
           const arec = await acadKvGet(env, ak.name, { type: 'json' }).catch(() => null);
           if (arec) attempts[ak.name.slice(('acattempt:' + g.ne + ':').length)] = arec;
         }
@@ -28974,18 +29129,40 @@ async function handleRequest(request, env, ctx) {
         // otherwise be finished afterwards and resurrect pre-reset
         // state) and any acfinish:* result record (R3-P1 §2's key,
         // same reasoning). Progress + mistakes were overwritten above.
+        let resetPartial = false;
         if (isResetSync) {
-          await acadKvDelete(env, 'acready:' + g.ne);
+          // Pack R7-02 (sweep R7): the cascade is fail-soft PER STEP.
+          // Pre-R7 any store throw mid-cascade (the R5/R6 cap classes)
+          // landed in the dispatch catch as a bare 500 with the reset
+          // HALF-applied — progress/mistakes already overwritten,
+          // survivors un-deleted — and a surviving acquiz:/acfinish:
+          // record could resurrect pre-reset state via a stale Finish.
+          // Now: every list and delete is individually guarded, the
+          // cascade always runs to completion, and any failure is
+          // reported honestly as resetPartial:true on the 200 (the
+          // client can retry the reset; the retry re-runs the
+          // overwrites + the whole cascade). NOTE the acfinish: leg
+          // rides the R7-B1 merged listing + dual delete, so finish
+          // records are cleared from BOTH stores (D1 + legacy KV).
+          // Pack R7-Delta Q3: every cascade step is retried ONCE
+          // before the partial marker is earned — all steps are
+          // idempotent deletes, so a transient store fault (the cap
+          // classes) no longer surfaces as a half-applied reset when
+          // a single retry would have completed it. Only a step that
+          // fails TWICE marks the reset partial.
+          const r7Del = async function (fn) { try { await fn(); } catch (e1) { try { await fn(); } catch (e2) { resetPartial = true; } } };
+          const r7List = async function (prefix) { try { return await listAllKeys(env, prefix); } catch (e1) { try { return await listAllKeys(env, prefix); } catch (e2) { resetPartial = true; return []; } } };
+          await r7Del(() => acadKvDelete(env, 'acready:' + g.ne));
           // FIX ROUND (QC defect 5): NO 500 cap — listAllKeys with no
           // cap paginates until each family is exhausted, however
           // large it is.
-          for (const ak of await listAllKeys(env, 'acattempt:' + g.ne + ':')) { await acadKvDelete(env, ak.name); }
-          await acadKvDelete(env, 'tutor:thread:' + g.ne);
-          await acadKvDelete(env, 'tutor:miscon:' + g.ne);
-          for (const qk of await listAllKeys(env, 'acquiz:' + g.ne + ':')) { await acadRawDelete(env, qk.name); }
-          for (const fk of await listAllKeys(env, 'acfinish:' + g.ne + ':')) { await acadRawDelete(env, fk.name); }
+          for (const ak of await r7List('acattempt:' + g.ne + ':')) { await r7Del(() => acadKvDelete(env, ak.name)); }
+          await r7Del(() => acadKvDelete(env, 'tutor:thread:' + g.ne));
+          await r7Del(() => acadKvDelete(env, 'tutor:miscon:' + g.ne));
+          for (const qk of await r7List('acquiz:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, qk.name)); }
+          for (const fk of await r7List('acfinish:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, fk.name)); }
         }
-        return json({ ok: true }, 200, origin);
+        return json(resetPartial ? { ok: true, resetPartial: true } : { ok: true }, 200, origin);
       }
       if (path === '/api/academy/progress-snapshot' && request.method === 'POST') {
         if (limited('acsnap:' + ip, 60, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
@@ -29025,7 +29202,7 @@ async function handleRequest(request, env, ctx) {
         // snapshots — below that the route answers the honest
         // {enough:false, n} and the portal says when it unlocks.
         // No student's individual data ever leaves this route.
-        const snapKeys = await listAllKeys(env, 'academy:snap:', 1000);
+        const snapKeys = await listAllKeys(env, 'academy:snap:', 1000).catch(() => []); // Pack R7-C2 (R6-C2): fail soft like the record gets — a list error answers the honest {enough:false, n:0} instead of a bare 500
         if (snapKeys.length < 10) return json({ ok: true, enough: false, n: snapKeys.length }, 200, origin);
         const sums = {}, counts = {};
         for (const k of snapKeys) {
@@ -29073,7 +29250,14 @@ async function handleRequest(request, env, ctx) {
         const lang = ['en', 'fa', 'hi', 'zh', 'es'].indexOf(String(d.lang || '').toLowerCase()) !== -1 ? String(d.lang).toLowerCase() : 'en';
         const scorePct = Math.max(0, Math.min(100, Math.round(Number(d.scorePct) || 0)));
         const perModule = {};
-        if (d.perModule && typeof d.perModule === 'object') for (const k of Object.keys(d.perModule).slice(0, 16)) { if (/^m[0-8]$/.test(k)) { const v = Number(d.perModule[k]); if (isFinite(v)) perModule[k] = Math.max(0, Math.min(100, Math.round(v))); } }
+        // Pack R7-A2 (R6-A2): the real client (assets/diag.js) sends
+        // perModule values as {c, t} count objects; the pre-R7 line
+        // Number()-coerced them to NaN and dropped EVERY module, so
+        // stored diag.perModule was always {}. Accept BOTH shapes:
+        // a flat number is a pct; {c, t} becomes round(100*c/t) when
+        // t > 0. Anything else is dropped per-key (the R6-A-05 guard
+        // above already refused malformed shapes with a 400).
+        if (d.perModule && typeof d.perModule === 'object') for (const k of Object.keys(d.perModule).slice(0, 16)) { if (/^m[0-8]$/.test(k)) { const rawPm = d.perModule[k]; let v = NaN; if (typeof rawPm === 'number') v = rawPm; else if (rawPm && typeof rawPm === 'object' && typeof rawPm.c === 'number' && typeof rawPm.t === 'number' && rawPm.t > 0) v = 100 * rawPm.c / rawPm.t; if (isFinite(v)) perModule[k] = Math.max(0, Math.min(100, Math.round(v))); } }
         // R6-A-05 note: an object plan (incl. any "__proto__" key the
         // JSON parser produced as an own property) is only ever
         // ASSIGNED into the lead record and JSON.stringified — never
@@ -29081,17 +29265,37 @@ async function handleRequest(request, env, ctx) {
         let plan = '';
         if (typeof d.plan === 'string') plan = d.plan.slice(0, 200);
         else if (d.plan && typeof d.plan === 'object' && JSON.stringify(d.plan).length <= 4000) plan = d.plan;
-        // QC Round 3 §11 (Item 5 criterion 3d, Build A2): the lead lands in
-        // the EXISTING leads pipeline — the standard lead: record the owner
-        // portal already lists — with the diagnostic result attached as
-        // `diag`; there is NO parallel academy:diag: PII store. No email is
-        // queued or sent (the diagnostic page's no-email contract stands)
-        // and no perf/automation counters are touched.
+        // QC Round 3 §11 (Item 5 criterion 3d, Build A2) + Pack R7-A1
+        // (R6-A1): the lead lands in the EXISTING leads pipeline — the
+        // standard lead: record the owner portal already lists — with
+        // the diagnostic result attached as `diag`; there is NO parallel
+        // academy:diag: PII store. R7 makes that claim TRUE: this
+        // deployment's LEADS binding is ACADEMY KV (business account),
+        // which the portal pipeline never reads, so the record is
+        // BRIDGED to the site deployment (acadDiagLeadBridge ->
+        // /api/internal/site/diag-lead), which stores it in SITE KV.
+        // The pre-R7 local write survives ONLY as the bridge-failure
+        // fallback. No email is queued or sent (the diagnostic page's
+        // no-email contract stands) and no perf/automation counters
+        // are touched.
         const diagLeadId = Date.now().toString(36) + '-' + randHex(6);
         const diagName = d.name ? String(d.name).slice(0, 120) : '';
         const diagRec = { id: diagLeadId, created_at: new Date().toISOString(), name: diagName, intent: '', city: '', budget: 0, email: email, phone: '', message: ('Academy diagnostic completed — score ' + scorePct + '%' + (plan ? ' — plan: ' + (typeof plan === 'string' ? plan : 'personalised plan attached') : '')).slice(0, 2000), stage: 'new', notes: '', source: 'academy-diagnostic', listingId: '', chatRef: '', diag: { ts: new Date().toISOString(), name: diagName, lang: lang, scorePct: scorePct, perModule: perModule, plan: plan } };
-        await env.LEADS.put('lead:' + diagLeadId, JSON.stringify(diagRec));
-        await idxAdd(env, 'leads', diagLeadId);
+        // Pack R7-B2 (R6-B2): per-email in-isolate limiter on top of
+        // the per-IP 20/h one — a distributed-IP flood reusing one
+        // target address now stops at 3/h PER ISOLATE with ZERO store
+        // writes (limited() is in-isolate in-memory state — best-
+        // effort: it raises a distributed flood's cost, it does not
+        // cap it globally; Pack R7-Delta Q4 wording, QC N1), and
+        // the happy path below performs ZERO business-account KV
+        // writes (the bridged store lands on the SITE account, whose
+        // pool the leads pipeline itself owns).
+        if (limited('acdiagemail:' + email, 3, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
+        if (!(await acadDiagLeadBridge(env, diagRec))) {
+          console.error(JSON.stringify({ event: 'diag_lead_bridge_fallback', id: diagLeadId }));
+          await env.LEADS.put('lead:' + diagLeadId, JSON.stringify(diagRec));
+          await idxAdd(env, 'leads', diagLeadId);
+        }
         return json({ ok: true }, 200, origin);
       }
 
@@ -29480,9 +29684,10 @@ async function handleRequest(request, env, ctx) {
         const feedback = [];
         let correctCount = 0;
         const wrongQs = [];
+        const unresolvedQs = []; // Pack R7-05: served qids whose bank record no longer resolves
         for (const qid of att.servedIds) {
           const qq = await tutorBankQuestion(env, att.lang || 'en', qid);
-          if (!qq) continue;
+          if (!qq) { unresolvedQs.push(qid); continue; }
           const chosen = att.answers && att.answers[qid] !== undefined ? att.answers[qid] : null;
           const grade = acadGradePayload(qq, chosen);
           if (chosen === null) { wrongQs.push({ qq: qq, chosen: null }); }
@@ -29490,6 +29695,19 @@ async function handleRequest(request, env, ctx) {
           else if (att.mock) { wrongQs.push({ qq: qq, chosen: chosen }); } // Pack Line1FixA (F3): mock answers were recorded ungraded — wrong answers join the mistake bank HERE, at finish (lesson answers were already harvested at answer time).
           feedback.push(Object.assign({ qid: qid, concept: qq.concept, trap: qq.trap || null, chosen: chosen }, grade));
         }
+        // Pack R7-05 (sweep R7): a served question whose bank record
+        // no longer resolves must NOT be silently dropped from the
+        // feedback while `total` keeps the full denominator — the
+        // pre-R7 loop scored the student down for a question the
+        // system could not even display back, and stored the
+        // incomplete feedback as final. Mirror the answer route's
+        // honest contract instead: refuse 503 bank_incomplete BEFORE
+        // the claim (this grade pass is pure — no state has been
+        // written), so the attempt survives untouched and a retry
+        // after the bank settles grades completely. The repair path
+        // keeps its skip by design (its stored feedback is
+        // authoritative — sweep R7-05's stated exception).
+        if (unresolvedQs.length) return json({ ok: false, error: 'bank_incomplete', unresolved: unresolvedQs.length }, 503, origin);
         const total = att.servedIds.length;
         const score = total ? Math.round((correctCount / total) * 100) : 0;
         const route = score >= 80 ? 'mastered' : score >= 70 ? 'advance_with_review' : 'review_and_retry';
@@ -29517,8 +29735,10 @@ async function handleRequest(request, env, ctx) {
           const myClaimAt = Date.now();
           await acadRawPut(env, rkey, JSON.stringify({ state: 'claimed', token: myToken, at: myClaimAt }), 86400);
           // Pack R4-LIVE-02: confirm LOOP, not a single 250 ms read.
-          // The result record lives in KV (acfinish:* has no D1
-          // family), so under eventual-consistency lag the first
+          // The result record lives in the acfinish: store (KV
+          // pre-R7; D1 finish_records since Pack R7-B1 with dual-read
+          // — the confirm loop stays correct under either store, and
+          // under KV eventual-consistency lag the first
           // confirm read can miss our own just-written claim — the
           // old single read then elected NO winner at all and every
           // racer was answered finish_in_progress (live R4 harness:
@@ -33109,7 +33329,7 @@ async function handleRequest(request, env, ctx) {
           const perModule = Object.values(perModuleMap).map(function (m) { return { moduleId: m.moduleId, mastered: m.mastered, total: m.total, pct: m.total ? Math.round((m.mastered / m.total) * 100) : 0 }; });
           const quizHistory = [];
           const mocks = [];
-          for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':', 200)) {
+          for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':', 200).catch(() => [])) { // Pack R7-07 (R6-C2 family): fail soft like this handler's sibling reads — a store list error answers with empty quiz history instead of 500ing the owner's student-detail view
             const arec = await acadKvGet(env, ak.name, { type: 'json' });
             if (!arec) continue;
             for (const a of arec.history || []) {
@@ -33141,6 +33361,8 @@ async function handleRequest(request, env, ctx) {
             if (normEmail(cTok) !== ne) return json({ ok: false, error: 'confirm_required' }, 400, origin);
           }
           await acadKvDelete(env, 'academy:' + ne);
+          try { await acadRevokeSessions(env, ne, null); } catch (e) {} // Pack R7-D1 (R6-D1): plain delete revokes sessions too — an old token must not resurrect against a later re-enrolment of the same email (the purge cascade below revokes again as part of its wider sweep; revoking twice is harmless)
+          try { await acadRevokeSetPwTokens(env, ne); } catch (e) {} // Pack R7-Delta Q2: plain delete also revokes acsetpw: tokens — pre-delta they survived and resurrected against a re-enrolment of the same email
           let purgedKeys = 0;
           if (purge) { const pr = await acadPurgeStudentData(env, ne); purgedKeys = pr.keys.length + pr.sessionsRevoked; }
           await academyAudit(env, 'academy.delete', ne, ip, { purgeProgress: purge, keysRemoved: purgedKeys });
@@ -33233,6 +33455,8 @@ async function handleRequest(request, env, ctx) {
             rec.blockedAt = new Date(nowMs).toISOString();
             rec.blockReason = d.reason ? String(d.reason).slice(0, 300) : null;
             await academyPut(env, rec);
+            try { await acadRevokeSessions(env, ne, null); } catch (e) {} // Pack R7-D1 (R6-D1): a block must CUT access — every live student session dies with it (was: sessions survived and renewed through the block)
+            try { await acadRevokeSetPwTokens(env, ne); } catch (e) {} // Pack R7-Delta Q2: a block also revokes acsetpw: tokens (defence in depth — a blocked account must not be re-passworded back to life)
             await academyAudit(env, 'academy.block', ne, ip, rec.blockReason ? { reason: rec.blockReason } : {});
             return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
@@ -33933,7 +34157,7 @@ async function handleRequest(request, env, ctx) {
         // service credential nor any student session can read it.
         const dayF = todayVancouver();
         const flags = [];
-        for (const k of await listAllKeys(env, 'acsec:flag:' + dayF + ':', 500)) {
+        for (const k of await listAllKeys(env, 'acsec:flag:' + dayF + ':', 500).catch(() => [])) { // Pack R7-C2 sweep: fail soft (empty flags) like the record gets below
           const rec = await acadRawGet(env, k.name, { type: 'json' }).catch(() => null);
           if (rec && rec.email) flags.push({ email: rec.email, day: rec.day || dayF, reasons: Array.isArray(rec.reasons) ? rec.reasons : [], flaggedAt: rec.flaggedAt || null });
         }

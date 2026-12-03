@@ -28,6 +28,15 @@ SITE_API_BASE = "https://advisor-api.erfanbillion.workers.dev"
 # requires SCOPE='academy' (above) and the ACAD_DB binding (below),
 # so this var alone can never affect the site deployment.
 ACADEMY_STORE = "d1"
+# Pack ACADEMY-FULL-AUDIT-R7 (R6-B1): finish-record store gate for the
+# acfinish: family ONLY. "kv" = pre-R7 behaviour (finish records in
+# ACADEMY KV). Flip to "d1" ONLY after schema-r7-finish.sql has been
+# applied to eh-academy and verified (see ../DEPLOY-SEQUENCE.md in
+# packs/ACADEMY-FULL-AUDIT-R7). Reads are dual (D1 primary, KV fallback)
+# in both postures, so flipping back to "kv" is a safe rollback that
+# orphans nothing. Shipped as "kv" here so a deploy from this file can
+# never silently change the finish store before the schema lands.
+ACAD_FINISH_STORE = "kv"
 
 # The business account's ACADEMY namespace, bound under the SAME name
 # the code expects (env.LEADS). Academy data only: academy:* student
