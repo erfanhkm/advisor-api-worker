@@ -3385,13 +3385,72 @@ async function ebEmitBatch(env, events, opts) {
       if (!vOk) continue;
       if (!Array.isArray(vIds)) vIds = [];
       const missing = out.filter(function (r) { return vIds.indexOf(r.id) < 0; });
-      if (!missing.length) break;
+      /* Pack R7-N2 (R6-N2): pre-existing-membership repair from the
+         RECORD KEYSPACE. R6-N1 cannot heal a SUCCESSFUL-but-stale
+         initial read (QC-C: 3 of 10 ids visible): the truncating
+         initial put leaves this batch present in the index, so the
+         batch-only check above breaks with the 7 unseen pre-existing
+         ids already lost from the index (their records survive).
+         No index read can distinguish a stale array from a true
+         one — but the day's RECORDS are independently enumerable:
+         every record lives under 'eb:e:' + day + ':<seq6>-<randHex>'
+         (R4-W1 collision-proof keys; pre-R4 seq-only keys match the
+         same prefix and suffix shape), and KV list by that prefix
+         is an independent read path from the index get. Enumerate
+         it (paginated, capped at 5000 keys like the ledger-
+         consistency check) and treat any enumerated id missing from
+         the index as repair work, exactly like a missing batch id.
+         The repair is UNION-ONLY: it appends enumerated/batch ids
+         to a fresh index read and never removes an id, so a stale
+         or partial LIST can at worst fail to repair — it can never
+         truncate. Every eb:e: record is index-intended by
+         construction (this function is the only writer of the
+         prefix and always indexes what it writes), so union with
+         the enumeration cannot resurrect an intentionally removed
+         id — no code path ever removes an id from a day index.
+         If list is unavailable or throws, enumIds stays null and
+         this attempt behaves exactly as R6-N1 (batch-only check).
+         Cost: one list (one page at normal day volumes) per emit
+         on the verify path only; the counted-env guard above has
+         already excluded budget-held runners. Residual: if the
+         index gets AND the list stay stale for all 5 attempts the
+         in-call repair cannot see the lost ids — but the loss is
+         no longer permanent: the NEXT emit whose enumeration is
+         fresh re-indexes every orphaned record it enumerates,
+         including earlier batches' records. */
+      let enumIds = null;
+      if (typeof env.LEADS.list === 'function') {
+        try {
+          const pfx = 'eb:e:' + day + ':';
+          const seen = {}; const listIds = [];
+          let cursor = undefined;
+          do {
+            const page = await env.LEADS.list({ prefix: pfx, limit: 1000, cursor: cursor });
+            if (!page || !Array.isArray(page.keys)) { listIds.length = 0; enumIds = null; break; }
+            enumIds = listIds;
+            for (const k of page.keys) {
+              const name = String((k && k.name) || k);
+              if (name.indexOf(pfx) !== 0) continue;
+              const seg = name.slice(pfx.length);
+              if (!/^[0-9]{6}(-[0-9a-f]+)?$/.test(seg)) continue;
+              const eid = day + ':' + seg;
+              if (!seen[eid]) { seen[eid] = true; listIds.push(eid); }
+              if (listIds.length >= 5000) break;
+            }
+            cursor = (!page.list_complete && page.cursor && listIds.length < 5000) ? page.cursor : undefined;
+          } while (cursor);
+          if (enumIds) enumIds.sort();
+        } catch (e) { enumIds = null; }
+      }
+      const enumMissing = enumIds ? enumIds.filter(function (id) { return vIds.indexOf(id) < 0 && !missing.some(function (r) { return r.id === id; }); }) : [];
+      if (!missing.length && !enumMissing.length) break;
       if (ebAttempt === 4) break;
       await wsafRmwPause(wsafRmwJitter());
       let fIds = null, fOk = true;
       try { fIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) { fOk = false; }
       if (!fOk) continue;
       if (!Array.isArray(fIds)) fIds = vIds;
+      for (const id of enumMissing) if (fIds.indexOf(id) < 0) fIds.push(id);
       for (const r of missing) if (fIds.indexOf(r.id) < 0) fIds.push(r.id);
       await env.LEADS.put(idxKey, JSON.stringify(fIds));
     }
