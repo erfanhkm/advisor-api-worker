@@ -15654,19 +15654,48 @@ async function waThreadTouch(env, msg) {
   // One small derived record per thread: the 24h window source + thread
   // metadata. Derived data — if it is ever lost, the window reads
   // closed (fail-safe: templates only) until the next message lands.
+  // R8-C23 (R7-C3): merge-preserving write-verify-retry (house W1b
+  // discipline). The old body was a single get -> mutate -> put: a
+  // parallel inbound ∥ outbound pair each read the same record and
+  // each put a copy carrying only its own direction's stamp, so the
+  // second put erased the first's lastInAt / lastOutAt on this
+  // authoritative 24h-window record. Now each attempt re-reads fresh
+  // and applies the MAX of every stamp this call has ever observed
+  // (its own direction's atMs plus any twin stamp seen on any read),
+  // puts, pauses ~400 ms and verifies both stamps survived; a verify
+  // that finds a stamp erased re-applies onto the fresh record (which
+  // now carries the twin's stamp) and retries, max 3 attempts.
+  // Sequential behaviour and the stored record shape are unchanged.
   try {
     const other = msg.direction === 'in' ? msg.from : msg.to;
     const last = phoneLast10(other);
     if (last.length < 10) return;
     const key = 'wathread:' + last;
-    const cur = (await siteKvGet(env, key, { type: 'json' })) || {};
     const atMs = Date.parse(msg.at || '') || Date.now();
-    if (msg.direction === 'in') { if (!cur.lastInAt || atMs >= cur.lastInAt) cur.lastInAt = atMs; }
-    else { if (!cur.lastOutAt || atMs >= cur.lastOutAt) cur.lastOutAt = atMs; }
-    cur.phone = other; cur.updatedAt = Date.now();
-    if (msg.matchedEmail) cur.matchedEmail = msg.matchedEmail;
-    if (msg.matchedName) cur.matchedName = msg.matchedName;
-    await siteKvPut(env, key, JSON.stringify(cur));
+    let seenIn = msg.direction === 'in' ? atMs : 0;
+    let seenOut = msg.direction === 'in' ? 0 : atMs;
+    let seenEmail = msg.matchedEmail || '';
+    let seenName = msg.matchedName || '';
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt > 0) await wsafRmwPause(wsafRmwJitter());
+      const cur = (await siteKvGet(env, key, { type: 'json' })) || {};
+      if (typeof cur.lastInAt === 'number' && cur.lastInAt > seenIn) seenIn = cur.lastInAt;
+      if (typeof cur.lastOutAt === 'number' && cur.lastOutAt > seenOut) seenOut = cur.lastOutAt;
+      if (!seenEmail && cur.matchedEmail) seenEmail = cur.matchedEmail;
+      if (!seenName && cur.matchedName) seenName = cur.matchedName;
+      if (seenIn && (!cur.lastInAt || seenIn >= cur.lastInAt)) cur.lastInAt = seenIn;
+      if (seenOut && (!cur.lastOutAt || seenOut >= cur.lastOutAt)) cur.lastOutAt = seenOut;
+      cur.phone = other; cur.updatedAt = Date.now();
+      if (seenEmail) cur.matchedEmail = seenEmail;
+      if (seenName) cur.matchedName = seenName;
+      await siteKvPut(env, key, JSON.stringify(cur));
+      if (attempt === 2) break;
+      await wsafRmwPause(400);
+      const v = (await siteKvGet(env, key, { type: 'json' })) || {};
+      const vIn = typeof v.lastInAt === 'number' ? v.lastInAt : 0;
+      const vOut = typeof v.lastOutAt === 'number' ? v.lastOutAt : 0;
+      if (vIn >= seenIn && vOut >= seenOut) return;
+    }
   } catch (e) {}
 }
 async function waWindow(env, last10) {
