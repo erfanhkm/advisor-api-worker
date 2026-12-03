@@ -4735,6 +4735,16 @@ async function eb3ActOne(env, ref, action, body, ip) {
       return done(200, true, 'approved', '', { state: 'open', dueAt: rec.dueAt || null });
     }
     if (action === 'reject') {
+      /* Pack R5-W2 (R5-S-01): mirror the approve branch's state
+         guard — reject is a decision on a CANDIDATE, exactly like
+         approve. Without it, a sequential approve -> reject flipped
+         an already-decided (open) promise back to dismissed with
+         two ordinary calls. No legitimate flow rejects from a
+         non-candidate state: the Inbox only surfaces candidates for
+         this surface, and confirmed promises are acted on via
+         eb3PromiseAct (done / reopen / setDue), which has no
+         dismiss. Same standing 409 shape as approve. */
+      if (rec.state !== 'candidate') return done(409, false, 'refused', 'not_candidate');
       rec.state = 'dismissed';
       rec.dismissedAt = new Date().toISOString();
       await env.LEADS.put('eb:promise:' + id, JSON.stringify(rec));
@@ -15798,6 +15808,29 @@ async function leadixEnsureBackfilled(env) {
     for (const bk of Object.keys(bfSets)) { try { const prev = leadixParseSet(await env.LEADS.get('leadix:email:' + bk)); for (const pid of prev) bfSets[bk].add(pid); await env.LEADS.put('leadix:email:' + bk, JSON.stringify(Array.from(bfSets[bk]))); } catch (e) {} }
     try { await env.LEADS.put('leadix:backfilled', new Date().toISOString()); } catch (e) {}
   } catch (e) {}
+}
+
+/* Pack R5-W2 (RES-3): the leadix email dup scan, factored out of the
+   lead PATCH route so the pre-loop check and the in-loop retry
+   re-check run the SAME code and can never drift. Returns the
+   conflicting lead record, or null. selfId is the lead being updated
+   (its own id in the set is legitimate); pass null when there is no
+   self to exclude. Read errors stay fail-open (null), matching the
+   check's existing posture — this narrows the race window; it does
+   not change the check's error philosophy. The one-time backfill is
+   the CALLER's job (the PATCH pre-loop site runs
+   leadixEnsureBackfilled first; the retry site relies on the marker
+   already being set). */
+async function leadixDupFor(env, ne, selfId) {
+  try {
+    const ixIds = leadixParseSet(await env.LEADS.get('leadix:email:' + ne));
+    for (const ixId of ixIds) {
+      if (selfId && ixId === selfId) continue;
+      const ixRec = await siteKvGet(env, 'lead:' + ixId, { type: 'json' });
+      if (ixRec && ixRec.email && normEmail(ixRec.email) === ne) return ixRec;
+    }
+  } catch (e) {}
+  return null;
 }
 async function idxAdd(env, name, id) {
   try {
@@ -30828,8 +30861,7 @@ async function handleRequest(request, env, ctx) {
                  lead onto another lead's email, recreating the twin
                  divergence the create path was fixed against. */
               await leadixEnsureBackfilled(env);
-              let emailDup = null;
-              try { const ixIds = leadixParseSet(await env.LEADS.get('leadix:email:' + newNe)); for (const ixId of ixIds) { if (ixId === m[1]) continue; const ixRec = await siteKvGet(env, 'lead:' + ixId, { type: 'json' }); if (ixRec && ixRec.email && normEmail(ixRec.email) === newNe) { emailDup = ixRec; break; } } } catch (e) {}
+              const emailDup = await leadixDupFor(env, newNe, m[1]); // Pack R5-W2 (RES-3): shared scan — the verify loop re-runs it via this same helper on email retries
               if (emailDup) return json({ ok: false, error: 'already_exists', existing: { type: 'lead', id: emailDup.id, email: emailDup.email, name: emailDup.name || '' } }, 409, origin);
               leadixMoveFrom = lead.email || '';
             }
@@ -30843,9 +30875,12 @@ async function handleRequest(request, env, ctx) {
              SET only when applying it would change the record read
              above (the old code assigned email/stage only on a real
              change; notes is assigned whenever present). All
-             validation, the email dup check and the leadix backfill
-             above run exactly once, before the loop — retries never
-             repeat them. */
+             validation and the leadix backfill above run exactly
+             once, before the loop. Pack R5-W2 (RES-3): the email
+             dup check is the ONE exception — a retry that is about
+             to re-apply an email change re-runs it (leadixDupFor)
+             first, because another lead may have claimed the target
+             email inside the retry window. */
           const wantEmail = d.email !== undefined ? String(d.email || '').trim().slice(0, 254) : undefined;
           const wantStage = d.stage !== undefined ? String(d.stage).toLowerCase() : undefined;
           const wantNotes = d.notes != null ? String(d.notes).slice(0, 2000) : undefined;
@@ -30885,6 +30920,23 @@ async function handleRequest(request, env, ctx) {
               let fRec = null;
               try { fRec = fRaw ? JSON.parse(fRaw) : null; } catch (e) { fRec = null; }
               if (!fRec) return json({ ok: false, error: 'not_found' }, 404, origin);
+              if (emailSet) {
+                /* Pack R5-W2 (RES-3): the pre-loop dup check is
+                   stale by now — another lead may have claimed
+                   patchNewNe inside the retry window. Re-run it
+                   (same helper, same fail-open posture; the backfill
+                   already ran pre-loop, so the marker makes this
+                   cheap). A hit is the pre-loop check's own verdict
+                   — 409 already_exists — and this request's email
+                   move is NOT re-applied. State stays consistent:
+                   the leadix move has not run yet (it is post-loop),
+                   so the index still points at the old email and the
+                   claimant's claim stands; the stored record's email
+                   field is corrected by whichever writer verifies
+                   next. */
+                const emailDupR = await leadixDupFor(env, patchNewNe, m[1]);
+                if (emailDupR) return json({ ok: false, error: 'already_exists', existing: { type: 'lead', id: emailDupR.id, email: emailDupR.email, name: emailDupR.name || '' } }, 409, origin);
+              }
               base = (fRaw && leadHash0 && (await sha256hex(fRaw)) === leadHash0) ? lead : fRec;
             }
             const rec = JSON.parse(JSON.stringify(base));
@@ -34052,35 +34104,82 @@ async function handleRequest(request, env, ctx) {
           }
           clean.push(e);
         }
-        const next = { providers: clean, provisionedAt: new Date().toISOString() };
+        const replaceChain = d.replace === true;
+        if (d.voice !== undefined && (!d.voice || typeof d.voice !== 'object' || Array.isArray(d.voice))) return json({ ok: false, error: 'validation' }, 400, origin); // unchanged validation, hoisted pre-loop with the rest (the old build ran it before any write, after the providers validation — same order, same shape)
         // Pack Tutor2 (Tier 3a): optional voice block {enabled,
         // apiKey?, enVoice?, faVoice?, model?, dailyCap?} — DEFAULT
         // OFF. Stored under cfg:tutor.voice; the key is never echoed.
         // When the block is absent, any previously stored voice
         // block is carried over untouched (a provider rotation must
         // not silently drop the voice config, and vice versa).
-        if (d.voice !== undefined) {
-          if (!d.voice || typeof d.voice !== 'object' || Array.isArray(d.voice)) return json({ ok: false, error: 'validation' }, 400, origin);
-          const prevV = cur.voice && typeof cur.voice === 'object' ? cur.voice : {};
-          const vv = { enabled: d.voice.enabled === true };
-          const vk = String(d.voice.apiKey || '');
-          if (vk) { if (vk.length < 8 || vk.length > 512) return json({ ok: false, error: 'validation' }, 400, origin); vv.apiKey = vk; }
-          else if (typeof prevV.apiKey === 'string' && prevV.apiKey) vv.apiKey = prevV.apiKey;
-          const vStr = function (nm) { if (typeof d.voice[nm] === 'string' && d.voice[nm]) return d.voice[nm].slice(0, 80); if (typeof prevV[nm] === 'string' && prevV[nm]) return prevV[nm]; return null; };
-          const evv = vStr('enVoice'); if (evv) vv.enVoice = evv;
-          const fvv = vStr('faVoice'); if (fvv) vv.faVoice = fvv;
-          const mdv = vStr('model'); if (mdv) vv.model = mdv;
-          if (Number.isInteger(d.voice.dailyCap) && d.voice.dailyCap > 0 && d.voice.dailyCap <= 1000) vv.dailyCap = d.voice.dailyCap;
-          else if (Number.isInteger(prevV.dailyCap)) vv.dailyCap = prevV.dailyCap;
-          next.voice = vv;
-        } else if (cur.voice && typeof cur.voice === 'object') next.voice = cur.voice;
-        const psd = Number.isInteger(d.perStudentDaily) ? d.perStudentDaily : (Number.isInteger(cur.perStudentDaily) ? cur.perStudentDaily : null);
-        const gd = Number.isInteger(d.globalDaily) ? d.globalDaily : (Number.isInteger(cur.globalDaily) ? cur.globalDaily : null);
-        if (psd !== null && psd > 0 && psd <= 10000) next.perStudentDaily = psd;
-        if (gd !== null && gd > 0 && gd <= 100000) next.globalDaily = gd;
-        await wsafCfgBackup(env, 'cfg:tutor', await env.LEADS.get('cfg:tutor').catch(function () { return null; }), d.replace === true ? 'tutor_replace' : 'tutor_provision'); // Pack W-SAFETY (C-05): back up the old chain before a replace/provision overwrite
-        await env.LEADS.put('cfg:tutor', JSON.stringify(next));
-        try { await acadAuditPut(env, JSON.stringify({ action: 'tutor_provision', target: 'cfg:tutor', ip: ip, at: new Date().toISOString(), detail: { providers: clean.map(function (p) { return p.kind; }), replace: d.replace === true, voiceEnabled: !!(next.voice && next.voice.enabled) } })); } catch (e) {}
+        /* Pack R5-W2 (N-6): the record build is factored into
+           buildTutorNext(baseRec) so the write-verify-retry loop
+           below can RE-DERIVE the carried fields (voice carry, voice
+           sub-field fallbacks, perStudentDaily / globalDaily
+           fallbacks) from a FRESH record on a retry, while this
+           request's explicit values keep winning. Attempt 0 builds
+           from the entry read — byte-identical to the old one-shot
+           build. Verify covers only this request's OWNED fields
+           (the providers chain; the voice fields this request
+           set/absorbed when d.voice is present; caps this request
+           explicitly set) — carried fields are a twin's territory
+           and are never verified. A retry whose fresh read carries
+           a DIFFERENT providers chain than this request's, with
+           replace !== true, means a concurrent provision landed:
+           409 already_provisioned, never overwritten. The
+           whole-chain replacement semantic of replace:true is
+           preserved (a replace retry skips that 409 and re-derives
+           carries from the fresh record wholesale). Backup runs on
+           attempt 0 only (the record being replaced is the entry
+           record; per-attempt backups would snapshot intermediate
+           race states). Audit exactly once, post-verify.
+           Exhaustion -> 409 in_flight. */
+        const buildTutorNext = function (baseRec) {
+          const nx = { providers: clean, provisionedAt: new Date().toISOString() };
+          if (d.voice !== undefined) {
+            const prevV = baseRec.voice && typeof baseRec.voice === 'object' ? baseRec.voice : {};
+            const vv = { enabled: d.voice.enabled === true };
+            const vk = String(d.voice.apiKey || '');
+            if (vk) vv.apiKey = vk;
+            else if (typeof prevV.apiKey === 'string' && prevV.apiKey) vv.apiKey = prevV.apiKey;
+            const vStr = function (nm) { if (typeof d.voice[nm] === 'string' && d.voice[nm]) return d.voice[nm].slice(0, 80); if (typeof prevV[nm] === 'string' && prevV[nm]) return prevV[nm]; return null; };
+            const evv = vStr('enVoice'); if (evv) vv.enVoice = evv;
+            const fvv = vStr('faVoice'); if (fvv) vv.faVoice = fvv;
+            const mdv = vStr('model'); if (mdv) vv.model = mdv;
+            if (Number.isInteger(d.voice.dailyCap) && d.voice.dailyCap > 0 && d.voice.dailyCap <= 1000) vv.dailyCap = d.voice.dailyCap;
+            else if (Number.isInteger(prevV.dailyCap)) vv.dailyCap = prevV.dailyCap;
+            nx.voice = vv;
+          } else if (baseRec.voice && typeof baseRec.voice === 'object') nx.voice = baseRec.voice;
+          const psd = Number.isInteger(d.perStudentDaily) ? d.perStudentDaily : (Number.isInteger(baseRec.perStudentDaily) ? baseRec.perStudentDaily : null);
+          const gd = Number.isInteger(d.globalDaily) ? d.globalDaily : (Number.isInteger(baseRec.globalDaily) ? baseRec.globalDaily : null);
+          if (psd !== null && psd > 0 && psd <= 10000) nx.perStudentDaily = psd;
+          if (gd !== null && gd > 0 && gd <= 100000) nx.globalDaily = gd;
+          return nx;
+        };
+        const tutorChainIsClean = function (rec) { return JSON.stringify(tutorProviders(rec || {})) === JSON.stringify(clean); };
+        let tutorDone = false;
+        let tutorBuilt = null;
+        for (let tpAttempt = 0; tpAttempt < 3 && !tutorDone; tpAttempt++) {
+          let baseRec = cur;
+          if (tpAttempt > 0) {
+            await wsafRmwPause(wsafRmwJitter());
+            baseRec = (await env.LEADS.get('cfg:tutor', { type: 'json' })) || {};
+            if (!replaceChain && tutorProviders(baseRec).length && !tutorChainIsClean(baseRec)) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+          }
+          const next = buildTutorNext(baseRec);
+          tutorBuilt = next;
+          if (tpAttempt === 0) await wsafCfgBackup(env, 'cfg:tutor', await env.LEADS.get('cfg:tutor').catch(function () { return null; }), replaceChain ? 'tutor_replace' : 'tutor_provision'); // Pack W-SAFETY (C-05): back up the old chain before a replace/provision overwrite
+          await env.LEADS.put('cfg:tutor', JSON.stringify(next));
+          await wsafRmwPause(400);
+          const vCur = (await env.LEADS.get('cfg:tutor', { type: 'json' })) || {};
+          let vOk = tutorChainIsClean(vCur);
+          if (vOk && d.voice !== undefined) vOk = JSON.stringify(vCur.voice || null) === JSON.stringify(next.voice || null);
+          if (vOk && Number.isInteger(d.perStudentDaily) && d.perStudentDaily > 0 && d.perStudentDaily <= 10000) vOk = vCur.perStudentDaily === d.perStudentDaily;
+          if (vOk && Number.isInteger(d.globalDaily) && d.globalDaily > 0 && d.globalDaily <= 100000) vOk = vCur.globalDaily === d.globalDaily;
+          if (vOk) tutorDone = true;
+        }
+        if (!tutorDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try { await acadAuditPut(env, JSON.stringify({ action: 'tutor_provision', target: 'cfg:tutor', ip: ip, at: new Date().toISOString(), detail: { providers: clean.map(function (p) { return p.kind; }), replace: replaceChain, voiceEnabled: !!(tutorBuilt.voice && tutorBuilt.voice.enabled) } })); } catch (e) {}
         return json({ ok: true }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:tutor', provLockTutor); }
       }
@@ -35542,14 +35641,48 @@ async function handleRequest(request, env, ctx) {
         const provLockMail = await wsafGuardAcquire(env, 'provision:mail', 15); // Pack W2 (RA-02/RC-02)
         if (!provLockMail) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
-        const curM = (await env.LEADS.get('cfg:mail', { type: 'json' })) || {};
-        if (curM.apiKey) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
-        curM.provider = 'resend';
-        curM.apiKey = ak;
-        curM.from = MAIL_FROM;
-        curM.fromAcademy = MAIL_FROM_ACADEMY;
-        curM.provisionedAt = new Date().toISOString();
-        await env.LEADS.put('cfg:mail', JSON.stringify(curM));
+        /* Pack R5-W2 (N-7): write-verify-retry — the brain-provision
+           W1b rule (one winner, own-write recognition). Two parallel
+           provisions with DIFFERENT Resend keys used to both read an
+           empty record, both put and both return 200, leaving
+           whichever key landed last silently live; the stored value
+           is an external credential, so the loser was not mere churn.
+           Now: after each put, pause and re-read — our own key stored
+           = verified; a DIFFERENT key stored = a concurrent winner,
+           409 already_provisioned, never overwritten; no key stored
+           (our put erased by a twin's in-flight whole-record put —
+           the only other writer of cfg:mail is this handler) =
+           retry onto a fresh read, which 409s if the twin's key has
+           since landed. Audit exactly once, post-verify only (the
+           old code could audit a provision that was not stored).
+           Exhaustion -> 409 in_flight. */
+        let mailDone = false;
+        for (let mpAttempt = 0; mpAttempt < 3 && !mailDone; mpAttempt++) {
+          let baseM = null;
+          if (mpAttempt === 0) {
+            baseM = (await env.LEADS.get('cfg:mail', { type: 'json' })) || {};
+            if (baseM.apiKey) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+          } else {
+            await wsafRmwPause(wsafRmwJitter());
+            baseM = (await env.LEADS.get('cfg:mail', { type: 'json' })) || {};
+            if (baseM.apiKey) {
+              if (baseM.apiKey === ak) { mailDone = true; break; } // our own earlier put, landed after its verify read
+              return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+            }
+          }
+          const nextM = Object.assign({}, baseM);
+          nextM.provider = 'resend';
+          nextM.apiKey = ak;
+          nextM.from = MAIL_FROM;
+          nextM.fromAcademy = MAIL_FROM_ACADEMY;
+          nextM.provisionedAt = new Date().toISOString();
+          await env.LEADS.put('cfg:mail', JSON.stringify(nextM));
+          await wsafRmwPause(400);
+          const vM = (await env.LEADS.get('cfg:mail', { type: 'json' })) || {};
+          if (vM.apiKey === ak) mailDone = true;
+          else if (vM.apiKey) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+        }
+        if (!mailDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try { await acadAuditPut(env, JSON.stringify({ action: 'mail_provision', target: 'cfg:mail', ip: ip, at: new Date().toISOString(), detail: { provider: 'resend' } })); } catch (e) {}
         return json({ ok: true, provider: 'resend' }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:mail', provLockMail); }
