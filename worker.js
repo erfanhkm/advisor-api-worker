@@ -3282,7 +3282,7 @@ async function buildUsageSplit(env, reqCtx) {
    / landing / held-mail / watchdog crossings only, never per-request).
 
    KV keys introduced (all in this worker's own LEADS namespace):
-     eb:e:<yyyymmdd>:<seq>   one event record {id, ts, type, source, data}
+     eb:e:<yyyymmdd>:<seq>   one event record {id, ts, type, source, data} (Pack R4-W1: seq segment is <seq6>-<randHex(4)> — see ebEmitBatch)
      eb:idx:<yyyymmdd>       the day's event id list (one RMW per emit)
      eb:roll:<yyyymmdd>      nightly rollup {day, counts, incidents, total, foldedAt}
      eb:tick                 {hourly:{ts,cron}, nightly:{ts,cron}, last:{...}, staleAlert?}
@@ -3318,13 +3318,85 @@ async function ebEmitBatch(env, events, opts) {
     const out = [];
     for (const ev of events) {
       const seq = ids.length;
-      const seqStr = String(seq).padStart(6, '0');
+      /* Pack R4-W1 (U-2): the record key carries a per-event random
+         suffix (randHex(4)) after the seq, so two concurrent emitters
+         that read the same index length can NEVER write the same
+         eb:e: record key — the old seq-only key let the second put
+         silently overwrite the first event's record (live-proven:
+         8 parallel emits, index grew by 2, 6 events lost). The id
+         shape is unchanged in kind (day + ':' + one suffix segment):
+         every reader derives the record key as
+         'eb:e:' + day + ':' + id.split(':')[1] (ebReadDayEvents,
+         the nightly prune, the systems-board incident fetch), and
+         the suffixed segment passes through that derivation intact,
+         so all readers keep working on new and old ids alike. */
+      const seqStr = String(seq).padStart(6, '0') + '-' + randHex(4);
       const rec = { id: day + ':' + seqStr, ts: now.toISOString(), type: String((ev && ev.type) || 'unknown'), source: String(opts.source || (ev && ev.source) || 'worker'), data: (ev && ev.payload) || {} };
       await env.LEADS.put('eb:e:' + day + ':' + seqStr, JSON.stringify(rec));
       ids.push(rec.id);
       out.push(rec);
     }
     await env.LEADS.put(idxKey, JSON.stringify(ids));
+    /* Pack R4-W1 (U-2): bounded write-verify-retry of the INDEX
+       (max 5 attempts — a wider bound than W1b's 3, because this is
+       the file's highest-frequency RMW and the battery leg is 8
+       truly-parallel emitters; the repair is index-only and cheap,
+       the records themselves are already collision-proof): the index put above
+       is a whole-list RMW, so a concurrent emitter's put can still
+       clobber ours (and ours theirs) even though the records are
+       now collision-proof. After a propagation pause, re-read the
+       index: if any of THIS batch's ids are missing, a twin's index
+       put overwrote ours — re-read fresh, append the missing ids
+       (merged by id, in this batch's order, never duplicating an id
+       already present) and put again. Exhaustion returns `out` as
+       before (ebEmit is fail-open by contract): the event records
+       themselves survive under their unique keys, so a residual
+       index loss leaves orphans the ledger-consistency check can
+       see, never silently overwritten events. */
+    for (let ebAttempt = 0; ebAttempt < 5; ebAttempt++) {
+      await wsafRmwPause(400);
+      let vIds = null;
+      try { vIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) {}
+      if (!Array.isArray(vIds)) vIds = [];
+      const missing = out.filter(function (r) { return vIds.indexOf(r.id) < 0; });
+      if (!missing.length) break;
+      if (ebAttempt === 4) break;
+      await wsafRmwPause(wsafRmwJitter());
+      let fIds = null;
+      try { fIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) {}
+      if (!Array.isArray(fIds)) fIds = vIds;
+      for (const r of missing) if (fIds.indexOf(r.id) < 0) fIds.push(r.id);
+      await env.LEADS.put(idxKey, JSON.stringify(fIds));
+    }
+    /* Pack R8-U2FIX (U-2): ONE final verify after a longer pause
+       (1200 ms). The R4-W1 loop's ~400 ms pauses did not survive real
+       KV propagation under 8 truly-parallel emitters on staging
+       (settled index 5/8, 2026-12-03): a repair re-read can observe a
+       stale index and its union still misses concurrent ids. This
+       last check is best-effort ONLY and strictly bounded (one extra
+       pause + at most one extra index put, only when this batch's
+       ids are still missing) — the correctness guarantee is the
+       reader-side reconciliation in ebReconciledDayIds below, not
+       this loop. Return contract unchanged. */
+    {
+      let stillMissing = out.filter(function (r) { return true; });
+      try {
+        const chk = await env.LEADS.get(idxKey, { type: 'json' });
+        const chkIds = Array.isArray(chk) ? chk : [];
+        stillMissing = out.filter(function (r) { return chkIds.indexOf(r.id) < 0; });
+      } catch (e) { stillMissing = []; }
+      if (stillMissing.length) {
+        await wsafRmwPause(1200);
+        let fIds2 = null;
+        try { fIds2 = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) {}
+        if (!Array.isArray(fIds2)) fIds2 = [];
+        const miss2 = out.filter(function (r) { return fIds2.indexOf(r.id) < 0; });
+        if (miss2.length) {
+          for (const r2 of miss2) if (fIds2.indexOf(r2.id) < 0) fIds2.push(r2.id);
+          try { await env.LEADS.put(idxKey, JSON.stringify(fIds2)); } catch (e) {}
+        }
+      }
+    }
     return out;
   } catch (e) { return []; }
 }
@@ -3342,10 +3414,56 @@ function ebCollector(env, opts) {
     size: function () { return buf.length; }
   };
 }
-async function ebReadDayEvents(env, day) {
+/* Pack R8-U2FIX (U-2): reader-side reconciliation — the correctness
+   guarantee for the day index. Live proof (staging, 2026-12-03):
+   even with collision-proof record keys and the R4-W1 verify-repair
+   loop, the settled eb:idx:<day> can miss ids whose records DID
+   land (5/8 indexed, 3 orphans), because every repair re-read can
+   observe a stale index under real KV propagation lag. The index
+   is therefore treated as a HINT, never the truth: the reconciled
+   id set for a day is the union of (a) the index ids, in index
+   order, and (b) every id derived from a complete paginated prefix
+   scan of the day's record keys 'eb:e:<day>:' (via listAllKeysC,
+   the codebase's completeness-aware lister; scan-only ids are
+   appended in ascending id order), deduped by id. Deterministic:
+   same stored state always yields the same list, and when the
+   index is complete the result is exactly the old index order, so
+   sequential behaviour is unchanged. READ-ONLY: the scan lists
+   keys and gets records — no KV write ever happens on the read
+   path (writes are the capped resource; reads are not). Cap 5000
+   record keys per day (the ledger-consistency check's own cap);
+   if a listing ever reports incomplete, the union still returns
+   everything it saw. Under a counted env (__kvLeft, the Pack E
+   budget discipline ebEmitBatch already obeys) the scan is
+   skipped and the reader falls back to the index alone, so an
+   observer can never spend a runner's budgeted list op. */
+async function ebReconciledDayIds(env, day) {
   let ids = null;
   try { ids = await env.LEADS.get('eb:idx:' + day, { type: 'json' }); } catch (e) {}
-  if (!Array.isArray(ids)) return [];
+  if (!Array.isArray(ids)) ids = [];
+  const seen = {}; const out = [];
+  for (const id of ids) { const s = String(id); if (!seen[s]) { seen[s] = 1; out.push(s); } }
+  if (env && typeof env.__kvLeft === 'function') return out;
+  let scanned = null;
+  try {
+    if (typeof listAllKeysC === 'function') { const r = await listAllKeysC(env, 'eb:e:' + day + ':', 5000); scanned = (r && Array.isArray(r.keys)) ? r.keys : null; }
+    if (!scanned && typeof listAllKeys === 'function') scanned = await listAllKeys(env, 'eb:e:' + day + ':', 5000);
+  } catch (e) { scanned = null; }
+  if (Array.isArray(scanned)) {
+    const extra = [];
+    for (const k of scanned) {
+      const name = String((k && k.name) || k);
+      if (name.indexOf('eb:e:' + day + ':') !== 0) continue;
+      const id = day + ':' + name.slice(('eb:e:' + day + ':').length);
+      if (id.length > day.length + 1 && !seen[id]) { seen[id] = 1; extra.push(id); }
+    }
+    extra.sort();
+    for (const id of extra) out.push(id);
+  }
+  return out;
+}
+async function ebReadDayEvents(env, day) {
+  const ids = await ebReconciledDayIds(env, day);
   const out = [];
   for (let i = 0; i < ids.length; i += 20) {
     const batch = await Promise.all(ids.slice(i, i + 20).map(function (id) {
@@ -3370,12 +3488,34 @@ async function ebFoldDay(env, day, opts) {
     if (ebIsIncident(ev)) incidents.push(ev.id);
   }
   const roll = { day: day, counts: counts, incidents: incidents, total: events.length, foldedAt: (opts && opts.now ? new Date(opts.now) : new Date()).toISOString() };
+  /* Pack R8-U2FIX (U-2): empty-re-fold guard. Once a day's records
+     are pruned, a later fold of that day (its index retirement may
+     still be propagating, so the nightly enumeration can see the
+     day once more) would compute total 0 and erase the historical
+     rollup. If an existing rollup already holds a non-zero total,
+     keep it verbatim instead of overwriting with the empty fold. */
+  if (roll.total === 0) {
+    let prev = null;
+    try { prev = await env.LEADS.get('eb:roll:' + day, { type: 'json' }); } catch (e) {}
+    if (prev && typeof prev.total === 'number' && prev.total > 0) return prev;
+  }
   await env.LEADS.put('eb:roll:' + day, JSON.stringify(roll));
   return roll;
 }
 /* Nightly fold (called from the nightly scheduled chain only): fold
-   every past day that has an index, then prune raw event records older
-   than 14 days. Rollups (and the small day indexes) are kept. */
+   every past day that has an index OR any surviving record, then
+   prune raw event records older than 14 days. Rollups are kept.
+   Pack R8-U2FIX (U-2): the prune leg operates on the RECONCILED id
+   set (ebReconciledDayIds), so orphan records — written but never
+   indexed — are pruned too instead of living forever; and the day
+   enumeration unions index days with days derived from the record
+   prefix scan, so a day whose index was lost entirely still folds
+   and prunes. The day index is RETIRED (deleted, the R8-SW01 step)
+   ONLY when the reconciled set is fully pruned: every record
+   delete succeeded AND a fresh reconciled re-scan finds no record
+   keys left. Any failure keeps the index so the next night retries
+   exactly that day. All reconciliation here is reads (key lists);
+   the only writes are the record/index deletes themselves. */
 async function ebNightlyFold(env, opts) {
   try {
     opts = opts || {};
@@ -3383,22 +3523,55 @@ async function ebNightlyFold(env, opts) {
     const today = ebDayKey(now);
     let keys = [];
     try { keys = await listAllKeys(env, 'eb:idx:', 500); } catch (e) { keys = []; }
-    const days = keys.map(function (k) { return String((k && k.name) || k).slice('eb:idx:'.length); }).filter(function (d) { return /^\d{8}$/.test(d) && d < today; }).sort();
+    const daySet = {};
+    for (const k of keys) { const d = String((k && k.name) || k).slice('eb:idx:'.length); if (/^\d{8}$/.test(d)) daySet[d] = 1; }
+    try {
+      let ekeys = null;
+      if (typeof listAllKeysC === 'function') { const lr = await listAllKeysC(env, 'eb:e:', 5000); ekeys = (lr && Array.isArray(lr.keys)) ? lr.keys : null; }
+      if (!ekeys && typeof listAllKeys === 'function') ekeys = await listAllKeys(env, 'eb:e:', 5000);
+      if (Array.isArray(ekeys)) for (const k of ekeys) { const m = /^eb:e:(\d{8}):/.exec(String((k && k.name) || k)); if (m) daySet[m[1]] = 1; }
+    } catch (e) {}
+    const days = Object.keys(daySet).filter(function (d) { return d < today; }).sort();
     for (const d of days) { try { await ebFoldDay(env, d, opts); } catch (e) {} }
     const cutoff = ebDayKey(new Date(now.getTime() - 14 * 86400000));
     for (const d of days) {
       if (d >= cutoff) continue;
-      let ids = null;
-      try { ids = await env.LEADS.get('eb:idx:' + d, { type: 'json' }); } catch (e) {}
-      if (!Array.isArray(ids)) continue;
+      const ids = await ebReconciledDayIds(env, d);
+      if (!ids.length) {
+        /* No records and no index ids: retire a dangling index so the
+           day leaves the enumeration (nothing was pruned because
+           nothing exists — the reconciled set is trivially fully
+           pruned). */
+        try { await env.LEADS.delete('eb:idx:' + d); } catch (e) {}
+        continue;
+      }
+      let failed = 0;
+      const deletedKeys = {};
       for (const id of ids) {
         const seq = String(id).split(':')[1];
-        try { await env.LEADS.delete('eb:e:' + d + ':' + seq); } catch (e) {}
+        if (!seq) { failed++; continue; }
+        try { await env.LEADS.delete('eb:e:' + d + ':' + seq); deletedKeys['eb:e:' + d + ':' + seq] = 1; } catch (e) { failed++; }
+      }
+      if (!failed) {
+        /* Retire only when nothing OUTSIDE the just-deleted set
+           survives: re-scan the record prefix; a key we deleted may
+           still LIST while its delete propagates (harmless — the
+           next night re-deletes it and re-attempts retirement,
+           and the fold guard in ebFoldDay keeps its rollup), but
+           a key we did NOT delete (e.g. a late landing record)
+           blocks retirement so it is pruned by a later night. */
+        let extra = 0;
+        try {
+          let ekeys2 = null;
+          if (typeof listAllKeysC === 'function') { const lr2 = await listAllKeysC(env, 'eb:e:' + d + ':', 5000); ekeys2 = (lr2 && Array.isArray(lr2.keys)) ? lr2.keys : null; }
+          if (!ekeys2 && typeof listAllKeys === 'function') ekeys2 = await listAllKeys(env, 'eb:e:' + d + ':', 5000);
+          if (Array.isArray(ekeys2)) for (const k of ekeys2) { const nm = String((k && k.name) || k); if (!deletedKeys[nm]) extra++; }
+        } catch (e) { extra = 1; }
+        if (!extra) { try { await env.LEADS.delete('eb:idx:' + d); } catch (e) {} }
       }
     }
   } catch (e) {}
 }
-
 /* ---------- 2. System Registry (as data) ----------
    One contract card per system the brain can OBSERVE in this
    deployment (worker code + portal surfaces). Pure data — no
@@ -16032,7 +16205,47 @@ const ACADEMY_B2_BUCKET = 'eh-realty-academy-videos';
 const ACADEMY_B2_ENDPOINT = 's3.ca-east-006.backblazeb2.com';
 const ACADEMY_B2_REGION = 'ca-east-006';
 const ACADEMY_B2_KEY_RE = /^media\/[a-z0-9]+(?:-[a-z0-9]+)*\/(?:en|fa|hi|zh|es)\/[A-Za-z0-9._-]+$/;
-async function academyB2Cfg(env) { try { return await env.LEADS.get('cfg:b2', { type: 'json' }); } catch (e) { return null; } }
+/* Pack R8-U13FIX2 (U-13 v2): split-key storage for cfg:b2 / cfg:r2.
+   The whole-record RMW provision shape part-erased under KV lag
+   (R4-W1 live; R8-U13FIX v1's verify-repair was QC-rejected: a repair
+   put can be re-erased by a twin's slower original put, its settle
+   phase held the guard lock into a staggered twin's 409, and its
+   attempt-0 pinning resurrected records deleted by the lock-free
+   clear routes). The sound shape is single-writer keys + a merged
+   read (the U-2 pattern): each provision writes ONLY its own part
+   key (cfg:<store>:keyId / cfg:<store>:appKey) carrying its payload
+   field + the store's constant stamps. Provisions read through
+   the merged view (for the attempt-0 and verify checks); writes
+   are only to their own part key — no shared-record RMW
+   remains in the provision path, so no write can erase another
+   part, at any lag ordering. academyMergedCfg is the single choke
+   point for every consumer: per-field precedence part key > legacy
+   whole record (cfg:<store>), so existing production legacy records
+   keep working with zero migration; updatedAt = max of the sources;
+   provisionedAt = the legacy record's when present, else — when
+   both parts are present — derived from the later part stamp (the
+   moment the pair completed; a derivation from stored stamps, never
+   an invented credential field). Returns null when nothing exists. */
+async function academyMergedCfg(env, store) {
+  let legacy = null, pk = null, pa = null;
+  try { legacy = await env.LEADS.get('cfg:' + store, { type: 'json' }); } catch (e) {}
+  try { pk = await env.LEADS.get('cfg:' + store + ':keyId', { type: 'json' }); } catch (e) {}
+  try { pa = await env.LEADS.get('cfg:' + store + ':appKey', { type: 'json' }); } catch (e) {}
+  if (!legacy && !pk && !pa) return null;
+  const merged = Object.assign({}, legacy || {});
+  let maxU = (legacy && legacy.updatedAt) || null;
+  for (const p of [pk, pa]) {
+    if (!p) continue;
+    for (const k of Object.keys(p)) { if (k !== 'keyId' && k !== 'appKey' && k !== 'updatedAt' && k !== 'provisionedAt') merged[k] = p[k]; }
+    if (p.updatedAt && (!maxU || p.updatedAt > maxU)) maxU = p.updatedAt;
+  }
+  if (pk && pk.keyId !== undefined) merged.keyId = pk.keyId;
+  if (pa && pa.appKey !== undefined) merged.appKey = pa.appKey;
+  if (merged.provisionedAt === undefined && pk && pa && pk.keyId && pa.appKey) { const pu = (pk.updatedAt && pa.updatedAt) ? (pk.updatedAt > pa.updatedAt ? pk.updatedAt : pa.updatedAt) : (pk.updatedAt || pa.updatedAt); if (pu) merged.provisionedAt = pu; }
+  if (maxU) merged.updatedAt = maxU;
+  return merged;
+}
+async function academyB2Cfg(env) { try { return await academyMergedCfg(env, 'b2'); } catch (e) { return null; } }
 function academyB2Ready(cfg) { return !!(cfg && cfg.keyId && cfg.appKey); }
 async function academyB2Sha256HexBytes(bytes) {
   const buf = await crypto.subtle.digest('SHA-256', bytes);
@@ -16276,7 +16489,7 @@ const ACADEMY_R2_BUCKET = 'eh-realty-academy-videos';
 const ACADEMY_R2_ACCOUNT_ID = '216209568308b78b6b59c701b4da03f1';
 const ACADEMY_R2_ENDPOINT = ACADEMY_R2_ACCOUNT_ID + '.r2.cloudflarestorage.com';
 const ACADEMY_R2_REGION = 'auto';
-async function academyR2Cfg(env) { try { return await env.LEADS.get('cfg:r2', { type: 'json' }); } catch (e) { return null; } }
+async function academyR2Cfg(env) { try { return await academyMergedCfg(env, 'r2'); } catch (e) { return null; } }
 function academyR2Ready(cfg) { return !!(cfg && typeof cfg.keyId === 'string' && cfg.keyId && typeof cfg.appKey === 'string' && cfg.appKey); }
 async function academyR2Request(env, method, key, opts) {
   // One signed R2 S3 call — academyB2Request's twin with the
@@ -25862,7 +26075,7 @@ async function handleRequest(request, env, ctx) {
         } catch (e) { uout.r2 = null; }
       } else uout.r2 = null;
       try { const lvU = await env.LEADS.get('usage:lists:' + utcDay(), { type: 'json' }); uout.kvListsToday = (typeof lvU === 'number') ? lvU : ((lvU && typeof lvU.count === 'number') ? lvU.count : 0); } catch (e) { uout.kvListsToday = null; }
-      try { const b2u = await env.LEADS.get('cfg:b2', { type: 'json' }); uout.b2 = { configured: !!(b2u && b2u.keyId && b2u.appKey) }; } catch (e) { uout.b2 = { configured: false }; }
+      try { const b2u = await academyB2Cfg(env); uout.b2 = { configured: !!(b2u && b2u.keyId && b2u.appKey) }; } catch (e) { uout.b2 = { configured: false }; } // Pack R8-U13FIX2: merged view
       return json(uout, 200, origin);
     }
     /* Pack R2MigProxy (2026-11-12): R2 migration, INTERNAL family —
@@ -31958,13 +32171,69 @@ async function handleRequest(request, env, ctx) {
         // only on the false->true transition. A repeat done-PATCH used
         // to re-emit it and double-count the outcome in brain:predcheck.
         const wasDone = t.done === true;
-        if (d.done !== undefined) t.done = d.done === true;
-        if (d.text !== undefined) { const tx = cleanText(d.text, 200); if (!tx) return json({ ok: false, error: 'validation' }, 400, origin); t.text = tx; }
-        if (d.due !== undefined) { const du = String(d.due).slice(0, 10); if (!/^\d{4}-\d{2}-\d{2}$/.test(du) || isNaN(Date.parse(du + 'T00:00:00Z')) || new Date(Date.parse(du + 'T00:00:00Z')).toISOString().slice(0, 10) !== du) return json({ ok: false, error: 'validation' }, 400, origin); t.due = du; }
-        await siteKvPut(env, 'task:' + tkm[1], JSON.stringify(t));
+        /* Pack R4-W1 (U-1): the mutation this request applies, captured
+           ONCE from the validated body (all validation runs exactly
+           once, before the loop — retries never repeat it), so the
+           bounded write-verify-retry loop below can re-apply the SAME
+           patch onto a freshly re-read record. Validation behaviour is
+           byte-identical to the old inline assignments. */
+        const wantDone = d.done !== undefined ? (d.done === true) : undefined;
+        let wantText;
+        if (d.text !== undefined) { const tx = cleanText(d.text, 200); if (!tx) return json({ ok: false, error: 'validation' }, 400, origin); wantText = tx; }
+        let wantDue;
+        if (d.due !== undefined) { const du = String(d.due).slice(0, 10); if (!/^\d{4}-\d{2}-\d{2}$/.test(du) || isNaN(Date.parse(du + 'T00:00:00Z')) || new Date(Date.parse(du + 'T00:00:00Z')).toISOString().slice(0, 10) !== du) return json({ ok: false, error: 'validation' }, 400, origin); wantDue = du; }
+        const applyTaskPatch = function (rec) {
+          if (wantDone !== undefined) rec.done = wantDone;
+          if (wantText !== undefined) rec.text = wantText;
+          if (wantDue !== undefined) rec.due = wantDue;
+        };
+        /* Pack R4-W1 (U-1): bounded write-verify-retry (max 3
+           attempts), the R3-W1b discipline. This handler has no guard
+           lock, and truly-parallel PATCHes (owner double-tab, plus
+           dealSyncTasks / the rules engine writing the same record
+           family) were live-proven to silently lose one edit while
+           both returned 200 (2 of 3 battery trials). Each attempt
+           applies the captured patch — attempt 0 onto the record read
+           above, retries onto a freshly re-read record (preserving
+           the twin's other fields) — puts, pauses ~400 ms, and
+           verifies the stored record carries every field THIS
+           request set at this request's value. A failed verify means
+           a concurrent whole-record put clobbered ours; re-applying
+           onto the fresh record restores our fields without erasing
+           the twin's.
+           EXHAUSTION: this route's contract has no 409 (no lock was
+           ever taken here, unlike the W1b lead/market-stats handlers
+           whose 409 in_flight shape pre-existed), so no new error is
+           fabricated — the loop falls through and the handler returns
+           200 with the record AS IT STANDS (the freshest re-read),
+           exactly the old response shape; the brainOutcome side-effect
+           below is then judged on that standing record, so a clobbered
+           done=true never double-counts a completion that is not
+           actually stored. */
+        let finalTask = null;
+        for (let tkAttempt = 0; tkAttempt < 3 && !finalTask; tkAttempt++) {
+          let base = t;
+          if (tkAttempt > 0) {
+            await wsafRmwPause(wsafRmwJitter());
+            const fTask = await siteKvGet(env, 'task:' + tkm[1], { type: 'json' });
+            if (!fTask) return json({ ok: false, error: 'not_found' }, 404, origin);
+            base = fTask;
+          }
+          const rec = JSON.parse(JSON.stringify(base));
+          applyTaskPatch(rec);
+          await siteKvPut(env, 'task:' + tkm[1], JSON.stringify(rec));
+          await wsafRmwPause(400);
+          const vTask = await siteKvGet(env, 'task:' + tkm[1], { type: 'json' });
+          let verified = !!vTask;
+          if (verified && wantDone !== undefined && (vTask.done === true) !== wantDone) verified = false;
+          if (verified && wantText !== undefined && vTask.text !== wantText) verified = false;
+          if (verified && wantDue !== undefined && vTask.due !== wantDue) verified = false;
+          if (verified) finalTask = rec;
+          else if (tkAttempt === 2) finalTask = vTask || rec; // exhaustion: return the record as it stands (see header)
+        }
         adminCache.delete('contacts');
-        if (d.done === true && t.done && !wasDone) { try { await brainOutcome(env, { type: 'followup_completed', ref: tkm[1] }); } catch (e) {} } // Portal Brain 2 feedback loop
-        return json({ ok: true, task: t }, 200, origin);
+        if (d.done === true && finalTask.done && !wasDone) { try { await brainOutcome(env, { type: 'followup_completed', ref: tkm[1] }); } catch (e) {} } // Portal Brain 2 feedback loop
+        return json({ ok: true, task: finalTask }, 200, origin);
       }
 
       // ---- admin: past clients (Pack SystemPastClients, System E) ----
@@ -33084,29 +33353,67 @@ async function handleRequest(request, env, ctx) {
         const provLockStripe = await wsafGuardAcquire(env, 'provision:stripe', 15); // Pack W2 (RA-02/RC-02): lock BEFORE the existence read, released in the finally at this handler's end
         if (!provLockStripe) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
-        const cur = (await env.LEADS.get('cfg:stripe', { type: 'json' })) || {};
-        if (cur.webhookSecret) {
-          // Pack StripeBearer: bearer mode NEVER overwrites — first
-          // provision only; an existing record refuses it here,
-          // untouched, ahead of the service repair rule below (which
-          // is unchanged: scopedAuthed + BOTH headers).
-          if (bearerMode) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
-          const viaService = await scopedAuthed(request, env, path, request.method);
-          if (!(viaService && hdrMode && hdrAk.length > 0)) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
-          cur.webhookSecret = ws;
-          cur.apiKey = ak;
-          cur.provisionedAt = new Date().toISOString();
-          cur.repairedAt = cur.provisionedAt;
-          await wsafCfgBackup(env, 'cfg:stripe', await env.LEADS.get('cfg:stripe').catch(function () { return null; }), 'stripe_provision_repair'); // Pack W-SAFETY (C-05): back up the record being repaired over
-          await env.LEADS.put('cfg:stripe', JSON.stringify(cur));
+        /* Pack R4-W1 (U-13): bounded write-verify-retry (max 3
+           attempts) around BOTH write paths below, the R3-W1b
+           discipline. The branch decision (first provision vs the
+           SERVICE repair overwrite) is taken per attempt against
+           the fresh read, with the original rules byte-identical on
+           attempt 0; `stripeKind` remembers which path this call
+           took so a retry can tell its own late-landing write
+           (stored webhookSecret === ws, plus apiKey === ak on the
+           repair path / when one was supplied on the first path)
+           from a concurrent winner's (a DIFFERENT stored secret on
+           the first-provision path still 409s already_provisioned
+           and is never overwritten — the brain-provision W1b rule;
+           on the repair path a mismatch simply re-applies the
+           deliberate repair onto the fresh record). A verify read
+           with NO secret after our put means a twin's whole-record
+           put erased ours: re-apply onto the fresh record and put
+           again. Backup-before-write runs per attempt (the W-SAFETY
+           C-05 / W2 RA-02 discipline, unchanged in kind); the audit
+           fires exactly once, only after a verified write, in the
+           original per-path shape. Exhaustion -> 409 in_flight
+           (this handler's pre-existing lock-contention shape). */
+        let stripeKind = null; // 'first' | 'repair', set by the writing attempt
+        let stripeDone = null;
+        for (let stripeAttempt = 0; stripeAttempt < 3 && !stripeDone; stripeAttempt++) {
+          if (stripeAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+          const cur = (await env.LEADS.get('cfg:stripe', { type: 'json' })) || {};
+          if (cur.webhookSecret) {
+            if (stripeAttempt > 0 && stripeKind && cur.webhookSecret === ws && (stripeKind === 'repair' ? cur.apiKey === ak : (!ak || cur.apiKey === ak))) { stripeDone = { repaired: stripeKind === 'repair' }; break; }
+            if (stripeAttempt > 0 && stripeKind === 'first') return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+            // Pack StripeBearer: bearer mode NEVER overwrites — first
+            // provision only; an existing record refuses it here,
+            // untouched, ahead of the service repair rule below (which
+            // is unchanged: scopedAuthed + BOTH headers).
+            if (bearerMode) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+            const viaService = await scopedAuthed(request, env, path, request.method);
+            if (!(viaService && hdrMode && hdrAk.length > 0)) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+            stripeKind = 'repair';
+            cur.webhookSecret = ws;
+            cur.apiKey = ak;
+            cur.provisionedAt = new Date().toISOString();
+            cur.repairedAt = cur.provisionedAt;
+            await wsafCfgBackup(env, 'cfg:stripe', await env.LEADS.get('cfg:stripe').catch(function () { return null; }), 'stripe_provision_repair'); // Pack W-SAFETY (C-05): back up the record being repaired over
+            await env.LEADS.put('cfg:stripe', JSON.stringify(cur));
+          } else {
+            stripeKind = 'first';
+            cur.webhookSecret = ws;
+            if (ak) cur.apiKey = ak;
+            cur.provisionedAt = new Date().toISOString();
+            await wsafCfgBackup(env, 'cfg:stripe', await env.LEADS.get('cfg:stripe').catch(function () { return null; }), 'stripe_provision'); // Pack W2 (RA-02): the first/session-path overwrite now routes through the same backup-before-write helper as config POST (it previously wrote no cfgbackup)
+            await env.LEADS.put('cfg:stripe', JSON.stringify(cur));
+          }
+          await wsafRmwPause(400);
+          const stripeVerify = (await env.LEADS.get('cfg:stripe', { type: 'json' })) || {};
+          if (stripeVerify.webhookSecret === ws && (stripeKind === 'repair' ? stripeVerify.apiKey === ak : (!ak || stripeVerify.apiKey === ak))) stripeDone = { repaired: stripeKind === 'repair' };
+          else if (stripeVerify.webhookSecret && stripeKind === 'first') return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+        }
+        if (!stripeDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        if (stripeDone.repaired) {
           try { await acadAuditPut(env, JSON.stringify({ action: 'stripe_provision_repair', target: 'cfg:stripe', ip: ip, at: new Date().toISOString(), detail: { via: 'service_headers' } })); } catch (e) {}
           return json({ ok: true, apiKeyStored: true, repaired: true }, 200, origin);
         }
-        cur.webhookSecret = ws;
-        if (ak) cur.apiKey = ak;
-        cur.provisionedAt = new Date().toISOString();
-        await wsafCfgBackup(env, 'cfg:stripe', await env.LEADS.get('cfg:stripe').catch(function () { return null; }), 'stripe_provision'); // Pack W2 (RA-02): the first/session-path overwrite now routes through the same backup-before-write helper as config POST (it previously wrote no cfgbackup)
-        await env.LEADS.put('cfg:stripe', JSON.stringify(cur));
         if (bearerMode) { try { await acadAuditPut(env, JSON.stringify({ action: 'stripe_provision', target: 'cfg:stripe', ip: ip, at: new Date().toISOString(), detail: { via: 'bearer' } })); } catch (e) {} }
         return json({ ok: true, apiKeyStored: !!ak }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:stripe', provLockStripe); }
@@ -33197,8 +33504,12 @@ async function handleRequest(request, env, ctx) {
         try { db2 = await request.json(); } catch (e) {}
         if (!db2 || db2.confirm !== 'clear-b2' || Object.keys(db2).length !== 1) return json({ ok: false, error: 'validation' }, 400, origin);
         const curB2 = await env.LEADS.get('cfg:b2');
-        if (curB2 === null) return json({ ok: true, cleared: false }, 200, origin);
+        const curB2K = await env.LEADS.get('cfg:b2:keyId'); // Pack R8-U13FIX2: split-key parts are cleared with the legacy record
+        const curB2A = await env.LEADS.get('cfg:b2:appKey');
+        if (curB2 === null && curB2K === null && curB2A === null) return json({ ok: true, cleared: false }, 200, origin);
         await env.LEADS.delete('cfg:b2');
+        await env.LEADS.delete('cfg:b2:keyId');
+        await env.LEADS.delete('cfg:b2:appKey');
         try { await acadAuditPut(env, JSON.stringify({ action: 'b2_clear', target: 'cfg:b2', ip: ip, at: new Date().toISOString(), detail: { via: viaClearB2 } })); } catch (e) {}
         return json({ ok: true, cleared: true }, 200, origin);
       }
@@ -33241,8 +33552,12 @@ async function handleRequest(request, env, ctx) {
         try { dr2 = await request.json(); } catch (e) {}
         if (!dr2 || dr2.confirm !== 'clear-r2' || Object.keys(dr2).length !== 1) return json({ ok: false, error: 'validation' }, 400, origin);
         const curR2 = await env.LEADS.get('cfg:r2');
-        if (curR2 === null) return json({ ok: true, cleared: false }, 200, origin);
+        const curR2K = await env.LEADS.get('cfg:r2:keyId'); // Pack R8-U13FIX2: split-key parts are cleared with the legacy record
+        const curR2A = await env.LEADS.get('cfg:r2:appKey');
+        if (curR2 === null && curR2K === null && curR2A === null) return json({ ok: true, cleared: false }, 200, origin);
         await env.LEADS.delete('cfg:r2');
+        await env.LEADS.delete('cfg:r2:keyId');
+        await env.LEADS.delete('cfg:r2:appKey');
         try { await acadAuditPut(env, JSON.stringify({ action: 'r2_clear', target: 'cfg:r2', ip: ip, at: new Date().toISOString(), detail: { via: viaClearR2 } })); } catch (e) {}
         return json({ ok: true, cleared: true }, 200, origin);
       }
@@ -33621,11 +33936,36 @@ async function handleRequest(request, env, ctx) {
         const provLockVideo = await wsafGuardAcquire(env, 'provision:video', 15); // Pack W2 (RA-02/RC-02)
         if (!provLockVideo) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
-        const cur = (await env.LEADS.get('cfg:video', { type: 'json' })) || {};
-        if (cur.tokenSecret) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
-        cur.tokenSecret = sec;
-        cur.provisionedAt = new Date().toISOString();
-        await env.LEADS.put('cfg:video', JSON.stringify(cur));
+        /* Pack R4-W1 (U-13): bounded write-verify-retry (max 3
+           attempts), the R3-W1b braindoor discipline. `sec` was
+           minted/resolved ONCE above, before the lock, so a retry
+           never changes the value this call stores. Each attempt
+           re-reads fresh: a tokenSecret equal to `sec` on a retry is
+           our own earlier attempt landing late (verified success);
+           a DIFFERENT stored tokenSecret is a completed concurrent
+           provision and still 409s (never overwritten — the
+           brain-provision W1b rule); an absent tokenSecret after our
+           put means a twin's whole-record put erased ours, so the
+           secret is re-applied onto the fresh record and put again.
+           The audit fires exactly once, only after a verified write.
+           Exhaustion -> 409 in_flight (pre-existing lock shape). */
+        let videoDone = false;
+        for (let videoAttempt = 0; videoAttempt < 3 && !videoDone; videoAttempt++) {
+          if (videoAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+          const cur = (await env.LEADS.get('cfg:video', { type: 'json' })) || {};
+          if (cur.tokenSecret) {
+            if (videoAttempt > 0 && cur.tokenSecret === sec) { videoDone = true; break; }
+            return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+          }
+          cur.tokenSecret = sec;
+          cur.provisionedAt = new Date().toISOString();
+          await env.LEADS.put('cfg:video', JSON.stringify(cur));
+          await wsafRmwPause(400);
+          const videoVerify = (await env.LEADS.get('cfg:video', { type: 'json' })) || {};
+          if (videoVerify.tokenSecret === sec) videoDone = true;
+          else if (videoVerify.tokenSecret) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+        }
+        if (!videoDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try { await acadAuditPut(env, JSON.stringify({ action: 'video_provision', target: 'cfg:video', ip: ip, at: new Date().toISOString(), detail: { via: viaService ? 'service_generated' : (supplied ? 'session' : 'session_generated') } })); } catch (e) {}
         return json({ ok: true }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:video', provLockVideo); }
@@ -34024,43 +34364,82 @@ async function handleRequest(request, env, ctx) {
         const provLockB2 = await wsafGuardAcquire(env, 'provision:b2', 15); // Pack W2 (RA-02/RC-02)
         if (!provLockB2) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
-        const cur = (await env.LEADS.get('cfg:b2', { type: 'json' })) || {};
-        if (cur[part]) return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
-        const authH = request.headers.get('Authorization') || '';
-        const bm = authH.match(/^Bearer (.+)$/);
-        const bearer = bm ? bm[1] : '';
-        let value = ''; // Pack W-SAFETY (B-05): the dead viaService re-check is removed with the dead admission leg above
-        if (/^[0-9a-f]{64}$/.test(bearer)) {
-          // An ADMIN SESSION occupies the Bearer slot (the route sits
-          // behind the admin gate, which has already authenticated the
-          // caller): the value rides the BODY — the owner path.
-          value = String(d.value || '');
-        } else if (bearer) {
-          // The Bearer IS the value (the agent path): how the vault
-          // surrogate reaches the worker in its REGISTERED placement.
-          // The scoped token itself (48 hex) must never be stored as a
-          // key part — a bare service call with no distinct value is a
-          // probe, not a provision.
-          if (/^[0-9a-f]{48}$/.test(bearer)) return json({ ok: false, error: 'validation' }, 400, origin);
-          // Pack AcademyBuildA (Scan L3-N6): the value-bearer shape
-          // is CLOSED — a bearer that is neither the owner session
-          // nor the service credential is not honoured here and can
-          // never become a stored key part. (Admission above
-          // already refuses it; this is the defence in depth.)
-          return json({ ok: false, error: 'unauthorized' }, 401, origin);
-        } else {
-          value = String(d.value || '');
+        /* Pack R8-U13FIX2 (U-13 v2): split-key provision. The value is
+           extracted and validated EXACTLY ONCE, on attempt 0, after the
+           already_provisioned check against the MERGED view (part keys
+           + legacy) — the original 409-before-validation order is
+           preserved, and a part present in EITHER store refuses (409,
+           never overwritten; rotation = clear + provision). The write
+           itself is a single put to THIS part's own key
+           (cfg:b2:<part>) carrying only the payload field +
+           this store's constant stamps: the write itself needs no
+           sibling read and no whole-record RMW, so a concurrent twin
+           leg — at any KV visibility lag, staggered or parallel —
+           cannot erase this part and this leg cannot erase the twin's
+           (the v1 verify-repair failure mode is impossible by
+           construction: there is no shared record to overwrite).
+           Verification re-reads THIS part key only (a part holding a
+           DIFFERENT value on a retry is a completed concurrent
+           provision of the same part and still 409s; holding THIS
+           value is our own late-landing write). The guard lock is
+           held only for the base's original ~0.4 s verify window —
+           no settle phase. Audit fires exactly once after a verified
+           write; `complete` is computed from a merged read (advisory:
+           it may be briefly stale under lag; the SETTLED merged view
+           is the guarantee). Exhaustion -> 409 in_flight (the
+           pre-existing shape). */
+        let b2Value = '';
+        let b2Bearer = '';
+        let b2Done = null;
+        for (let b2Attempt = 0; b2Attempt < 3 && !b2Done; b2Attempt++) {
+          if (b2Attempt > 0) await wsafRmwPause(wsafRmwJitter());
+          const cur = (await academyMergedCfg(env, 'b2')) || {};
+          if (cur[part]) {
+            if (b2Attempt > 0 && cur[part] === b2Value) { b2Done = cur; break; }
+            return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
+          }
+          if (b2Attempt === 0) {
+            const authH = request.headers.get('Authorization') || '';
+            const bm = authH.match(/^Bearer (.+)$/);
+            b2Bearer = bm ? bm[1] : '';
+            // Pack W-SAFETY (B-05): the dead viaService re-check is removed with the dead admission leg above
+            if (/^[0-9a-f]{64}$/.test(b2Bearer)) {
+              // An ADMIN SESSION occupies the Bearer slot (the route sits
+              // behind the admin gate, which has already authenticated the
+              // caller): the value rides the BODY — the owner path.
+              b2Value = String(d.value || '');
+            } else if (b2Bearer) {
+              // The Bearer IS the value (the agent path): how the vault
+              // surrogate reaches the worker in its REGISTERED placement.
+              // The scoped token itself (48 hex) must never be stored as a
+              // key part — a bare service call with no distinct value is a
+              // probe, not a provision.
+              if (/^[0-9a-f]{48}$/.test(b2Bearer)) return json({ ok: false, error: 'validation' }, 400, origin);
+              // Pack AcademyBuildA (Scan L3-N6): the value-bearer shape
+              // is CLOSED — a bearer that is neither the owner session
+              // nor the service credential is not honoured here and can
+              // never become a stored key part. (Admission above
+              // already refuses it; this is the defence in depth.)
+              return json({ ok: false, error: 'unauthorized' }, 401, origin);
+            } else {
+              b2Value = String(d.value || '');
+            }
+            if (part === 'keyId' && !/^[0-9a-f]{12,64}$/.test(b2Value)) return json({ ok: false, error: 'validation' }, 400, origin);
+            if (part === 'appKey' && (b2Value.length < 16 || b2Value.length > 128)) return json({ ok: false, error: 'validation' }, 400, origin);
+          }
+          const b2PartRec = {};
+          b2PartRec[part] = b2Value;
+          b2PartRec.bucket = ACADEMY_B2_BUCKET;
+          b2PartRec.endpoint = ACADEMY_B2_ENDPOINT;
+          b2PartRec.updatedAt = new Date().toISOString();
+          await env.LEADS.put('cfg:b2:' + part, JSON.stringify(b2PartRec));
+          await wsafRmwPause(400);
+          const b2Verify = (await env.LEADS.get('cfg:b2:' + part, { type: 'json' })) || {};
+          if (b2Verify[part] === b2Value) b2Done = (await academyMergedCfg(env, 'b2')) || b2Verify;
         }
-        if (part === 'keyId' && !/^[0-9a-f]{12,64}$/.test(value)) return json({ ok: false, error: 'validation' }, 400, origin);
-        if (part === 'appKey' && (value.length < 16 || value.length > 128)) return json({ ok: false, error: 'validation' }, 400, origin);
-        cur[part] = value;
-        cur.bucket = ACADEMY_B2_BUCKET;
-        cur.endpoint = ACADEMY_B2_ENDPOINT;
-        if (cur.keyId && cur.appKey && !cur.provisionedAt) cur.provisionedAt = new Date().toISOString();
-        cur.updatedAt = new Date().toISOString();
-        await env.LEADS.put('cfg:b2', JSON.stringify(cur));
-        try { await acadAuditPut(env, JSON.stringify({ action: 'b2_provision', target: 'cfg:b2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(bearer) || !bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
-        return json({ ok: true, part: part, complete: !!(cur.keyId && cur.appKey) }, 200, origin);
+        if (!b2Done) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try { await acadAuditPut(env, JSON.stringify({ action: 'b2_provision', target: 'cfg:b2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(b2Bearer) || !b2Bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
+        return json({ ok: true, part: part, complete: !!(b2Done.keyId && b2Done.appKey) }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:b2', typeof provLockB2 !== 'undefined' ? provLockB2 : null); await wsafGuardRelease(env, 'provision:r2', typeof provLockR2 !== 'undefined' ? provLockR2 : null); }
       }
       // Pack EB-8-R2-READLEG (2026-11-30): POST
@@ -34107,46 +34486,84 @@ async function handleRequest(request, env, ctx) {
         const provLockR2 = await wsafGuardAcquire(env, 'provision:r2', 15); // Pack W2 (RA-02/RC-02)
         if (!provLockR2) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
-        const cur = (await env.LEADS.get('cfg:r2', { type: 'json' })) || {};
-        if (cur[part]) return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
-        const authH = request.headers.get('Authorization') || '';
-        const bm = authH.match(/^Bearer (.+)$/);
-        const bearer = bm ? bm[1] : '';
-        const viaService = await scopedAuthed(request, env, path, request.method);
-        let value = '';
-        if (/^[0-9a-f]{64}$/.test(bearer)) {
-          // An ADMIN SESSION occupies the Bearer slot (the route sits
-          // behind the admin gate, which has already authenticated the
-          // caller): the value rides the BODY — the owner path.
-          value = String(d.value || '');
-        } else if (bearer) {
-          // The Bearer IS the value (the agent path): how the vault
-          // surrogate reaches the worker in its REGISTERED placement.
-          // The scoped token itself (48 hex) must never be stored as a
-          // key part — a bare service call with no distinct value is a
-          // probe, not a provision.
-          if (/^[0-9a-f]{48}$/.test(bearer)) return json({ ok: false, error: 'validation' }, 400, origin);
-          // Pack AcademyBuildA (Scan L3-N6): the value-bearer shape
-          // is CLOSED — a bearer that is neither the owner session
-          // nor the service credential is not honoured here and can
-          // never become a stored key part. (Admission above
-          // already refuses it; this is the defence in depth.)
-          return json({ ok: false, error: 'unauthorized' }, 401, origin);
-        } else {
-          value = String(d.value || '');
+        /* Pack R8-U13FIX2 (U-13 v2): split-key provision. The value is
+           extracted and validated EXACTLY ONCE, on attempt 0, after the
+           already_provisioned check against the MERGED view (part keys
+           + legacy) — the original 409-before-validation order is
+           preserved, and a part present in EITHER store refuses (409,
+           never overwritten; rotation = clear + provision). The write
+           itself is a single put to THIS part's own key
+           (cfg:r2:<part>) carrying only the payload field +
+           this store's constant stamps: the write itself needs no
+           sibling read and no whole-record RMW, so a concurrent twin
+           leg — at any KV visibility lag, staggered or parallel —
+           cannot erase this part and this leg cannot erase the twin's
+           (the v1 verify-repair failure mode is impossible by
+           construction: there is no shared record to overwrite).
+           Verification re-reads THIS part key only (a part holding a
+           DIFFERENT value on a retry is a completed concurrent
+           provision of the same part and still 409s; holding THIS
+           value is our own late-landing write). The guard lock is
+           held only for the base's original ~0.4 s verify window —
+           no settle phase. Audit fires exactly once after a verified
+           write; `complete` is computed from a merged read (advisory:
+           it may be briefly stale under lag; the SETTLED merged view
+           is the guarantee). Exhaustion -> 409 in_flight (the
+           pre-existing shape). */
+        let r2Value = '';
+        let r2Bearer = '';
+        let r2Done = null;
+        for (let r2Attempt = 0; r2Attempt < 3 && !r2Done; r2Attempt++) {
+          if (r2Attempt > 0) await wsafRmwPause(wsafRmwJitter());
+          const cur = (await academyMergedCfg(env, 'r2')) || {};
+          if (cur[part]) {
+            if (r2Attempt > 0 && cur[part] === r2Value) { r2Done = cur; break; }
+            return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
+          }
+          if (r2Attempt === 0) {
+            const authH = request.headers.get('Authorization') || '';
+            const bm = authH.match(/^Bearer (.+)$/);
+            r2Bearer = bm ? bm[1] : '';
+            const viaService = await scopedAuthed(request, env, path, request.method);
+            if (/^[0-9a-f]{64}$/.test(r2Bearer)) {
+              // An ADMIN SESSION occupies the Bearer slot (the route sits
+              // behind the admin gate, which has already authenticated the
+              // caller): the value rides the BODY — the owner path.
+              r2Value = String(d.value || '');
+            } else if (r2Bearer) {
+              // The Bearer IS the value (the agent path): how the vault
+              // surrogate reaches the worker in its REGISTERED placement.
+              // The scoped token itself (48 hex) must never be stored as a
+              // key part — a bare service call with no distinct value is a
+              // probe, not a provision.
+              if (/^[0-9a-f]{48}$/.test(r2Bearer)) return json({ ok: false, error: 'validation' }, 400, origin);
+              // Pack AcademyBuildA (Scan L3-N6): the value-bearer shape
+              // is CLOSED — a bearer that is neither the owner session
+              // nor the service credential is not honoured here and can
+              // never become a stored key part. (Admission above
+              // already refuses it; this is the defence in depth.)
+              return json({ ok: false, error: 'unauthorized' }, 401, origin);
+            } else {
+              r2Value = String(d.value || '');
+            }
+            if (part === 'keyId' && !/^[0-9a-f]{12,64}$/.test(r2Value)) return json({ ok: false, error: 'validation' }, 400, origin);
+            if (part === 'appKey' && (r2Value.length < 16 || r2Value.length > 128)) return json({ ok: false, error: 'validation' }, 400, origin);
+          }
+          const r2PartRec = {};
+          r2PartRec[part] = r2Value;
+          r2PartRec.bucket = ACADEMY_R2_BUCKET;
+          r2PartRec.endpoint = ACADEMY_R2_ENDPOINT;
+          r2PartRec.accountId = ACADEMY_R2_ACCOUNT_ID;
+          r2PartRec.region = ACADEMY_R2_REGION;
+          r2PartRec.updatedAt = new Date().toISOString();
+          await env.LEADS.put('cfg:r2:' + part, JSON.stringify(r2PartRec));
+          await wsafRmwPause(400);
+          const r2Verify = (await env.LEADS.get('cfg:r2:' + part, { type: 'json' })) || {};
+          if (r2Verify[part] === r2Value) r2Done = (await academyMergedCfg(env, 'r2')) || r2Verify;
         }
-        if (part === 'keyId' && !/^[0-9a-f]{12,64}$/.test(value)) return json({ ok: false, error: 'validation' }, 400, origin);
-        if (part === 'appKey' && (value.length < 16 || value.length > 128)) return json({ ok: false, error: 'validation' }, 400, origin);
-        cur[part] = value;
-        cur.bucket = ACADEMY_R2_BUCKET;
-        cur.endpoint = ACADEMY_R2_ENDPOINT;
-        cur.accountId = ACADEMY_R2_ACCOUNT_ID;
-        cur.region = ACADEMY_R2_REGION;
-        if (cur.keyId && cur.appKey && !cur.provisionedAt) cur.provisionedAt = new Date().toISOString();
-        cur.updatedAt = new Date().toISOString();
-        await env.LEADS.put('cfg:r2', JSON.stringify(cur));
-        try { await acadAuditPut(env, JSON.stringify({ action: 'r2_provision', target: 'cfg:r2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(bearer) || !bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
-        return json({ ok: true, part: part, complete: !!(cur.keyId && cur.appKey) }, 200, origin);
+        if (!r2Done) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try { await acadAuditPut(env, JSON.stringify({ action: 'r2_provision', target: 'cfg:r2', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (/^[0-9a-f]{64}$/.test(r2Bearer) || !r2Bearer) ? 'session' : 'service_bearer' } })); } catch (e) {}
+        return json({ ok: true, part: part, complete: !!(r2Done.keyId && r2Done.appKey) }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:b2', typeof provLockB2 !== 'undefined' ? provLockB2 : null); await wsafGuardRelease(env, 'provision:r2', typeof provLockR2 !== 'undefined' ? provLockR2 : null); }
       }
       if (path === '/api/admin/academy/security-flags' && request.method === 'GET') {
@@ -34179,7 +34596,7 @@ async function handleRequest(request, env, ctx) {
         // (see the helper) — and the probe result gains a `variant`
         // echo. Any other v (or none) keeps the B2Probe behaviour
         // exactly, including the response shape.
-        const cfg = (await env.LEADS.get('cfg:b2', { type: 'json' })) || {};
+        const cfg = (await academyB2Cfg(env)) || {}; // Pack R8-U13FIX2: merged view (part keys > legacy)
         const out = { ok: true, configured: !!(cfg.keyId && cfg.appKey), keyIdConfigured: !!cfg.keyId, appKeyConfigured: !!cfg.appKey, bucket: cfg.bucket || null, endpoint: cfg.endpoint || null, provisionedAt: cfg.provisionedAt || null };
         if (url.searchParams.get('probe') === '1') {
           const pv = url.searchParams.get('v');
@@ -34197,7 +34614,7 @@ async function handleRequest(request, env, ctx) {
         // failure here instead of surfacing as a silent playback
         // 404. Admission is the generic admin gate (owner session
         // or the SERVICE credential), exactly as b2-status.
-        const cfg = (await env.LEADS.get('cfg:r2', { type: 'json' })) || {};
+        const cfg = (await academyR2Cfg(env)) || {}; // Pack R8-U13FIX2: merged view (part keys > legacy)
         const out = { ok: true, configured: !!(cfg.keyId && cfg.appKey), keyIdConfigured: !!cfg.keyId, appKeyConfigured: !!cfg.appKey, bucket: cfg.bucket || null, endpoint: cfg.endpoint || null, accountId: cfg.accountId || null, region: cfg.region || null, provisionedAt: cfg.provisionedAt || null };
         if (url.searchParams.get('probe') === '1') {
           out.probe = await academyR2Probe(env);
@@ -35118,6 +35535,14 @@ async function handleRequest(request, env, ctx) {
         if (!cfgLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
         const cfgPrevS = await env.LEADS.get('cfg:' + key).catch(function () { return null; });
+        /* Pack R8-U13FIX2: for r2/b2 the effective record may live
+           ONLY in the split part keys (no legacy record). The brick
+           guards below key off cfgPrevS (the legacy raw read), so a
+           parts-only record would slip an empty/all-empty replace
+           past them; refuse that shape here against the merged view.
+           A non-empty replace proceeds to the authoritative write
+           below (legacy put + part deletes). */
+        if ((key === 'r2' || key === 'b2') && !cfgPrevS) { const cfgMergedPrev = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgMergedPrev && Object.keys(cfgMergedPrev).length > 0) { const cfgPostedKeys = Object.keys(d.value); const cfgAllEmpty = cfgPostedKeys.length === 0 || cfgPostedKeys.every(function (kE2) { const vE2 = d.value[kE2]; return vE2 === '' || vE2 === null || (Array.isArray(vE2) && vE2.length === 0) || (typeof vE2 === 'string' && vE2.trim() === '') || (vE2 !== null && typeof vE2 === 'object' && !Array.isArray(vE2) && Object.keys(vE2).length === 0); }); if (cfgAllEmpty) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } }
         /* Pack W-SAFETY (C-01): brick guard — an empty-object {} body
            may not replace a NON-EMPTY existing record (that shape
            silently bricks the subsystem reading the record: Brain,
@@ -35169,6 +35594,14 @@ async function handleRequest(request, env, ctx) {
         }
         const cfgBk = await wsafCfgBackup(env, 'cfg:' + key, cfgPrevS, 'config_set'); // Pack W-SAFETY (C-01): backup-before-write (cfgbackup:cfg:<key>:<ts>, newest 5, 90-day TTL)
         await siteKvPut(env, 'cfg:' + key, JSON.stringify(cfgWriteVal), { baseHash: cfgPrevS ? await sha256hex(cfgPrevS) : null }); // Pack SiteKvSpillway: only allow-listed non-secret cfg (cfg:platform) actually spills; secret-bearing keys degrade to the raw put inside siteKvPut
+        /* Pack R8-U13FIX2: for r2/b2 the POST is an authoritative
+           whole-record REPLACE: the legacy record written above wins
+           only if the split part keys are removed in the same
+           request — otherwise a stale part would override the fresh
+           legacy fields per-field in the merged view forever. A
+           provision landing AFTER these deletes writes a fresh part
+           that correctly overrides only its own field. */
+        if (key === 'r2' || key === 'b2') { try { await env.LEADS.delete('cfg:' + key + ':keyId'); } catch (e) {} try { await env.LEADS.delete('cfg:' + key + ':appKey'); } catch (e) {} }
         await acadAuditPut(env, JSON.stringify({ action: 'config_set', target: key, ip: ip, at: new Date().toISOString(), detail: { prevHash: cfgBk ? cfgBk.prevHash : null, prevLen: cfgBk ? cfgBk.prevLen : 0, backupKey: cfgBk ? cfgBk.backupKey : null } })); // Pack W-SAFETY (C-01): audit carries the previous value's hash/length + backup key
         return json({ ok: true }, 200, origin);
         } finally { await wsafGuardRelease(env, 'config:' + key, cfgLock); }
@@ -35178,7 +35611,8 @@ async function handleRequest(request, env, ctx) {
         if (key === 'gcalerr') { const gv = await env.LEADS.get('gcalerr', { type: 'json' }); const safe = gv ? { at: gv.at || '', step: gv.step || '', status: gv.status || 0, note: String(gv.note || gv.error || gv.message || '').replace(/Bearer\s+\S+/gi, 'Bearer [redacted]').replace(/([?&](?:key|token|access_token|secret|api_key)=)[^&\s]+/gi, '$1[redacted]').slice(0, 200) } : null; return json({ ok: true, value: safe }, 200, origin); }
         if (!key) return json({ ok: false, error: 'validation' }, 400, origin);
         if (CFG_KEYS.indexOf(key) === -1) return json({ ok: true, value: null }, 200, origin); // existence probes only for the known keys (cycle 29, Claude L13)
-        const has = (await env.LEADS.get('cfg:' + key)) !== null;
+        let has = (await env.LEADS.get('cfg:' + key)) !== null;
+        if (!has && (key === 'r2' || key === 'b2')) has = !!(await academyMergedCfg(env, key)); // Pack R8-U13FIX2: a parts-only record is configured too
         return json({ ok: true, value: has ? { configured: true } : null }, 200, origin);
       }
 
