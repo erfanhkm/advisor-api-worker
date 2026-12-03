@@ -4762,6 +4762,15 @@ async function eb3ActOne(env, ref, action, body, ip) {
     const rec = await env.LEADS.get('eb8:card:' + id, { type: 'json' });
     if (!rec) return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
     if (action === 'reject') {
+      /* Pack R6-S-01: mirror the approve branch's state guard
+         EXACTLY (same condition, same 409 shape) — reject is a
+         decision on a PROPOSED card, exactly like approve.
+         Without it, a sequential approve -> reject flipped an
+         already-decided (approved-executed) card back to
+         dismissed: the executed fix cannot be un-executed, but
+         the card record and the eb:decision: ledger then lied.
+         Same shape as R5-S-01 (R5-W2) on the promise surface. */
+      if (rec.state !== 'proposed') return done(409, false, 'refused', 'not_proposed');
       rec.state = 'dismissed'; rec.decidedAt = new Date().toISOString();
       if (!eb3Counted(env)) { try { await env.LEADS.put('eb8:card:' + id, JSON.stringify(rec)); } catch (e) {} }
       if (rec.fixId) { const fx = await env.LEADS.get('eb8:fix:' + rec.fixId, { type: 'json' }).catch(function () { return null; }); if (fx && fx.state === 'proposed') { fx.state = 'rejected'; fx.decidedAt = new Date().toISOString(); try { await env.LEADS.put('eb8:fix:' + rec.fixId, JSON.stringify(fx)); } catch (e) {} } }
@@ -4787,6 +4796,14 @@ async function eb3ActOne(env, ref, action, body, ip) {
     const rec = await env.LEADS.get('eb:voicecmd:' + id, { type: 'json' });
     if (!rec) return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
     if (action === 'reject') {
+      /* Pack R6-S-01: mirror the approve branch's state guard
+         EXACTLY (same condition, same 409 shape) — reject is a
+         decision on a PROPOSED command, exactly like approve.
+         Without it, a sequential approve -> reject flipped an
+         already-executed command's record to rejected while
+         its execution (and rec.execution) stood. Same shape as
+         R5-S-01 (R5-W2) on the promise surface. */
+      if (rec.state !== 'proposed') return done(409, false, 'refused', 'not_proposed');
       rec.state = 'rejected'; rec.decidedAt = new Date().toISOString();
       if (!eb3Counted(env)) { try { await env.LEADS.put('eb:voicecmd:' + id, JSON.stringify(rec)); } catch (e) {} }
       return done(200, true, 'rejected', '', { via: 'proposal-state' });
