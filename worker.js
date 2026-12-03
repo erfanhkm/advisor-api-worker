@@ -3312,8 +3312,22 @@ async function ebEmitBatch(env, events, opts) {
     const now = opts.now ? new Date(opts.now) : new Date();
     const day = ebDayKey(now);
     const idxKey = 'eb:idx:' + day;
-    let ids = null;
-    try { ids = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) {}
+    /* Pack R6-N1 (R5-N1): track success of the INITIAL index read.
+       A thrown read proves nothing about the index — treating it as
+       an empty index (the old fail-open shape) made the initial put
+       below overwrite the whole day index with only this batch's
+       ids, and the R5-W1 verify loop could never restore the lost
+       pre-existing ids (it only repairs THIS batch's missing ids,
+       and it breaks as soon as they are present). A SUCCESSFUL
+       null/non-array read keeps the original semantics (genuinely
+       empty index). On a failed initial read the records are still
+       written (their keys are collision-proof since R4-W1: seq +
+       randHex(4) suffix) but the initial index put is SKIPPED; the
+       verify loop below then indexes this batch from a successful
+       read, or — if every verify read also fails — no index put
+       happens at all and the stored index stays byte-identical. */
+    let ids = null, initOk = true;
+    try { ids = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) { initOk = false; }
     if (!Array.isArray(ids)) ids = [];
     const out = [];
     for (const ev of events) {
@@ -3336,7 +3350,10 @@ async function ebEmitBatch(env, events, opts) {
       ids.push(rec.id);
       out.push(rec);
     }
-    await env.LEADS.put(idxKey, JSON.stringify(ids));
+    if (initOk) await env.LEADS.put(idxKey, JSON.stringify(ids));
+    /* R6-N1: on a failed initial read there is deliberately NO
+       initial index put — `ids` is only this batch, and putting it
+       would truncate the day index. The verify loop is the writer. */
     /* Pack R4-W1 (U-2): bounded write-verify-retry of the INDEX
        (max 5 attempts — a wider bound than W1b's 3, because this is
        the file's highest-frequency RMW and the battery leg is 8
