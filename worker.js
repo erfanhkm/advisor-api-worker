@@ -3355,15 +3355,25 @@ async function ebEmitBatch(env, events, opts) {
        see, never silently overwritten events. */
     for (let ebAttempt = 0; ebAttempt < 5; ebAttempt++) {
       await wsafRmwPause(400);
-      let vIds = null;
-      try { vIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) {}
+      /* Pack R5-W1 (N-4): track read success per attempt. A FAILED
+         (thrown) read proves nothing about the index — it must never
+         be treated as an empty index for a WRITE decision, or the
+         repair put below would truncate the whole day index to only
+         this batch's ids. A SUCCESSFUL null/non-array read keeps the
+         original semantics (genuinely empty index). On any failed
+         read, skip THIS attempt's repair put (records already
+         written stay); the loop may still retry reads next attempt. */
+      let vIds = null, vOk = true;
+      try { vIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) { vOk = false; }
+      if (!vOk) continue;
       if (!Array.isArray(vIds)) vIds = [];
       const missing = out.filter(function (r) { return vIds.indexOf(r.id) < 0; });
       if (!missing.length) break;
       if (ebAttempt === 4) break;
       await wsafRmwPause(wsafRmwJitter());
-      let fIds = null;
-      try { fIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) {}
+      let fIds = null, fOk = true;
+      try { fIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) { fOk = false; }
+      if (!fOk) continue;
       if (!Array.isArray(fIds)) fIds = vIds;
       for (const r of missing) if (fIds.indexOf(r.id) < 0) fIds.push(r.id);
       await env.LEADS.put(idxKey, JSON.stringify(fIds));
@@ -32229,10 +32239,25 @@ async function handleRequest(request, env, ctx) {
           if (verified && wantText !== undefined && vTask.text !== wantText) verified = false;
           if (verified && wantDue !== undefined && vTask.due !== wantDue) verified = false;
           if (verified) finalTask = rec;
-          else if (tkAttempt === 2) finalTask = vTask || rec; // exhaustion: return the record as it stands (see header)
+          else if (tkAttempt === 2) {
+            if (vTask) finalTask = vTask; // exhaustion: return the record as it stands (see header)
+            else {
+              // Pack R5-W1 (N-2): the standing record is unknown — the
+              // final verify read returned null (record vanished
+              // mid-loop, or a read failure). Re-read ONCE before
+              // deciding. Still absent/unreadable => the record is
+              // gone or the store is failing; 404 matches this
+              // handler's own vanish-on-retry shape (retry fresh-read,
+              // above). Returning `rec` here would report (and
+              // brain-score) a write that is not stored.
+              const sTask = await siteKvGet(env, 'task:' + tkm[1], { type: 'json' }).catch(function () { return null; });
+              if (!sTask) return json({ ok: false, error: 'not_found' }, 404, origin);
+              finalTask = sTask;
+            }
+          }
         }
         adminCache.delete('contacts');
-        if (d.done === true && finalTask.done && !wasDone) { try { await brainOutcome(env, { type: 'followup_completed', ref: tkm[1] }); } catch (e) {} } // Portal Brain 2 feedback loop
+        if (d.done === true && finalTask && finalTask.done && !wasDone) { try { await brainOutcome(env, { type: 'followup_completed', ref: tkm[1] }); } catch (e) {} } // Portal Brain 2 feedback loop (R5-W1 N-2: outcome only on a non-null standing record)
         return json({ ok: true, task: finalTask }, 200, origin);
       }
 
@@ -33374,13 +33399,14 @@ async function handleRequest(request, env, ctx) {
            fires exactly once, only after a verified write, in the
            original per-path shape. Exhaustion -> 409 in_flight
            (this handler's pre-existing lock-contention shape). */
-        let stripeKind = null; // 'first' | 'repair', set by the writing attempt
+        let stripeKind = null; // 'first' | 'repair', set by the writing attempt (per-attempt execution decision)
+        let stripeKindFirst = null; // Pack R5-W1 (N-5): the FIRST-decided kind, never overwritten — used only for the response `repaired` flag and the audit action, so an erase-retry that takes the empty-record branch cannot lose the repair metadata
         let stripeDone = null;
         for (let stripeAttempt = 0; stripeAttempt < 3 && !stripeDone; stripeAttempt++) {
           if (stripeAttempt > 0) await wsafRmwPause(wsafRmwJitter());
           const cur = (await env.LEADS.get('cfg:stripe', { type: 'json' })) || {};
           if (cur.webhookSecret) {
-            if (stripeAttempt > 0 && stripeKind && cur.webhookSecret === ws && (stripeKind === 'repair' ? cur.apiKey === ak : (!ak || cur.apiKey === ak))) { stripeDone = { repaired: stripeKind === 'repair' }; break; }
+            if (stripeAttempt > 0 && stripeKind && cur.webhookSecret === ws && (stripeKind === 'repair' ? cur.apiKey === ak : (!ak || cur.apiKey === ak))) { stripeDone = { repaired: stripeKindFirst === 'repair' }; break; }
             if (stripeAttempt > 0 && stripeKind === 'first') return json({ ok: false, error: 'already_provisioned' }, 409, origin);
             // Pack StripeBearer: bearer mode NEVER overwrites — first
             // provision only; an existing record refuses it here,
@@ -33389,7 +33415,7 @@ async function handleRequest(request, env, ctx) {
             if (bearerMode) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
             const viaService = await scopedAuthed(request, env, path, request.method);
             if (!(viaService && hdrMode && hdrAk.length > 0)) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
-            stripeKind = 'repair';
+            stripeKind = 'repair'; if (!stripeKindFirst) stripeKindFirst = 'repair';
             cur.webhookSecret = ws;
             cur.apiKey = ak;
             cur.provisionedAt = new Date().toISOString();
@@ -33397,7 +33423,7 @@ async function handleRequest(request, env, ctx) {
             await wsafCfgBackup(env, 'cfg:stripe', await env.LEADS.get('cfg:stripe').catch(function () { return null; }), 'stripe_provision_repair'); // Pack W-SAFETY (C-05): back up the record being repaired over
             await env.LEADS.put('cfg:stripe', JSON.stringify(cur));
           } else {
-            stripeKind = 'first';
+            stripeKind = 'first'; if (!stripeKindFirst) stripeKindFirst = 'first';
             cur.webhookSecret = ws;
             if (ak) cur.apiKey = ak;
             cur.provisionedAt = new Date().toISOString();
@@ -33406,7 +33432,7 @@ async function handleRequest(request, env, ctx) {
           }
           await wsafRmwPause(400);
           const stripeVerify = (await env.LEADS.get('cfg:stripe', { type: 'json' })) || {};
-          if (stripeVerify.webhookSecret === ws && (stripeKind === 'repair' ? stripeVerify.apiKey === ak : (!ak || stripeVerify.apiKey === ak))) stripeDone = { repaired: stripeKind === 'repair' };
+          if (stripeVerify.webhookSecret === ws && (stripeKind === 'repair' ? stripeVerify.apiKey === ak : (!ak || stripeVerify.apiKey === ak))) stripeDone = { repaired: stripeKindFirst === 'repair' };
           else if (stripeVerify.webhookSecret && stripeKind === 'first') return json({ ok: false, error: 'already_provisioned' }, 409, origin);
         }
         if (!stripeDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
