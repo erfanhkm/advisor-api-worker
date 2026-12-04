@@ -22381,12 +22381,16 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
   // profile_json the fields were computed from (changes === 1 is
   // the ticket; a lost CAS recomputes from the fresh row). KV leg:
   // the per-student claim-verify lock (acadminlock:<ne>, the
-  // mutate's own lock) — re-read, compute, put, verify, alone.
+  // mutate's own lock) — re-read, compute, put, verify, alone in
+  // D1; best-effort in KV.
   // The create is INSERT-IF-ABSENT (D1: INSERT ... ON CONFLICT DO
   // NOTHING, changes === 1 the ticket; KV: the same lock's
   // re-read) with an EXTEND fallback when a concurrent first
   // purchase won the create — two concurrent first purchases grant
-  // both purchases, exactly as sequential delivery does. A write
+  // both purchases, exactly as sequential delivery does in D1
+  // posture; in KV rollback posture that equivalence rides the
+  // best-effort claim-verify lock and is not guaranteed (§8 class
+  // language). A write
   // that cannot land answers 500 enrol_conflict: the webhook
   // releases the event claim and Stripe retries — never a false
   // enrolled success. academyAddMonths and the month arithmetic
@@ -31345,11 +31349,22 @@ async function handleRequest(request, env, ctx) {
         if (d.newPassword !== undefined && d.newPassword !== null && typeof d.newPassword !== 'string') return json({ ok: false, error: 'weak_password' }, 400, origin);
         if (!(await acadPwVerify(String(d.currentPassword || ''), rec.pw))) return json({ ok: false, error: 'invalid_credentials' }, 401, origin);
         if (!acadPwPolicy(d.newPassword, rec.email)) return json({ ok: false, error: 'weak_password' }, 400, origin);
-        rec.pw = await acadPwMake(d.newPassword);
-        await academyPut(env, rec);
+        // Pack R18-01 (R17-01): field-scoped pw write on the FRESH
+        // record via acadAdminStudentMutate (blocked refuses) + a
+        // fresh block re-check before the session mint below —
+        // pre-R18 this route put the handler-top snapshot whole, so
+        // a change whose reads landed before an admin block
+        // resurrected the blocked student, landed the new password
+        // and minted a session; no entitlement re-check existed in
+        // the route. The discipline is R17-01's (set-password's).
+        const cpwMade = await acadPwMake(d.newPassword);
+        const cpwRes = await acadAdminStudentMutate(env, rec.email, function (freshRec) { return freshRec.status === 'blocked' ? { error: 'blocked' } : { fields: { pw: cpwMade } }; });
+        if (!cpwRes.ok) return json({ ok: false, error: cpwRes.error === 'blocked' ? 'blocked' : 'chpw_conflict' }, cpwRes.error === 'blocked' ? 403 : 409, origin);
         const ne3 = normEmail(rec.email);
         await acadRevokeSessions(env, ne3, null); // ALL sessions die…
         try { await acadRevokeSetPwTokens(env, ne3); } catch (e) {} // Pack R11-04 (R10-04): a password CHANGE also retires outstanding set-password tokens — pre-R11 a live 48 h acsetpw: link survived the change and could re-set the password afterwards, knowledge-free (block and plain delete already revoked this family; this handler was the asymmetry)
+        const cpwF = await academyGet(env, rec.email);
+        if (!cpwF || cpwF.status === 'blocked') return json({ ok: false, error: 'blocked' }, 403, origin);
         const fresh = await acadIssueSession(env, ne3, !!sess.rec.remember); // …and a fresh one is issued
         return json({ ok: true, token: fresh.token, expiresAt: fresh.expiresAt }, 200, origin);
       }
@@ -31449,6 +31464,19 @@ async function handleRequest(request, env, ctx) {
           await r7Del(() => acadKvDelete(env, 'tutor:miscon:' + g.ne));
           for (const qk of await r7List('acquiz:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, qk.name)); }
           for (const fk of await r7List('acfinish:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, fk.name)); }
+          // Pack R18-02 (R17-02): the cascade also sweeps the acans:
+          // per-answer claim family — both sibling cascades
+          // (academyClearEngineKeys, acadPurgeStudentData) have
+          // swept it since R15-03 (R14-03), on the recorded
+          // reasoning that a standing claim lets a post-reset
+          // re-answer stand on a pre-reset recorded choice (the
+          // recorder refuses the new choice recorded:false and its
+          // repair leg re-writes the claimed choice into a fresh
+          // attempt doc). Pre-R18 this hand-rolled cascade stopped
+          // at acfinish:, so a student's own reset left the claim
+          // standing for its <=24 h TTL (KV posture — the only
+          // posture that mints claims). Same r7 fail-soft shape.
+          for (const ank of await r7List('acans:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, ank.name)); }
         }
         if (d.progress !== undefined && d.progress !== null) {
           const prog = d.progress;
@@ -32592,7 +32620,15 @@ async function handleRequest(request, env, ctx) {
               let lst = { items: [] };
               try { const v = await acadRawGet(env, dkey, { type: 'json' }); if (v && Array.isArray(v.items)) lst = v; } catch (e) {}
               if (!lst.items.some(function (i) { return tutorDayItemEq(i, fbItem); })) {
-                lst.items.push(fbItem);
+                // Pack R18-05 (R17-05): dedupe guard, the gap
+            // fallback's shape — acadFeedbackDownAppend returns
+            // false on ANY fault, including a cap-trim DELETE
+            // fault AFTER its append INSERT landed; the list read
+            // above then already carries this item (its D1 rows
+            // surface through this key), and the pre-R18 push
+            // stored the same down-vote excerpt twice. Skip the
+            // push when the item already stands (excerpt+lang+at).
+            if (!lst.items.some(function (x) { return x && x.excerpt === fbItem.excerpt && x.lang === fbItem.lang && x.at === fbItem.at; })) lst.items.push(fbItem);
                 if (lst.items.length > TUTOR_FEEDBACK_DOWN_CAP) lst.items = lst.items.slice(-TUTOR_FEEDBACK_DOWN_CAP);
                 try { await acadRawPut(env, dkey, JSON.stringify(lst), 45 * 86400); } catch (e) {}
               }
@@ -32641,8 +32677,11 @@ async function handleRequest(request, env, ctx) {
         // sequentially with both return values ignored (concurrent
         // turns overshot the cap; a faulted global bump silently
         // under-counted). Now acadTutorReservePair decides
-        // admission BEFORE the provider call, settles atomically,
-        // and a null pair (settlement failure) answers an honest
+        // admission BEFORE the provider call, settles atomically
+        // in D1; in KV posture the pair is the documented RMW +
+        // compensation shape, best-effort, never exact (§8 class
+        // language) — and a null pair (settlement failure) answers
+        // an honest
         // 503 with NO provider call — never a silently served turn.
         const vres = await acadTutorReservePair(env, 'tutor:voiceusage:' + dayV + ':' + g.ne, 'tutor:voiceusage:' + dayV + ':_global', vc.dailyCap, vc.dailyCap * 100);
         if (!vres) return json({ ok: false, error: 'budget_store_unavailable' }, 503, origin);
@@ -35829,7 +35868,62 @@ async function handleRequest(request, env, ctx) {
         const existing = await academyGet(env, email);
         if (existing) return json({ ok: false, error: 'already_exists' }, 409, origin);
         const rec = { email: email, name: acadProfileName(d.name), product: product, status: 'active', accessMonths: months, activatedAt: nowIso, expiresAt: expiresAt, source: ['manual', 'stripe', 'founding'].indexOf(String(d.source || '')) !== -1 ? String(d.source) : 'manual', createdBy: 'admin', createdAt: nowIso, updatedAt: nowIso, blockedAt: null, blockReason: null, note: d.note ? String(d.note).slice(0, 500) : null };
-        await acadKvPut(env, 'academy:' + normEmail(email), JSON.stringify(rec));
+        // Pack R18-03 (R17-03): the create WRITE is insert-if-absent
+        // (the enrol create leg's discipline) — pre-R18 the route
+        // was check-then-put with no CAS/claim, so two concurrent
+        // creates both answered 201 and the last put silently
+        // overwrote the other's product/expiry. D1: INSERT ... ON
+        // CONFLICT DO NOTHING, changes === 1 is the ticket. KV: the
+        // per-student claim-verify lock (acadminlock:<ne>, the
+        // mutate's own lock) — re-read, put, verify (BEST-EFFORT
+        // under staggered KV propagation, per the standing register
+        // language; exact in D1).
+        const crtNe = normEmail(email);
+        let crtWon = false, crtFault = false;
+        const crtDb = acadD1(env);
+        if (crtDb) {
+          const crtP = acadParseKey('academy:' + crtNe);
+          if (!crtP || crtP.fam !== 'student') return json({ ok: false, error: 'create_conflict' }, 500, origin);
+          const crtEnc = acadStudentEncode(rec);
+          const crtRest = {};
+          for (const crtK of Object.keys(rec)) if (crtK !== 'pw') crtRest[crtK] = rec[crtK];
+          const crtC = crtEnc.cols;
+          try {
+            const crtRi = await crtDb.prepare('INSERT INTO students (email, name, product, status, access_months, activated_at, expires_at, source, created_by, created_at, updated_at, blocked_at, block_reason, note, pw_algo, pw_iter, pw_salt, pw_hash, pw_set_at, profile_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (email) DO NOTHING')
+              .bind(crtP.email, crtC.name, crtC.product, crtC.status, (typeof crtC.access_months === 'number' ? crtC.access_months : null), crtC.activated_at, crtC.expires_at, crtC.source, crtC.created_by, crtC.created_at, crtC.updated_at, crtC.blocked_at, crtC.block_reason, crtC.note, crtEnc.pw ? crtEnc.pw.algo : null, crtEnc.pw ? crtEnc.pw.iter : null, crtEnc.pw ? crtEnc.pw.salt : null, crtEnc.pw ? crtEnc.pw.hash : null, crtEnc.pw ? crtEnc.pw.setAt : null, JSON.stringify(crtRest)).run();
+            crtWon = !!(crtRi && crtRi.meta && Number(crtRi.meta.changes) === 1);
+          } catch (e) { crtFault = true; }
+          if (crtFault) { const crtChk = await academyGet(env, email).catch(() => null); if (!crtChk) return json({ ok: false, error: 'create_conflict' }, 500, origin); }
+        } else {
+          const crtLockKey = 'acadminlock:' + crtNe;
+          const crtTok = randHex(8);
+          let crtLocked = false;
+          for (let crtA = 0; crtA < 12 && !crtLocked; crtA++) {
+            let crtCur = null, crtErr = false;
+            try { crtCur = await acadRawGet(env, crtLockKey, { type: 'json' }); } catch (e) { crtErr = true; }
+            if (crtErr) { crtFault = true; break; }
+            if (crtCur) { await wsafRmwPause(450); continue; }
+            try { await acadRawPut(env, crtLockKey, JSON.stringify({ token: crtTok, at: Date.now() }), 30); } catch (e) { crtFault = true; break; }
+            await wsafRmwPause(400);
+            let crtVer = null;
+            try { crtVer = await acadRawGet(env, crtLockKey, { type: 'json' }); } catch (e) { crtFault = true; break; }
+            if (crtVer && crtVer.token === crtTok) crtLocked = true;
+          }
+          if (!crtLocked && !crtFault) crtFault = true;
+          if (crtLocked) {
+            try {
+              const crtFresh = await academyGet(env, email);
+              if (!crtFresh) {
+                await acadKvPut(env, 'academy:' + crtNe, JSON.stringify(rec));
+                const crtVerify = await academyGet(env, email);
+                if (crtVerify && crtVerify.createdAt === rec.createdAt && crtVerify.expiresAt === rec.expiresAt && crtVerify.product === rec.product) crtWon = true; else crtFault = true;
+              }
+            } catch (e) { crtFault = true; }
+            finally { try { const crtCurL = await acadRawGet(env, crtLockKey, { type: 'json' }); if (crtCurL && crtCurL.token === crtTok) await acadRawDelete(env, crtLockKey); } catch (e) {} }
+          }
+          if (crtFault && !crtWon) return json({ ok: false, error: 'create_conflict' }, 500, origin);
+        }
+        if (!crtWon) return json({ ok: false, error: 'already_exists' }, 409, origin);
         // Audit target = the NORMALIZED identity (the KV key suffix) —
         // the same form the detail route's trail lookup uses, so a
         // gmail student's trail is complete (their stored email keeps
@@ -35954,7 +36048,11 @@ async function handleRequest(request, env, ctx) {
             // Pack R17-03 (R16-02): snapshot the prior live token
             // records BEFORE the mint below retires them — on a
             // deduped verdict they are restored (see the invMid
-            // null branch), so minting never strands the student.
+            // null branch), so a deduped mint does not strand the
+            // student when the restore lands (best-effort: a store
+            // fault during restore can still leave a prior token
+            // unrestored — R17 BUILD §3 residual (i), §8 class
+            // language).
             const invPriorToks = [];
             if (!rec.pw) { try { for (const invK of await listAllKeys(env, 'acsetpw:', 1000)) { const invR = await acadRawGet(env, invK.name, { type: 'json' }).catch(() => null); if (invR && normEmail(invR.email || '') === ne) invPriorToks.push({ key: invK.name, exp: Number(invR.exp) || 0 }); } } catch (e) {} }
             const invMinted = rec.pw ? null : await acadMintSetPwToken(env, ne);
