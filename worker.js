@@ -18270,6 +18270,15 @@ async function acadSessionDeleteForEmail(env, ne, exceptKey) {
     // exactly the LAST login survives an interleave.
     let exceptRid = null;
     if (exceptHash) for (const r of rows) { if (r.token_hash === exceptHash) { exceptRid = Number(r._rid); break; } }
+    // Pack R19-02 (R18-01): the excepted row is ABSENT from the
+    // probe — a later issuer's revoke already deleted it (this
+    // pass's own session is gone, so the rowid bound has nothing
+    // to bind to). Pre-R19 the bound was skipped and the pass
+    // deleted every probed live row, including the later issuer's
+    // session: crossing logins left zero live sessions and every
+    // issuer held an immediately dead token. The later issuer's
+    // own pass owns the set — this pass retires nothing.
+    if (exceptHash && exceptRid === null) return 0;
     const targets = [];
     for (const r of rows) {
       if (exceptHash && r.token_hash === exceptHash) continue;
@@ -18933,7 +18942,7 @@ async function acadAdminStudentMutate(env, email, compute) {
       const sql = 'UPDATE students SET profile_json = ' + jExpr + ', ' + sets.join(', ') + ' WHERE email = ? AND profile_json = ?';
       binds.push(p.email, row.profile_json);
       let r = null;
-      try { r = await db.prepare(sql).bind(...binds).run(); } catch (e) { return { error: 'conflict' }; }
+      try { r = await db.prepare(sql).bind(...binds).run(); } catch (e) { return acadStoreCapError(e) ? { error: 'storage_unavailable' } : { error: 'conflict' }; } // Pack R19-05 (R18-05): classify first — a cap-shaped fault is the honest retryable storage_unavailable, never contention
       if (r && r.meta && Number(r.meta.changes) === 1) return { ok: true, prev: fresh, rec: Object.assign({}, fresh, fields) };
     }
     return { error: 'conflict' };
@@ -19113,7 +19122,13 @@ function r3SanitizeLesson(e) {
     // (attempts double-counted). String-validated in the attempt
     // id shape the quiz routes accept (att-<base36>-<hex>; the
     // R3_QID_RE charset/bound), anything else becomes null.
-    lastAttemptId: (typeof e.lastAttemptId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(e.lastAttemptId)) ? e.lastAttemptId : null
+    lastAttemptId: (typeof e.lastAttemptId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(e.lastAttemptId)) ? e.lastAttemptId : null,
+    // Pack R19-01 (R18-02): the per-attempt progress-counting
+    // evidence (see acadFinishCounters' buildProg) rides the
+    // sanitised lesson shape exactly as lastAttemptId has since
+    // R16-02, so a progress sync cannot strip it and re-open the
+    // cross-attempt replay double-count.
+    countedIds: (Array.isArray(e.countedIds) ? e.countedIds.filter(function (x, ix, a) { return typeof x === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(x) && a.indexOf(x) === ix; }).slice(-200) : [])
   };
 }// The status derivation quiz/finish and the client engine both apply —
 // deriving (never copying) makes completion sticky for free, because it
@@ -19124,7 +19139,7 @@ function r3LessonStatus(x) {
   if (x.attempts > 0 || x.bestScore !== null) return 'in_progress';
   return 'not_started';
 }
-function r3WithStatus(x) { return { status: r3LessonStatus(x), bestScore: x.bestScore, mastery: x.mastery, attempts: x.attempts, completedAt: x.completedAt, lastAttemptId: x.lastAttemptId || null }; } // Pack R16-02 (R15-01): the finish-repair marker rides every sanitised lesson shape, so GET /progress hands it to the client and a sync can echo it back
+function r3WithStatus(x) { return { status: r3LessonStatus(x), bestScore: x.bestScore, mastery: x.mastery, attempts: x.attempts, completedAt: x.completedAt, lastAttemptId: x.lastAttemptId || null, countedIds: Array.isArray(x.countedIds) ? x.countedIds.slice(-200) : [] }; } // Pack R19-01 (R18-02): countedIds rides every shaped lesson, as lastAttemptId does // Pack R16-02 (R15-01): the finish-repair marker rides every sanitised lesson shape, so GET /progress hands it to the client and a sync can echo it back
 // Per-lesson merge (C-02 algebra, DESIGN-NOTE §1.1): completed sticky
 // (earliest completedAt), bestScore / mastery / attempts = max (attempts
 // is a cumulative counter on both sides — max, never sum, so sync
@@ -19142,12 +19157,19 @@ function r3MergeLesson(storedRaw, incRaw) {
   // is null contributes null: the merged total's last folded
   // attempt is then unmarked, exactly as that side recorded it.
   const mMarker = s.attempts > i.attempts ? s.lastAttemptId : (i.attempts > s.attempts ? i.lastAttemptId : (s.lastAttemptId || i.lastAttemptId));
+  // Pack R19-01 (R18-02): the counted sets UNION across the merge
+  // (counting evidence is monotone — an attempt either side has
+  // recorded as progress-counted stays recorded, so a stale sync
+  // echo can never un-count it and re-open the replay window).
+  const mCounted = [];
+  for (const cx of [].concat(s.countedIds || [], i.countedIds || [])) { if (mCounted.indexOf(cx) === -1) mCounted.push(cx); }
   return r3WithStatus({
     attempts: Math.max(s.attempts, i.attempts),
     bestScore: (s.bestScore === null) ? i.bestScore : ((i.bestScore === null) ? s.bestScore : Math.max(s.bestScore, i.bestScore)),
     mastery: Math.max(s.mastery, i.mastery),
     completedAt: (s.completedAt === null) ? i.completedAt : ((i.completedAt === null) ? s.completedAt : Math.min(s.completedAt, i.completedAt)),
-    lastAttemptId: mMarker
+    lastAttemptId: mMarker,
+    countedIds: mCounted.slice(-200)
   });
 }function r3CompletedCount(lessons) {
   let n = 0;
@@ -21754,8 +21776,31 @@ async function acadStoreLadderMistake(env, key, qid, nowMs) {
     const row = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)+1, streak = COALESCE(streak,0)+1, resolved = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN 1 ELSE COALESCE(resolved,0) END, resolved_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE resolved_at_ms END, stage = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN stage ELSE MIN(COALESCE(stage,0)+1,4) END, due_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN due_at_ms ELSE ? + (" + stageDays + ") * 86400000 END, item_json = json_set(json_set(json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)+1), '$.streak', COALESCE(streak,0)+1), '$.resolved', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json('true') ELSE json('false') END), '$.resolvedAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE json_extract(item_json, '$.resolvedAt') END), '$.stage', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.stage') ELSE MIN(COALESCE(stage,0)+1,4) END), '$.dueAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.dueAt') ELSE ? + (" + stageDays + ") * 86400000 END) WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 0 RETURNING streak, resolved").bind(nowMs, nowMs, nowMs, nowMs, p.email, qid).first();
     if (!row) return 'gone';
     if (Number(row.resolved) === 1 && Number(row.streak) >= 2) {
-      await db.prepare('INSERT INTO mistakes_rollup (email, total_ever, resolved_ever) VALUES (?,0,1) ON CONFLICT (email) DO UPDATE SET resolved_ever = resolved_ever + 1').bind(p.email).run();
-      return 'resolved';
+      // Pack R19-03 (R18-03): the rollup increment is RETRIED
+      // (bounded) before anything is reported — pre-R19 it ran
+      // once inside the shared try, so its fault stranded the
+      // landed resolution with the rollup unmoved and no later
+      // call able to repair it.
+      let rolled = false;
+      for (let ra = 0; ra < 3 && !rolled; ra++) {
+        try { await db.prepare('INSERT INTO mistakes_rollup (email, total_ever, resolved_ever) VALUES (?,0,1) ON CONFLICT (email) DO UPDATE SET resolved_ever = resolved_ever + 1').bind(p.email).run(); rolled = true; } catch (e) {}
+      }
+      if (rolled) return 'resolved';
+      // The rollup still cannot land: COMPENSATE — re-open this
+      // step's own resolution (gated on this call's resolved_at_ms
+      // stamp, so only the resolution THIS statement landed can be
+      // re-opened) and report 'retry': the item stands open at its
+      // pre-step counters, so a later healthy ladder call re-runs
+      // the step and lands item + rollup together. The stranded
+      // shape (resolved item, unmoved rollup, nothing repairable)
+      // can no longer persist past this call.
+      for (let ca = 0; ca < 3; ca++) {
+        try {
+          const cr = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)-1, streak = COALESCE(streak,0)-1, resolved = 0, resolved_at_ms = NULL, item_json = json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)-1), '$.streak', COALESCE(streak,0)-1), '$.resolved', json('false')), '$.resolvedAt', json('null')) WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 1 AND resolved_at_ms IS ?").bind(p.email, qid, nowMs).run();
+          if (cr && cr.meta && Number(cr.meta.changes) === 1) return 'retry';
+        } catch (e) {}
+      }
+      return 'retry'; // compensation unproven — the caller re-reads the standing doc; the resolution, if it stands, is this call's and a later ladder call still cannot double-count it (the rollup retry above is the only increment path, gated on the resolving statement's own row)
     }
     return 'applied';
   } catch (e) { return 'gone'; }
@@ -22044,8 +22089,22 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
     const doc = (base && typeof base === 'object' && !Array.isArray(base)) ? JSON.parse(JSON.stringify(base)) : { lessons: {} };
     if (!doc.lessons || typeof doc.lessons !== 'object') doc.lessons = {};
     const lp = doc.lessons[lessonId] || { status: 'not_started', bestScore: null, mastery: 0, attempts: 0, completedAt: null };
-    if (lp.lastAttemptId === attemptId) return null; // this attempt's increment already stands
+    // Pack R19-01 (R18-02): the replay guard is the per-attempt
+    // COUNTED SET, not the single lastAttemptId marker — pre-R19
+    // the marker was the only evidence, so once a second attempt
+    // of this lesson overwrote it, a replay/repair re-run of the
+    // first attempt no longer recognised its own already-applied
+    // increment and applied it again (attempts 3 for 2 attempts;
+    // the attempt-history leg, set-guarded, stayed exact). The
+    // set is seeded from the standing marker on every build, so
+    // the one attempt a pre-R19 record can prove stays counted.
+    const counted = [];
+    if (Array.isArray(lp.countedIds)) for (const cx of lp.countedIds) { if (typeof cx === 'string' && counted.indexOf(cx) === -1) counted.push(cx); }
+    if (typeof lp.lastAttemptId === 'string' && lp.lastAttemptId && counted.indexOf(lp.lastAttemptId) === -1) counted.push(lp.lastAttemptId);
+    if (counted.indexOf(attemptId) !== -1) return null; // this attempt's increment already stands (per-attempt evidence)
     lp.attempts = (lp.attempts || 0) + 1;
+    counted.push(attemptId);
+    lp.countedIds = counted.slice(-200);
     lp.bestScore = lp.bestScore == null ? score : Math.max(lp.bestScore, score);
     lp.mastery = lp.bestScore;
     if (score >= 70 && !lp.completedAt) lp.completedAt = nowMs;
@@ -22170,7 +22229,14 @@ async function tutorVerifyLog(env, outcome) {
   // this read the whole day doc and acadRawPut it back, and the
   // store SET all six counters absolutely, so two concurrent tutor
   // turns (any students, same day) persisted only one draft.
-  if (acadD1(env)) { if (await acadVerifyBump(env, todayVancouver(), outcome)) return; }
+  // Pack R19-04 (R18-04): in D1 mode a faulted bump is retried
+  // atomically (bounded) and the whole-record fallback below runs
+  // ONLY with no D1 handle — pre-R19 the fallback ran in D1 mode
+  // too, where its store put SETs the caller's computed counters
+  // absolutely, so a concurrent atomic bump landing inside its
+  // read->put window was silently overwritten (one increment lost
+  // per fallback engagement).
+  if (acadD1(env)) { for (let vbR = 0; vbR < 8; vbR++) { if (await acadVerifyBump(env, todayVancouver(), outcome)) return; if (vbR < 7) await r3Sleep(25 + vbR * 25); } return; }
   const key = 'tutor:verify:' + todayVancouver();
   const field = outcome === 'clean' ? 'clean' : outcome === 'regenerated' ? 'regenerated' : outcome === 'trimmed' ? 'trimmed' : outcome === 'inconclusive' ? 'inconclusive' : outcome === 'skipped_budget' ? 'skippedBudget' : null;
   // KV mode: bounded read-merge-put-verify — the increment is
@@ -22430,8 +22496,9 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
           const restDoc = {};
           for (const k of Object.keys(recIfCreate)) if (k !== 'pw') restDoc[k] = recIfCreate[k];
           const c = enc.cols;
-          const ri = await db.prepare('INSERT INTO students (email, name, product, status, access_months, activated_at, expires_at, source, created_by, created_at, updated_at, blocked_at, block_reason, note, pw_algo, pw_iter, pw_salt, pw_hash, pw_set_at, profile_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (email) DO NOTHING')
-            .bind(p.email, c.name, c.product, c.status, (typeof c.access_months === 'number' ? c.access_months : null), c.activated_at, c.expires_at, c.source, c.created_by, c.created_at, c.updated_at, c.blocked_at, c.block_reason, c.note, enc.pw ? enc.pw.algo : null, enc.pw ? enc.pw.iter : null, enc.pw ? enc.pw.salt : null, enc.pw ? enc.pw.hash : null, enc.pw ? enc.pw.setAt : null, JSON.stringify(restDoc)).run();
+          let ri = null;
+          try { ri = await db.prepare('INSERT INTO students (email, name, product, status, access_months, activated_at, expires_at, source, created_by, created_at, updated_at, blocked_at, block_reason, note, pw_algo, pw_iter, pw_salt, pw_hash, pw_set_at, profile_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (email) DO NOTHING')
+            .bind(p.email, c.name, c.product, c.status, (typeof c.access_months === 'number' ? c.access_months : null), c.activated_at, c.expires_at, c.source, c.created_by, c.created_at, c.updated_at, c.blocked_at, c.block_reason, c.note, enc.pw ? enc.pw.algo : null, enc.pw ? enc.pw.iter : null, enc.pw ? enc.pw.salt : null, enc.pw ? enc.pw.hash : null, enc.pw ? enc.pw.setAt : null, JSON.stringify(restDoc)).run(); } catch (e) { if (acadStoreCapError(e)) return { kind: 'storage_unavailable' }; throw e; } // Pack R19-05 (R18-05): classify first
           if (ri && ri.meta && Number(ri.meta.changes) === 1) return { kind: 'created', rec: recIfCreate };
           continue; // a concurrent creator won the insert — the next round extends their record
         }
@@ -22445,7 +22512,7 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
         const sql = 'UPDATE students SET profile_json = ' + jExpr + ', ' + sets.join(', ') + ' WHERE email = ? AND profile_json = ?';
         binds.push(p.email, row.profile_json);
         let r = null;
-        try { r = await db.prepare(sql).bind(...binds).run(); } catch (e) { return { kind: 'conflict' }; }
+        try { r = await db.prepare(sql).bind(...binds).run(); } catch (e) { return acadStoreCapError(e) ? { kind: 'storage_unavailable' } : { kind: 'conflict' }; } // Pack R19-05 (R18-05): classify first
         if (r && r.meta && Number(r.meta.changes) === 1) return { kind: 'extended', prev: fresh, rec: Object.assign({}, fresh, fields) };
       }
       return { kind: 'conflict' };
@@ -22501,6 +22568,7 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
     await academyAudit(env, 'academy.extend', ne, ip, { months: tier.accessMonths, previousExpiresAt: w.prev.expiresAt, source: 'stripe', stripeEvent: eventId || null, stripeSession: sess.id || null, staleMs: staleMs });
     return { status: 200, body: { ok: true, enrolled: 'extended', email: ne, product: tier.product, expiresAt: w.rec.expiresAt } };
   }
+  if (w.kind === 'storage_unavailable') return { status: 503, body: { ok: false, error: 'storage_unavailable', retryable: true } }; // Pack R19-05 (R18-05): a cap-shaped fault answers the honest retryable 503, not a bare 500
   return { status: 500, body: { ok: false, error: 'enrol_conflict' } };
 }async function academyStripeWebhook(request, env, ip) {
   const cfg = await stripeCfg(env);
@@ -30649,7 +30717,13 @@ async function handleRequest(request, env, ctx) {
             // Pack R6-B-02: atomic D1 increment (watch_days json_set);
             // KV mode keeps the RMW in the fallback branch.
             const dayS = todayVancouver().replace(/-/g, '');
-            if (!(await acadWatchBump(env, dayS, 'sample', 90 * 86400))) {
+            // Pack R19-04 (R18-04): D1 retries the atomic bump
+            // (bounded); the RMW fallback below runs only with no
+            // D1 handle — in D1 mode its put writes the computed
+            // doc verbatim and overwrote a concurrent bump.
+            let wbBumpedS = await acadWatchBump(env, dayS, 'sample', 90 * 86400);
+            if (!wbBumpedS && acadD1(env)) { for (let wbR = 0; wbR < 8 && !wbBumpedS; wbR++) { await r3Sleep(25 + wbR * 25); wbBumpedS = await acadWatchBump(env, dayS, 'sample', 90 * 86400); } }
+            if (!wbBumpedS && !acadD1(env)) {
               const dayKeyS = 'academy:watch:' + dayS;
               const curS = (await acadRawGet(env, dayKeyS, { type: 'json' })) || { tokens: 0, students: {} };
               curS.tokens = (curS.tokens || 0) + 1;
@@ -30688,7 +30762,13 @@ async function handleRequest(request, env, ctx) {
         try {
           // Pack R6-B-02: atomic D1 increment; KV fallback as above.
           const dayE = todayVancouver().replace(/-/g, '');
-          if (!(await acadWatchBump(env, dayE, sub, 90 * 86400))) {
+          // Pack R19-04 (R18-04): D1 retries the atomic bump
+          // (bounded); the RMW fallback below runs only with no D1
+          // handle — in D1 mode its put writes the computed doc
+          // verbatim and overwrote a concurrent bump.
+          let wbBumped = await acadWatchBump(env, dayE, sub, 90 * 86400);
+          if (!wbBumped && acadD1(env)) { for (let wbR = 0; wbR < 8 && !wbBumped; wbR++) { await r3Sleep(25 + wbR * 25); wbBumped = await acadWatchBump(env, dayE, sub, 90 * 86400); } }
+          if (!wbBumped && !acadD1(env)) {
             const dayKey = 'academy:watch:' + dayE;
             const cur = (await acadRawGet(env, dayKey, { type: 'json' })) || { tokens: 0, students: {} };
             cur.tokens = (cur.tokens || 0) + 1;
@@ -31327,7 +31407,7 @@ async function handleRequest(request, env, ctx) {
         // fresh block re-check before the session mint.
         const spwMade = await acadPwMake(d.password);
         const spwRes = await acadAdminStudentMutate(env, rec.email, function (fresh) { return fresh.status === 'blocked' ? { error: 'blocked' } : { fields: { pw: spwMade } }; });
-        if (!spwRes.ok) return json({ ok: false, error: spwRes.error === 'blocked' ? 'blocked' : 'setpw_conflict' }, spwRes.error === 'blocked' ? 403 : 409, origin);
+        if (!spwRes.ok) return spwRes.error === 'storage_unavailable' ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : json({ ok: false, error: spwRes.error === 'blocked' ? 'blocked' : 'setpw_conflict' }, spwRes.error === 'blocked' ? 403 : 409, origin); // Pack R19-05 (R18-05): cap posture
         const ne2 = normEmail(rec.email);
         await acadRevokeSessions(env, ne2, null); // every old session dies
         try { await acadRawDelete(env, 'acloginlock:' + ne2); } catch (e) {}
@@ -31359,7 +31439,7 @@ async function handleRequest(request, env, ctx) {
         // the route. The discipline is R17-01's (set-password's).
         const cpwMade = await acadPwMake(d.newPassword);
         const cpwRes = await acadAdminStudentMutate(env, rec.email, function (freshRec) { return freshRec.status === 'blocked' ? { error: 'blocked' } : { fields: { pw: cpwMade } }; });
-        if (!cpwRes.ok) return json({ ok: false, error: cpwRes.error === 'blocked' ? 'blocked' : 'chpw_conflict' }, cpwRes.error === 'blocked' ? 403 : 409, origin);
+        if (!cpwRes.ok) return cpwRes.error === 'storage_unavailable' ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : json({ ok: false, error: cpwRes.error === 'blocked' ? 'blocked' : 'chpw_conflict' }, cpwRes.error === 'blocked' ? 403 : 409, origin); // Pack R19-05 (R18-05): cap posture
         const ne3 = normEmail(rec.email);
         await acadRevokeSessions(env, ne3, null); // ALL sessions die…
         try { await acadRevokeSetPwTokens(env, ne3); } catch (e) {} // Pack R11-04 (R10-04): a password CHANGE also retires outstanding set-password tokens — pre-R11 a live 48 h acsetpw: link survived the change and could re-set the password afterwards, knowledge-free (block and plain delete already revoked this family; this handler was the asymmetry)
@@ -32587,7 +32667,17 @@ async function handleRequest(request, env, ctx) {
         // the INSERT ... SELECT, cap trimmed in the same helper);
         // KV mode uses the bounded write-verify-retry fallbacks
         // below (Pack R8-SW02, the R3-W1b discipline).
-        if (!(await acadFeedbackBump(env, dayF, vote))) {
+        // Pack R19-04 (R18-04): D1 retries the atomic bump
+        // (bounded); the fallback below runs only with no D1
+        // handle — in D1 mode its store put SETs the computed
+        // aggregate absolutely and overwrote a concurrent bump.
+        // R32 REBASE: the fallback gated here is the rebased
+        // base's R8-SW02 bounded write-verify-retry KV leg, which
+        // follows verbatim inside this block (the pack base's
+        // plain-RMW leg does not exist in this base).
+        let fbBumped = await acadFeedbackBump(env, dayF, vote);
+        if (!fbBumped && acadD1(env)) { for (let fbR = 0; fbR < 8 && !fbBumped; fbR++) { await r3Sleep(25 + fbR * 25); fbBumped = await acadFeedbackBump(env, dayF, vote); } }
+        if (!fbBumped && !acadD1(env)) {
           // Pack R8-SW02 (R8-SW-02): KV leg — bounded write-verify-
           // retry (max 3 attempts): re-read the fresh tally, re-apply
           // this vote's +1 onto it, put, then verify after a
@@ -36139,6 +36229,7 @@ async function handleRequest(request, env, ctx) {
             });
             if (extRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
             if (extRes.error === 'invalid_window') return json({ ok: false, error: 'invalid_window' }, 400, origin);
+            if (extRes.error === 'storage_unavailable') return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // Pack R19-05 (R18-05): cap posture
             if (!extRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
             if (extSpec.absMs !== undefined) await academyAudit(env, 'academy.extend', ne, ip, { expiresAt: extRes.rec.expiresAt, previousExpiresAt: extRes.prev.expiresAt });
             else await academyAudit(env, 'academy.extend', ne, ip, { months: extSpec.months, previousExpiresAt: extRes.prev.expiresAt });
@@ -36153,6 +36244,7 @@ async function handleRequest(request, env, ctx) {
               return { fields: { status: 'blocked', blockedAt: new Date(nowMs).toISOString(), blockReason: d.reason ? String(d.reason).slice(0, 300) : null } };
             });
             if (blkRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (blkRes.error === 'storage_unavailable') return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // Pack R19-05 (R18-05): cap posture
             if (!blkRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
             const rec = blkRes.rec;
             try { await acadRevokeSessions(env, ne, null); } catch (e) {} // Pack R7-D1 (R6-D1): a block must CUT access — every live student session dies with it (was: sessions survived and renewed through the block)
@@ -36168,6 +36260,7 @@ async function handleRequest(request, env, ctx) {
               return { fields: { status: 'active', blockedAt: null, blockReason: null } };
             });
             if (unbRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (unbRes.error === 'storage_unavailable') return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // Pack R19-05 (R18-05): cap posture
             if (!unbRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
             const rec = unbRes.rec;
             await academyAudit(env, 'academy.unblock', ne, ip, {});
@@ -36180,6 +36273,7 @@ async function handleRequest(request, env, ctx) {
               return { fields: { name: acadProfileName(d.name) } };
             });
             if (renRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (renRes.error === 'storage_unavailable') return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // Pack R19-05 (R18-05): cap posture
             if (!renRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
             const rec = renRes.rec;
             await academyAudit(env, 'academy.rename', ne, ip, { name: rec.name });
