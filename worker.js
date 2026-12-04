@@ -18214,6 +18214,72 @@ async function acadSessionDeleteForEmail(env, ne, exceptKey) {
    the token row (meta.changes === 1) — two concurrent consumes
    can no longer both succeed. KV fallback is get+delete (KV has
    no conditional delete; the standing no-CAS acceptance). */
+/* Pack R12-01 (R11-01): atomic, fail-closed Stripe event claim.
+   Returns {result:'claimed'|'duplicate'|'error', claimedAt, token}.
+   D1 mode: ONE conditional INSERT ... ON CONFLICT DO NOTHING whose
+   meta.changes === 1 is the only claim ticket (the acadSetpwClaim
+   changes===1 idiom) — the claim NEVER goes through acadKvPut in
+   D1 mode (the facade put for the stripe family is an UPSERT and
+   would overwrite a standing claim). changes === 0 reads the row:
+   unexpired -> duplicate; expired -> conditional delete gated on
+   the row's OWN claimed_at + expires_at, then ONE retry insert;
+   still 0 -> duplicate. Any throw -> 'error' (fail-closed: the
+   webhook answers 500 claim_failed and Stripe retries). KV mode
+   is the U-41 claim-verify shape (see the inline notes). */
+async function acadStripeClaim(env, claimKey, sessId) {
+  const claimedAt = new Date().toISOString();
+  const token = randHex(8);
+  const sessVal = (sessId === undefined ? null : sessId);
+  const db = acadD1(env);
+  if (db) {
+    const p = acadParseKey(claimKey);
+    if (!p || p.fam !== 'stripe') return { result: 'error' };
+    const exp = acadD1Exp(90 * 86400); // mirror the facade stripe put: expires_at = acadD1Exp of the claim's 90 d TTL
+    try {
+      let r = await db.prepare('INSERT INTO stripe_events (event_id, claimed_at, session, expires_at) VALUES (?,?,?,?) ON CONFLICT (event_id) DO NOTHING').bind(p.id, claimedAt, sessVal, exp).run();
+      if (r && r.meta && Number(r.meta.changes) === 1) return { result: 'claimed', claimedAt: claimedAt, token: token };
+      const row = await db.prepare('SELECT claimed_at, session, expires_at FROM stripe_events WHERE event_id = ?').bind(p.id).first();
+      if (!row || !acadExpired(row, Date.now())) return { result: 'duplicate' };
+      // Expired standing claim: delete ONLY that exact row (gated on
+      // its own claimed_at + expires_at, so a racer's fresh claim is
+      // never removed), then ONE retry insert.
+      await db.prepare('DELETE FROM stripe_events WHERE event_id = ? AND claimed_at IS ? AND expires_at IS ?').bind(p.id, (row.claimed_at === undefined ? null : row.claimed_at), (row.expires_at === undefined ? null : row.expires_at)).run();
+      r = await db.prepare('INSERT INTO stripe_events (event_id, claimed_at, session, expires_at) VALUES (?,?,?,?) ON CONFLICT (event_id) DO NOTHING').bind(p.id, claimedAt, sessVal, exp).run();
+      if (r && r.meta && Number(r.meta.changes) === 1) return { result: 'claimed', claimedAt: claimedAt, token: token };
+      return { result: 'duplicate' };
+    } catch (e) { return { result: 'error' }; }
+  }
+  // KV mode — U-41 claim-verify, verbatim in effect:
+  // (1) FAIL-CLOSED pre-read: a store error aborts (claim_failed),
+  //     never proceeds unclaimed; a non-null read is the fast
+  //     duplicate path.
+  let existingClaim = null;
+  try { existingClaim = await acadKvGet(env, claimKey); } catch (e) { return { result: 'error' }; }
+  if (existingClaim !== null && existingClaim !== undefined) return { result: 'duplicate' };
+  // (2) UNCONDITIONAL claim put carrying a unique ownership token.
+  try { await acadKvPut(env, claimKey, JSON.stringify({ at: claimedAt, session: sessVal, token: token }), 90 * 86400); } catch (e) { return { result: 'error' }; }
+  // (3) Pause, then verify ownership by re-read.
+  await wsafRmwPause(400);
+  let verifyClaim = null;
+  try { verifyClaim = await acadKvGet(env, claimKey, { type: 'json' }); } catch (e) { return { result: 'error' }; } // verify error: fail-closed abort — do NOT enrol, do NOT delete (the claim may be ours; its 90-day TTL is the backstop)
+  if (!verifyClaim || verifyClaim.token !== token) return { result: 'duplicate' }; // a twin owns this event
+  return { result: 'claimed', claimedAt: claimedAt, token: token };
+}
+/* Pack R12-01 (R11-01): OWNERSHIP-AWARE claim release — deletes the
+   claim ONLY when the stored claim is still OURS (D1: conditional
+   delete gated on our claimed_at; KV: re-read + token compare).
+   A racer whose twin's claim stands never deletes it here. */
+async function acadStripeClaimRelease(env, claimKey, claim) {
+  if (!claim) return;
+  const db = acadD1(env);
+  if (db) {
+    const p = acadParseKey(claimKey);
+    if (!p || p.fam !== 'stripe') return;
+    try { await db.prepare('DELETE FROM stripe_events WHERE event_id = ? AND claimed_at IS ?').bind(p.id, (claim.claimedAt === undefined ? null : claim.claimedAt)).run(); } catch (e) {}
+    return;
+  }
+  try { const cur = await acadKvGet(env, claimKey, { type: 'json' }); if (cur && claim.token && cur.token === claim.token) await acadKvDelete(env, claimKey); } catch (e) {}
+}
 async function acadSetpwClaim(env, tkey) {
   const db = acadD1(env);
   if (db) {
@@ -18222,6 +18288,37 @@ async function acadSetpwClaim(env, tkey) {
     try { const r = await db.prepare('DELETE FROM setpw_tokens WHERE token_hash = ?').bind(p.hash).run(); return !!(r && r.meta && Number(r.meta.changes) === 1); } catch (e) { return false; }
   }
   try { const v = await env.LEADS.get(tkey); if (v === null || v === undefined) return false; await env.LEADS.delete(tkey); return true; } catch (e) { return false; }
+}
+/* Pack R12-02 (R11-02): CONDITIONAL remember-me session renewal.
+   Returns 'renewed' | 'gone' | 'present'. D1 mode is ONE UPDATE
+   ... WHERE token_hash = ? — changes === 1 renews, changes === 0
+   means the row was revoked between the caller's read and this
+   write ('gone': the caller answers 401; the record stays gone).
+   A thrown UPDATE re-reads: present -> 'present' (no write
+   happened; the caller answers ok, renewed:false, ORIGINAL exp),
+   absent -> 'gone'; a re-read fault also answers 'present' (never
+   falsely bounce an entitled student; nothing is written either
+   way on the error path). KV mode re-reads the key first (null ->
+   'gone') and then puts the FRESH record — KV has no CAS (the
+   standing no-CAS acceptance); the resurrection window narrows
+   to re-read -> put. */
+async function acadSessionRenew(env, sessKey, newExpMs, renewedDay) {
+  const db = acadD1(env);
+  if (db) {
+    const p = acadParseKey(sessKey);
+    if (!p || p.fam !== 'session') return 'gone';
+    try {
+      const r = await db.prepare('UPDATE student_sessions SET exp_ms = ?, renewed_day = ?, expires_at = ? WHERE token_hash = ?').bind(newExpMs, renewedDay, acadD1Exp(Math.floor(ACAD_SESSION_REMEMBER_MS / 1000)), p.hash).run();
+      return (r && r.meta && Number(r.meta.changes) === 1) ? 'renewed' : 'gone';
+    } catch (e) {
+      try { const rec = await acadKvGet(env, sessKey, { type: 'json' }); return rec ? 'present' : 'gone'; } catch (e2) { return 'present'; }
+    }
+  }
+  const cur = await acadKvGet(env, sessKey, { type: 'json' });
+  if (!cur) return 'gone';
+  cur.exp = newExpMs; cur.renewedDay = renewedDay;
+  await acadKvPut(env, sessKey, JSON.stringify(cur), Math.floor(ACAD_SESSION_REMEMBER_MS / 1000));
+  return 'renewed';
 }
 async function acadSetpwDeleteForEmail(env, ne) {
   const db = acadD1(env);
@@ -20994,6 +21091,28 @@ async function tutorStudentSnapshot(env, ne) {
 // chunks). Bank parts — and any unknown part — are refused for non-en
 // langs before any write. (Replaces the per-copy bank denylist.)
 const TUTOR_SEED_CORPUS_PARTS = ['v2-index', 'v2-module', 'glossary', 'index', 'module'];
+/* Pack R12-03 (R11-03): per-question shape validation for tutor
+   bank seeding. The real bank shape (tutorBankQuestionsBatch /
+   acadServedOptions / acadGradePayload): {id, stem,
+   options:[{key, text, why?}], correct} with correct the KEY
+   STRING of one option — grading is chosen === q.correct and
+   serving maps options to {key, text}, so a question with no
+   stem, <2 options, or a correct that names no option key is
+   served unanswerable. The validator accepts exactly that shape
+   and nothing narrower (the canonical 1,620-question seeded bank
+   passes it with 0 refusals — R12 regression gate). */
+function tutorBankQuestionValid(q) {
+  if (!q || typeof q !== 'object' || Array.isArray(q)) return false;
+  if (typeof q.id !== 'string' || !q.id.length) return false;
+  if (typeof q.stem !== 'string' || !q.stem.trim().length) return false;
+  if (!Array.isArray(q.options) || q.options.length < 2) return false;
+  for (const o of q.options) { if (!o || typeof o !== 'object' || typeof o.key !== 'string' || !o.key.length) return false; }
+  if (typeof q.correct !== 'string' || !q.correct.length) return false;
+  return q.options.some(function (o) { return o.key === q.correct; });
+}
+function tutorBankPartValid(d) {
+  return !!d && Array.isArray(d.questions) && d.questions.length > 0 && d.questions.length <= 400 && d.questions.every(tutorBankQuestionValid);
+}
 function tutorSeedPartAllowed(lang, part) {
   if (lang === 'en') return true;
   return TUTOR_SEED_CORPUS_PARTS.indexOf(part) !== -1;
@@ -21475,15 +21594,22 @@ async function academyStripeWebhook(request, env, ip) {
   // Claim BEFORE processing (idempotency): a redelivery of this event
   // id — Stripe retries, dashboard resends — must never enrol twice.
   const claimKey = 'stripe:evt:' + evt.id;
-  try { if ((await acadKvGet(env, claimKey)) !== null) return { status: 200, body: { ok: true, duplicate: true } }; } catch (e) {}
-  try { await acadKvPut(env, claimKey, JSON.stringify({ at: new Date().toISOString(), session: sess.id || null }), 90 * 86400); }
-  catch (e) { return { status: 500, body: { ok: false, error: 'claim_failed' } }; } // no claim, no enrolment — Stripe retries
+  // Pack R12-01 (R11-01): the claim is ATOMIC + FAIL-CLOSED via
+  // acadStripeClaim — pre-R12 the read was fail-open (a swallowing
+  // catch), the put was the facade UPSERT in D1 mode, and the
+  // release deleted unconditionally, so two concurrent deliveries
+  // of one event both enrolled. 'duplicate' -> 200 (Stripe stops
+  // retrying); 'error' -> 500 claim_failed (Stripe retries); the
+  // release on the enrol-failure paths is ownership-aware only.
+  const stripeClaim = await acadStripeClaim(env, claimKey, sess.id || null);
+  if (stripeClaim.result === 'duplicate') return { status: 200, body: { ok: true, duplicate: true } };
+  if (stripeClaim.result !== 'claimed') return { status: 500, body: { ok: false, error: 'claim_failed' } }; // no proven claim, no enrolment — Stripe retries
   try {
     const out = await academyStripeEnrol(env, sess, evt.id, evt.created, ip);
-    if (out.status >= 400) { try { await acadKvDelete(env, claimKey); } catch (e) {} } // refuse cleanly: release the claim so the retry can succeed
+    if (out.status >= 400) await acadStripeClaimRelease(env, claimKey, stripeClaim); // refuse cleanly: release OUR claim so the retry can succeed
     return out;
   } catch (e) {
-    try { await acadKvDelete(env, claimKey); } catch (e2) {}
+    await acadStripeClaimRelease(env, claimKey, stripeClaim);
     return { status: 500, body: { ok: false, error: 'processing_failed' } };
   }
 }
@@ -26906,6 +27032,17 @@ async function handleRequest(request, env, ctx) {
         const lang = String(d.lang || '');
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'validation' }, 400, origin);
         if (!tutorSeedPartAllowed(lang, d.part)) return json({ ok: false, error: 'validation' }, 400, origin); // GV-FIX-3 (M2): shared allowlist — non-en langs seed corpus parts only; bank parts English-only (QUIZ-EN-ONLY owner ruling 2026-12-01).
+        // Pack R12-03 (R11-03): bank-question shape validation runs
+        // BEFORE the seed-run guard below — the guard CHARGES the
+        // run budget in D1 mode (reserve-first INSERT), so a part
+        // refused here costs zero puts and zero budget. Pre-R12
+        // only the envelope was validated and a malformed question
+        // ({id:'m0-qbad'} — no stem/options/correct) was stored
+        // verbatim and later served unanswerable. v2-module's
+        // non-empty-lessons requirement is enforced here too (and
+        // aligned in its branch below), like v2-index.
+        if (d.part === 'bank-module' && !tutorBankPartValid(d)) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.part === 'v2-module' && (!Array.isArray(d.lessons) || !d.lessons.length)) return json({ ok: false, error: 'validation' }, 400, origin);
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
@@ -26941,7 +27078,7 @@ async function handleRequest(request, env, ctx) {
           if (d.part === 'v2-module') {
             const mod2 = String(d.module || '');
             if (!/^m[0-8]$/.test(mod2)) return json({ ok: false, error: 'validation' }, 400, origin);
-            if (!Array.isArray(d.lessons) || d.lessons.length > 200 || !Array.isArray(d.concepts) || d.concepts.length > 800) return json({ ok: false, error: 'validation' }, 400, origin);
+            if (!Array.isArray(d.lessons) || !d.lessons.length || d.lessons.length > 200 || !Array.isArray(d.concepts) || d.concepts.length > 800) return json({ ok: false, error: 'validation' }, 400, origin); // Pack R12-03 (R11-03): v2-module now requires a NON-EMPTY lessons array, like v2-index (facet alignment)
             const tsPayloadVM = JSON.stringify({ v: 2, seededAt: new Date().toISOString(), lessons: d.lessons, concepts: d.concepts });
             await acadRawPut(env, 'tutor:corpus:v2:' + lang + ':' + mod2, tsPayloadVM);
             try { await acadAuditPut(env, JSON.stringify({ action: 'tutor_seed', target: 'tutor:corpus:v2:' + lang + ':' + mod2, ip: ip, at: new Date().toISOString(), detail: { route: 'tutor-seed', lang: lang, part: 'v2-module', items: d.concepts.length, bytes: tsPayloadVM.length, outcome: 'ok', module: mod2, concepts: d.concepts.length } })); } catch (e) {}
@@ -30078,10 +30215,21 @@ async function handleRequest(request, env, ctx) {
         if (sess.rec.remember) {
           const today = todayVancouver();
           if (sess.rec.renewedDay !== today) {
-            exp = Date.now() + ACAD_SESSION_REMEMBER_MS;
-            sess.rec.exp = exp; sess.rec.renewedDay = today;
-            await acadKvPut(env, sess.key, JSON.stringify(sess.rec), Math.floor(ACAD_SESSION_REMEMBER_MS / 1000));
-            renewed = true;
+            // Pack R12-02 (R11-02): CONDITIONAL renewal — pre-R12
+            // this was an unconditional acadKvPut of the stale
+            // in-memory record, so a revoke (block / password
+            // change / purge) landing between the session read
+            // above and the put was silently undone (the revoked
+            // session resurrected with a fresh 30-day expiry).
+            // acadSessionRenew writes only if the record still
+            // stands: 'gone' -> 401 (the validated session no
+            // longer exists); 'present' (transient store error,
+            // no write) -> answer ok with the ORIGINAL exp and
+            // renewed:false, never a false bounce.
+            const newExpR = Date.now() + ACAD_SESSION_REMEMBER_MS;
+            const renewRes = await acadSessionRenew(env, sess.key, newExpR, today);
+            if (renewRes === 'gone') return json({ ok: false, error: 'unauthorized' }, 401, origin);
+            if (renewRes === 'renewed') { exp = newExpR; renewed = true; }
           }
         }
         return json({ ok: true, email: sess.rec.email, expiresAt: new Date(exp).toISOString(), remember: !!sess.rec.remember, renewed: renewed }, 200, origin);
@@ -35300,6 +35448,17 @@ async function handleRequest(request, env, ctx) {
         const lang = String(d.lang || '');
         if (TUTOR_LANGS.indexOf(lang) === -1) return json({ ok: false, error: 'validation' }, 400, origin);
         if (!tutorSeedPartAllowed(lang, d.part)) return json({ ok: false, error: 'validation' }, 400, origin); // GV-FIX-3 (M2): shared allowlist — non-en langs seed corpus parts only; bank parts English-only (QUIZ-EN-ONLY owner ruling 2026-12-01).
+        // Pack R12-03 (R11-03): bank-question shape validation runs
+        // BEFORE the seed-run guard below — the guard CHARGES the
+        // run budget in D1 mode (reserve-first INSERT), so a part
+        // refused here costs zero puts and zero budget. Pre-R12
+        // only the envelope was validated and a malformed question
+        // ({id:'m0-qbad'} — no stem/options/correct) was stored
+        // verbatim and later served unanswerable. v2-module's
+        // non-empty-lessons requirement is enforced here too (and
+        // aligned in its branch below), like v2-index.
+        if (d.part === 'bank-module' && !tutorBankPartValid(d)) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.part === 'v2-module' && (!Array.isArray(d.lessons) || !d.lessons.length)) return json({ ok: false, error: 'validation' }, 400, origin);
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
@@ -35335,7 +35494,7 @@ async function handleRequest(request, env, ctx) {
           if (d.part === 'v2-module') {
             const mod2 = String(d.module || '');
             if (!/^m[0-8]$/.test(mod2)) return json({ ok: false, error: 'validation' }, 400, origin);
-            if (!Array.isArray(d.lessons) || d.lessons.length > 200 || !Array.isArray(d.concepts) || d.concepts.length > 800) return json({ ok: false, error: 'validation' }, 400, origin);
+            if (!Array.isArray(d.lessons) || !d.lessons.length || d.lessons.length > 200 || !Array.isArray(d.concepts) || d.concepts.length > 800) return json({ ok: false, error: 'validation' }, 400, origin); // Pack R12-03 (R11-03): v2-module now requires a NON-EMPTY lessons array, like v2-index (facet alignment)
             const tsPayloadVM = JSON.stringify({ v: 2, seededAt: new Date().toISOString(), lessons: d.lessons, concepts: d.concepts });
             await acadRawPut(env, 'tutor:corpus:v2:' + lang + ':' + mod2, tsPayloadVM);
             try { await acadAuditPut(env, JSON.stringify({ action: 'tutor_seed', target: 'tutor:corpus:v2:' + lang + ':' + mod2, ip: ip, at: new Date().toISOString(), detail: { route: 'tutor-seed', lang: lang, part: 'v2-module', items: d.concepts.length, bytes: tsPayloadVM.length, outcome: 'ok', module: mod2, concepts: d.concepts.length } })); } catch (e) {}
