@@ -19439,6 +19439,19 @@ async function academyClearEngineKeys(env, ne) {
     keys.push(ak.name);
     await acadKvDelete(env, ak.name);
   }
+  // Pack R15-03 (R14-03): the reset also sweeps the acans:
+  // per-answer claim family. The claim is attempt state (minted
+  // per quiz attempt + question by acadQuizRecordAnswer's KV leg)
+  // and this cascade already clears attempt history (every
+  // acattempt: record above) — leaving a standing claim behind
+  // would let a post-reset replay of the same attempt stand on a
+  // pre-reset recorded choice. KV-resident in both store modes:
+  // the listing and the deletes fall through to KV exactly as the
+  // acattempt: leg's do in KV posture. Fail-soft, same posture.
+  for (const ak of await listAllKeys(env, 'acans:' + ne + ':').catch(() => [])) {
+    keys.push(ak.name);
+    await acadKvDelete(env, ak.name);
+  }
   return { count: keys.length, keys: keys };
 }
 
@@ -19768,27 +19781,43 @@ async function acadSnapshotAppendD1(env, ne, cur) {
   const db = acadD1(env);
   if (!db) return null;
   const atMs = Date.now();
+  let preMax = -1, preReadOk = false, landedIdx = null;
   try {
-    const cnt = await db.prepare('SELECT COUNT(*) AS n FROM readiness_snapshots WHERE email = ?').bind(ne).first();
+    const cnt = await db.prepare('SELECT COUNT(*) AS n, COALESCE(MAX(idx), -1) AS m FROM readiness_snapshots WHERE email = ?').bind(ne).first();
+    preMax = (cnt && typeof cnt.m === 'number') ? cnt.m : -1;
+    preReadOk = true;
     await db.prepare('INSERT INTO readiness_snapshots (email, idx, at_ms, score) SELECT ?, COALESCE(MAX(idx), -1) + 1, ?, ? FROM readiness_snapshots WHERE email = ?').bind(ne, atMs, cur.score, ne).run();
+    // Pack R15-04 (R14 QC-1): capture THIS append's own idx while
+    // nothing has faulted — the row the insert just allocated is
+    // the only row with idx > preMax, this atMs and this score.
+    try { const cap = await db.prepare('SELECT MAX(idx) AS m FROM readiness_snapshots WHERE email = ? AND idx > ? AND at_ms = ? AND score = ?').bind(ne, preMax, atMs, cur.score).first(); if (cap && typeof cap.m === 'number') landedIdx = cap.m; } catch (e) {}
     if (cnt && Number(cnt.n) >= 30) await db.prepare('DELETE FROM readiness_snapshots WHERE email = ? AND idx <= (SELECT MAX(idx) FROM readiness_snapshots WHERE email = ?) - 30').bind(ne, ne).run(); // the >30 trim is a WRITE only when the cap is actually reached — the common append costs exactly 2 write statements (snapshot + rollup), the pre-R11 diff-put's own count
     await db.prepare("INSERT INTO readiness (email, score, components_json, gate_json, updated_at) VALUES (?, (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 1), ?, json_object('threshold', 78, 'sustained', CASE WHEN (SELECT COUNT(*) FROM (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 3)) >= 3 AND (SELECT MIN(score) FROM (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 3)) >= 78 THEN json('true') ELSE json('false') END), ?) ON CONFLICT (email) DO UPDATE SET score = excluded.score, components_json = excluded.components_json, gate_json = excluded.gate_json, updated_at = excluded.updated_at").bind(ne, ne, cur.components ? JSON.stringify(cur.components) : null, ne, ne, new Date(atMs).toISOString()).run();
   } catch (e) {
-    // Pack R14-02 (R13-03): the snapshot INSERT may already have
-    // landed (the fault hit ONLY the trim or the rollup statement).
-    // Probe by this append's own atMs: a landed row means the append
-    // DID persist — report it distinctly so the caller never
-    // re-pushes it through the legacy RMW (whose re-read already
-    // contains the inserted snapshot and would duplicate it). Only
-    // a probe showing no landed row returns null — the genuine
-    // fallthrough (e.g. a fault AT the insert: nothing landed).
-    try { const landed = await db.prepare('SELECT COUNT(*) AS n FROM readiness_snapshots WHERE email = ? AND at_ms = ?').bind(ne, atMs).first(); if (landed && Number(landed.n) > 0) return { __r14Landed: true }; } catch (e2) {}
+    // Pack R14-02 (R13-03) + Pack R15-04 (R14 QC-1): the snapshot
+    // INSERT may already have landed (the fault hit ONLY the trim
+    // or the rollup statement). Pre-R15 the probe keyed on at_ms
+    // ALONE, so an earlier row sharing this append's millisecond
+    // falsely reported a never-landed insert as landed and the
+    // append was silently lost. Now: a captured landedIdx is
+    // exact proof with no probe; otherwise the probe must match
+    // THIS append's identity (idx allocated after the pre-insert
+    // read, at_ms AND score) — a same-millisecond earlier row has
+    // idx <= preMax and cannot match. A probe showing no such row
+    // returns null — the genuine fallthrough (a fault AT the
+    // insert: nothing landed). If the pre-insert read faulted,
+    // the insert never ran: null without probing.
+    if (landedIdx !== null) return { __r14Landed: true };
+    if (preReadOk) {
+      for (let pa = 0; pa < 3; pa++) {
+        try { const landed = await db.prepare('SELECT COUNT(*) AS n FROM readiness_snapshots WHERE email = ? AND idx > ? AND at_ms = ? AND score = ?').bind(ne, preMax, atMs, cur.score).first(); if (landed && Number(landed.n) > 0) return { __r14Landed: true }; break; } catch (e2) { if (pa === 2) return null; }
+      }
+    }
     return null;
   }
   const rec = await acadKvGet(env, 'acready:' + ne, { type: 'json' }).catch(() => null);
   return rec || null;
-}
-async function acadSnapshotAppend(env, ne) {
+}async function acadSnapshotAppend(env, ne) {
   const cur = await acadReadinessCompute(env, ne);
   // Pack R8-02 (R8 sweep R8-02): a snapshot computed from a FAILED
   // attempt list is NOT persisted. Post-R7 the fail-soft compute
@@ -19913,6 +19942,7 @@ async function acadPurgeStudentData(env, ne) {
   // replay its own pre-purge finish result verbatim.
   for (const qk of await listAllKeys(env, 'acquiz:' + ne + ':').catch(() => { purgePartial = true; return []; })) { await pDel(async function () { await acadRawDelete(env, qk.name); }); keys.push(qk.name); } // Pack R10-10: list fault AND delete fault both mark partial; neither aborts the remaining legs
   for (const fk of await listAllKeys(env, 'acfinish:' + ne + ':').catch(() => { purgePartial = true; return []; })) { await pDel(async function () { await acadRawDelete(env, fk.name); }); keys.push(fk.name); } // Pack R10-10: same guard as the acquiz leg
+  for (const ak of await listAllKeys(env, 'acans:' + ne + ':').catch(() => { purgePartial = true; return []; })) { await pDel(async function () { await acadRawDelete(env, ak.name); }); keys.push(ak.name); } // Pack R15-03 (R14-03): the per-answer claim family (acadQuizRecordAnswer's KV leg, R13) joins the purge — pre-R15 a purged student's recorded choices survived the purge for the claim's <=24 h TTL while every sibling family was swept; same fail-soft posture as the acquiz/acfinish legs above
   let revoked = 0;
   try { revoked = await acadRevokeSessions(env, ne, null); } catch (e) { purgePartial = true; }
   return { keys: keys, sessionsRevoked: revoked, purgePartial: purgePartial }; // Pack R10-10 (R9C-10): the partial marker rides the result — both callers surface it (audit line + response), so a half-run privacy purge is never silent
@@ -21844,72 +21874,261 @@ async function tutorVerifyDraft(env, cfg, lang, excerpts, nearest, draftText, pr
   }
   return { called: false, kind: null, status: 'inconclusive', supported: [], unsupported: [] };
 }
+/* Pack R15-01 (R14-01): FINISH COUNTER DISCIPLINE. The quiz/finish
+   winner block and the R5 repair block each ran the counter block
+   as two bare whole-doc RMWs — acadKvGet('acattempt:'+ne+':'+lesson)
+   -> push/count/best -> whole-doc put, and acadKvGet('acprogress:'+ne)
+   -> increment -> whole-doc put (whole-doc SETs in D1 too). The
+   winner/repair elections serialise only ONE attemptId, so two
+   finishes of one student racing across DIFFERENT attempts (two
+   lessons, or two attempts of one lesson) each computed from the
+   same base and the last put erased the other's ENTIRE progress
+   increment and attempt-history entry — permanently, because a
+   replay short-circuits on the stored final result and
+   alreadyCounted reads the overwritten history (a lost mock-1
+   finish could re-lock mock 2). acadFinishCounters routes both
+   writes through store-level disciplines:
+     * the attempt record rides a per-attempt CONDITIONAL APPEND:
+       in D1, a CAS loop keyed on attemptId ABSENCE — the write
+       lands only as INSERT ... ON CONFLICT DO NOTHING on a missing
+       row, or as an UPDATE gated on the exact doc_json the append
+       was computed from; a lost CAS re-reads the freshest record
+       and re-appends onto it, so alreadyCounted becomes a
+       store-level fact, not a read-side hope;
+     * the progress record rides the sync path's discipline: in
+       D1, a CAS retry loop in acadStoreCasDoc's exact shape whose
+       per-lesson merge is re-computed from the fresh base each
+       round (plus the r3ProgSyncCommit competitor-evidence check
+       after a landed CAS) — the CAS itself is expressed as ONE
+       upsert-CAS statement (INSERT ... ON CONFLICT DO UPDATE ...
+       WHERE doc_json = the exact base, changes === 1 the ticket),
+       so a write fault (e.g. the D1 rows-written cap) surfaces to
+       the route exactly as the pre-R15 upsert's fault did: the
+       finish errors, the result record stays final === false and
+       a later call repairs — never a silent success; in KV, a bounded read-merge-put-verify loop (8 rounds)
+       whose verify requires the stored record to COVER the whole
+       candidate (every lesson, with this attempt's increment
+       visible) plus a 350 ms settle re-verify (the r3 shape).
+   onFirstCount (the mistake-harvest batch) runs exactly once,
+   only when the attempt was not already counted at first read —
+   the pre-R15 guard's semantics. Return: {alreadyCounted,
+   progApplied} — alreadyCounted is true only when the entry was
+   ALREADY in the store (this call appended nothing). */
+function r15HistoryCovers(fresh, cand) {
+  if (!fresh || !Array.isArray(fresh.history) || !cand || !Array.isArray(cand.history)) return false;
+  const mm = new Map();
+  for (const h of fresh.history) { const k = h && h.attemptId; if (typeof k === 'string') mm.set(k, (mm.get(k) || 0) + 1); }
+  for (const h of cand.history) { const k = h && h.attemptId; const c = mm.get(k) || 0; if (c < 1) return false; mm.set(k, c - 1); }
+  return (Number(fresh.count) || 0) >= (Number(cand.count) || 0);
+}
+function r15ProgCovers(fresh, cand, lessonId, attemptId) {
+  if (!fresh || typeof fresh !== 'object' || !fresh.lessons || !cand || !cand.lessons) return false;
+  for (const k of Object.keys(cand.lessons)) {
+    const fl = fresh.lessons[k], cl = cand.lessons[k];
+    if (!fl || typeof fl !== 'object') return false;
+    if ((Number(fl.attempts) || 0) < (Number(cl.attempts) || 0)) return false;
+    if ((fl.bestScore == null ? -1 : Number(fl.bestScore)) < (cl.bestScore == null ? -1 : Number(cl.bestScore))) return false;
+  }
+  const fl2 = fresh.lessons[lessonId], cl2 = cand.lessons[lessonId];
+  if (!fl2 || !cl2) return false;
+  return fl2.lastAttemptId === attemptId || (Number(fl2.attempts) || 0) > (Number(cl2.attempts) || 0);
+}
+async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, nowMs, onFirstCount) {
+  const arecKey = 'acattempt:' + ne + ':' + lessonId;
+  const progKey = 'acprogress:' + ne;
+  const hasEntry = function (doc) { return !!(doc && Array.isArray(doc.history) && doc.history.some(function (h) { return h && h.attemptId === attemptId; })); };
+  const buildArec = function (base) {
+    const doc = (base && Array.isArray(base.history)) ? JSON.parse(JSON.stringify(base)) : { lessonId: lessonId, count: 0, best: null, last: null, history: [] };
+    if (typeof doc.count !== 'number') doc.count = Array.isArray(doc.history) ? doc.history.length : 0;
+    doc.history.push(entry);
+    doc.count = (doc.count || 0) + 1;
+    doc.best = doc.best == null ? score : Math.max(doc.best, score);
+    doc.last = score;
+    return doc;
+  };
+  const buildProg = function (base) {
+    const doc = (base && typeof base === 'object' && !Array.isArray(base)) ? JSON.parse(JSON.stringify(base)) : { lessons: {} };
+    if (!doc.lessons || typeof doc.lessons !== 'object') doc.lessons = {};
+    const lp = doc.lessons[lessonId] || { status: 'not_started', bestScore: null, mastery: 0, attempts: 0, completedAt: null };
+    if (lp.lastAttemptId === attemptId) return null; // this attempt's increment already stands
+    lp.attempts = (lp.attempts || 0) + 1;
+    lp.bestScore = lp.bestScore == null ? score : Math.max(lp.bestScore, score);
+    lp.mastery = lp.bestScore;
+    if (score >= 70 && !lp.completedAt) lp.completedAt = nowMs;
+    lp.status = lp.mastery >= 80 ? 'mastered' : (lp.completedAt ? 'completed' : 'in_progress');
+    lp.lastAttemptId = attemptId; // R5-W2-01 marker, as pre-R15: the repair path applies the progress increment iff this marker is not this attemptId
+    doc.lessons[lessonId] = lp;
+    return doc;
+  };
+  let arec0 = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
+  const already0 = hasEntry(arec0);
+  if (!already0 && onFirstCount) await onFirstCount();
+  let alreadyCounted = already0, attemptDone = already0;
+  // ---- attempt record: per-attempt conditional append ----
+  const dbA = acadD1(env);
+  const pA = dbA ? acadParseKey(arecKey) : null;
+  if (dbA && pA && pA.fam === 'attempt') {
+    for (let round = 0; round < 40 && !attemptDone; round++) {
+      const curStr = await acadKvGet(env, arecKey).catch(() => null);
+      const curDoc = (typeof curStr === 'string') ? acadJParse(curStr) : null;
+      if (hasEntry(curDoc)) { alreadyCounted = true; attemptDone = true; break; }
+      const newDoc = buildArec(curDoc);
+      const newStr = JSON.stringify(newDoc);
+      let ok = false;
+      // A thrown write PROPAGATES (pre-R15 posture: the finish
+      // errors and the repair path re-runs the counters) — it is
+      // never swallowed into a retry that could report success.
+      if (curStr === null || curStr === undefined) {
+        const r = await dbA.prepare('INSERT INTO attempts (email, lesson_id, doc_json, count, best, last) VALUES (?,?,?,?,?,?) ON CONFLICT (email, lesson_id) DO NOTHING').bind(pA.email, pA.lesson, newStr, newDoc.count, newDoc.best, newDoc.last).run();
+        ok = !!(r && r.meta && r.meta.changes === 1);
+      } else {
+        const r = await dbA.prepare('UPDATE attempts SET doc_json = ?, count = ?, best = ?, last = ? WHERE email = ? AND lesson_id = ? AND doc_json = ?').bind(newStr, newDoc.count, newDoc.best, newDoc.last, pA.email, pA.lesson, curStr).run();
+        ok = !!(r && r.meta && r.meta.changes === 1);
+      }
+      if (ok) { attemptDone = true; break; }
+      await r3Sleep(Math.min(25 + round * 25, 200));
+    }
+  } else {
+    for (let round = 0; round < 8 && !attemptDone; round++) {
+      const fresh = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
+      if (hasEntry(fresh)) { alreadyCounted = true; attemptDone = true; break; }
+      const cand = buildArec(fresh);
+      await acadKvPut(env, arecKey, JSON.stringify(cand)); // a thrown put propagates, as the pre-R15 whole-doc put did
+      const verify = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
+      if (verify && r15HistoryCovers(verify, cand)) {
+        await r3Sleep(350);
+        const verify2 = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
+        if (!verify2) { attemptDone = true; break; }
+        if (r15HistoryCovers(verify2, cand)) { attemptDone = true; break; }
+      }
+      await r3Sleep(25 + round * 25);
+    }
+  }
+  // ---- progress record: CAS / bounded-merge discipline ----
+  let progApplied = false, progDone = false;
+  const dbP = acadD1(env);
+  const pP = dbP ? acadParseKey(progKey) : null;
+  if (dbP && pP && pP.fam === 'progress') {
+    for (let round = 0; round < 40 && !progDone; round++) {
+      const baseStr = await acadKvGet(env, progKey).catch(() => null);
+      const baseDoc = (typeof baseStr === 'string') ? acadJParse(baseStr) : null;
+      const cand = buildProg(baseDoc);
+      if (!cand) { progApplied = true; progDone = true; break; }
+      const candStr = JSON.stringify(cand);
+      // The upsert-CAS: one statement, changes === 1 only when the
+      // stored doc_json IS the exact base this merge was computed
+      // from (or the row was absent). A thrown statement (D1 cap,
+      // store fault) PROPAGATES — the route's 500/503 + repair
+      // contract depends on it, exactly as the pre-R15 upsert's did.
+      let ok = false;
+      if (typeof baseStr === 'string') {
+        const r = await dbP.prepare('INSERT INTO progress (email, doc_json) VALUES (?,?) ON CONFLICT (email) DO UPDATE SET doc_json = excluded.doc_json WHERE progress.doc_json = ?').bind(pP.email, candStr, baseStr).run();
+        ok = !!(r && r.meta && r.meta.changes === 1);
+      } else {
+        const r = await dbP.prepare('INSERT INTO progress (email, doc_json) VALUES (?,?) ON CONFLICT (email) DO NOTHING').bind(pP.email, candStr).run();
+        ok = !!(r && r.meta && r.meta.changes === 1);
+      }
+      if (ok === true) {
+        const vStr = await acadKvGet(env, progKey).catch(() => null);
+        if (typeof vStr === 'string' && vStr !== candStr && vStr !== baseStr) {
+          const vObj = acadJParse(vStr);
+          if (vObj && !r15ProgCovers(vObj, cand, lessonId, attemptId) && round < 39) { await r3Sleep(50); continue; }
+        }
+        progApplied = true; progDone = true; break;
+      }
+      await r3Sleep(Math.min(50 + round * 25, 300));
+    }
+  }
+  if (!progDone) {
+    for (let round = 0; round < 8 && !progDone; round++) {
+      const fresh = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
+      const cand = buildProg(fresh);
+      if (!cand) { progApplied = true; progDone = true; break; }
+      await acadKvPut(env, progKey, JSON.stringify(cand)); // a thrown put propagates, as the pre-R15 whole-doc put did
+      const verify = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
+      if (verify && r15ProgCovers(verify, cand, lessonId, attemptId)) {
+        await r3Sleep(350);
+        const verify2 = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
+        if (!verify2) { progApplied = true; progDone = true; break; }
+        if (r15ProgCovers(verify2, cand, lessonId, attemptId)) { progApplied = true; progDone = true; break; }
+      }
+      await r3Sleep(25 + round * 25);
+    }
+  }
+  const arecFin = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
+  const progFin = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
+  return { alreadyCounted: alreadyCounted, progApplied: progApplied, arec: arecFin, prog: progFin };
+}
+/* R32 REBASE ADAPTATION (R15 fix line): the pack also declared
+   acadVerifyBump / acadGapAppend here, but both ALREADY EXIST in
+   the rebased base in the evolved Pack R8-SW02 form — explicit
+   (env, day, ...) signatures, expiry-aware upsert CASEs, expired-
+   row purge in the gap append — so they are NOT re-declared (the
+   unadapted insert produced a duplicate declaration and failed
+   node --check). The R15-02 call sites below are re-expressed to
+   the live signatures, passing todayVancouver() — the exact day
+   the pack helpers computed internally and the day the callers
+   use for their 'tutor:verify:' / 'tutor:gaps:' KV keys. */
+function r15ItemsCover(have, need) { const mm = new Map(); for (const x of have) { const k = JSON.stringify(x); mm.set(k, (mm.get(k) || 0) + 1); } for (const x of need) { const k = JSON.stringify(x); const c = mm.get(k) || 0; if (c < 1) return false; mm.set(k, c - 1); } return true; }
 async function tutorVerifyLog(env, outcome) {
-  const day = todayVancouver();
-  const key = 'tutor:verify:' + day;
-  // Pack R8-SW02 (R8-SW-02): D1 mode bumps the day counters atomically
-  // (acadVerifyBump); the KV leg below is a bounded write-verify-retry
-  // (max 3 attempts, the R3-W1b discipline).
-  if (await acadVerifyBump(env, day, outcome)) return;
-  // KV leg: this call's increment is fixed (drafts +1, plus the
-  // outcome counter +1 when the outcome names one). Each attempt
-  // re-reads the fresh doc, re-applies the SAME increment onto it and
-  // puts; after a propagation pause the doc is re-read and this
-  // call's increment must be visible in the fields it incremented
-  // (stored >= written — the counters only grow within a day, so a
-  // higher stored value is a parallel increment that landed after
-  // ours, not a loss). The writer whose put was clobbered detects it
-  // in its OWN verify and re-bases, so parallel increments compose
-  // instead of silently overwriting each other.
-  const incFields = ['drafts'];
-  if (outcome === 'clean') incFields.push('clean'); else if (outcome === 'regenerated') incFields.push('regenerated'); else if (outcome === 'trimmed') incFields.push('trimmed'); else if (outcome === 'inconclusive') incFields.push('inconclusive'); else if (outcome === 'skipped_budget') incFields.push('skippedBudget');
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await wsafRmwPause(wsafRmwJitter());
+  // Pack R15-02 (R14-02): D1 mode rides acadVerifyBump — ONE upsert
+  // incrementing drafts + the outcome column atomically. Pre-R15
+  // this read the whole day doc and acadRawPut it back, and the
+  // store SET all six counters absolutely, so two concurrent tutor
+  // turns (any students, same day) persisted only one draft.
+  if (acadD1(env)) { if (await acadVerifyBump(env, todayVancouver(), outcome)) return; }
+  const key = 'tutor:verify:' + todayVancouver();
+  const field = outcome === 'clean' ? 'clean' : outcome === 'regenerated' ? 'regenerated' : outcome === 'trimmed' ? 'trimmed' : outcome === 'inconclusive' ? 'inconclusive' : outcome === 'skipped_budget' ? 'skippedBudget' : null;
+  // KV mode: bounded read-merge-put-verify — the increment is
+  // re-applied to the FRESHEST record each round and the verify
+  // requires the stored counters to cover the candidate, followed
+  // by a settle re-verify (the file's existing KV merge shape).
+  for (let round = 0; round < 8; round++) {
     let cur = { drafts: 0, clean: 0, regenerated: 0, trimmed: 0, inconclusive: 0, skippedBudget: 0 };
     try { const v = await acadRawGet(env, key, { type: 'json' }); if (v && typeof v === 'object') cur = Object.assign(cur, v); } catch (e) {}
-    cur.drafts++;
-    if (outcome === 'clean') cur.clean++; else if (outcome === 'regenerated') cur.regenerated++; else if (outcome === 'trimmed') cur.trimmed++; else if (outcome === 'inconclusive') cur.inconclusive++; else if (outcome === 'skipped_budget') cur.skippedBudget++;
-    try { await acadRawPut(env, key, JSON.stringify(cur), 45 * 86400); } catch (e) {}
-    await wsafRmwPause(400);
-    let ok = false;
-    try { const chk = await acadRawGet(env, key, { type: 'json' }); if (chk && typeof chk === 'object') { ok = true; for (const f of incFields) { if (!((Number(chk[f]) || 0) >= (Number(cur[f]) || 0))) { ok = false; break; } } } } catch (e) {}
-    if (ok) return;
+    const cand = Object.assign({}, cur);
+    cand.drafts = (cand.drafts || 0) + 1;
+    if (field) cand[field] = (cand[field] || 0) + 1;
+    try { await acadRawPut(env, key, JSON.stringify(cand), 45 * 86400); } catch (e) { return; }
+    const covers = function (doc) { return !!(doc && (Number(doc.drafts) || 0) >= cand.drafts && (!field || (Number(doc[field]) || 0) >= cand[field])); };
+    const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
+    if (covers(verify)) {
+      await r3Sleep(350);
+      const verify2 = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
+      if (!verify2 || covers(verify2)) return;
+    }
+    await r3Sleep(25 + round * 25);
   }
 }
-
 // ---------- Tier 3b: gap analytics ----------
 async function tutorLogGap(env, entry) {
-  const day = todayVancouver();
-  const key = 'tutor:gaps:' + day;
-  // The item is built ONCE for the whole call (the R3-W1b
-  // minted-once posture), so a retry never changes what is logged.
   const item = { q: String(entry.q || '').slice(0, 500), lang: entry.lang || 'en', lessonId: entry.lessonId || null, reason: entry.reason || 'not_covered', at: new Date().toISOString() };
-  // Pack R8-SW02 (R8-SW-02): D1 mode appends atomically
-  // (acadGapAppend — one per-item row, no DELETE-and-reinsert of the
-  // day set); the KV leg below is a bounded write-verify-retry.
-  if (await acadGapAppend(env, day, item)) return;
-  // KV leg (max 3 attempts): re-read the fresh doc, append this item
-  // onto it (unless an earlier attempt of THIS call already landed
-  // it), put, then verify after a propagation pause that the item is
-  // present in the stored doc. A clobbered writer detects its own
-  // loss and re-bases onto the winner's doc, so parallel appends
-  // compose instead of deleting each other.
-  for (let attempt = 0; attempt < 3; attempt++) {
-    if (attempt > 0) await wsafRmwPause(wsafRmwJitter());
+  // Pack R15-02 (R14-02): D1 mode rides acadGapAppend — the idx is
+  // allocated inside the insert statement, so concurrent appends
+  // land at distinct idx. Pre-R15 this read the whole day doc and
+  // acadRawPut it back, and the store's positional diff-write let a
+  // stale-base caller overwrite the concurrent item at the same idx.
+  if (acadD1(env)) { if (await acadGapAppend(env, todayVancouver(), item)) return; }
+  const key = 'tutor:gaps:' + todayVancouver();
+  const itemJson = JSON.stringify(item);
+  // KV mode: bounded read-merge-put-verify over the WHOLE merged
+  // record (the R14 QC-2 misconception shape) + settle re-verify.
+  for (let round = 0; round < 8; round++) {
     let cur = { items: [] };
     try { const v = await acadRawGet(env, key, { type: 'json' }); if (v && Array.isArray(v.items)) cur = v; } catch (e) {}
-    if (!cur.items.some(function (i) { return tutorDayItemEq(i, item); })) {
-      cur.items.push(item);
-      if (cur.items.length > TUTOR_GAPS_CAP) cur.items = cur.items.slice(-TUTOR_GAPS_CAP);
-      try { await acadRawPut(env, key, JSON.stringify(cur), 45 * 86400); } catch (e) {}
+    if (cur.items.some(function (x) { return JSON.stringify(x) === itemJson; })) return;
+    const next = { items: cur.items.concat([item]).slice(-TUTOR_GAPS_CAP) };
+    try { await acadRawPut(env, key, JSON.stringify(next), 45 * 86400); } catch (e) { return; }
+    const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
+    if (verify && Array.isArray(verify.items) && r15ItemsCover(verify.items, next.items)) {
+      await r3Sleep(350);
+      const verify2 = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
+      if (!verify2) return;
+      if (Array.isArray(verify2.items) && r15ItemsCover(verify2.items, next.items)) return;
     }
-    await wsafRmwPause(400);
-    let ok = false;
-    try { const chk = await acadRawGet(env, key, { type: 'json' }); if (chk && Array.isArray(chk.items) && chk.items.some(function (i) { return tutorDayItemEq(i, item); })) ok = true; } catch (e) {}
-    if (ok) return;
+    await r3Sleep(25 + round * 25);
   }
 }
-
 // ---------- Tier 3a: voice (DEFAULT OFF, cfg-gated) ----------
 function tutorVoiceCfg(cfg) {
   const v = cfg && cfg.voice && typeof cfg.voice === 'object' ? cfg.voice : {};
@@ -31509,16 +31728,17 @@ async function handleRequest(request, env, ctx) {
               wrongQs.push({ qq: qq, chosen: isUn ? null : fb.chosen, cond: !isUn });
             }
           }
-          const arecKeyR = 'acattempt:' + g.ne + ':' + lessonIdR;
-          let arecR = await acadKvGet(env, arecKeyR, { type: 'json' }).catch(() => null);
-          if (!arecR || !Array.isArray(arecR.history)) arecR = { lessonId: lessonIdR, count: 0, best: null, last: null, history: [] };
-          const alreadyCountedR = arecR.history.some(function (h) { return h && h.attemptId === attemptId; });
-          let progR = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
-          if (!progR || typeof progR !== 'object') progR = { lessons: {} };
-          if (!progR.lessons) progR.lessons = {};
-          const lpPreR = progR.lessons[lessonIdR] || null;
-          const progAppliedR = !!(lpPreR && lpPreR.lastAttemptId === attemptId);
-          if (!alreadyCountedR) {
+          // Pack R15-01 (R14-01): the repair counter block rides
+          // acadFinishCounters, exactly as the winner block does —
+          // pre-R15 it repeated the same two bare whole-doc RMWs
+          // (its own arecR/progR reads), so a repair racing another
+          // attempt's finish lost one side's counters the same way.
+          // The helper preserves this path's split guards: the
+          // harvest + attempt append run only when the attempt was
+          // not already counted, and the progress increment only
+          // when the lesson's lastAttemptId marker is not this
+          // attemptId (the progAppliedR test, inside buildProg).
+          await acadFinishCounters(env, g.ne, lessonIdR, attemptId, { attemptId: attemptId, at: nowR, servedIds: servedR, answers: answersR, score: stored.score, total: stored.total, correctCount: stored.correctCount, route: stored.route, timing: stored.timing || null }, stored.score, nowR, async function () {
             if (wrongQs.length) {
               const mkR = await tutorLoadMistakes(env, g.ne);
               let touchedR = false;
@@ -31530,23 +31750,7 @@ async function handleRequest(request, env, ctx) {
                 return { changed: touchedR };
               });
             }
-            arecR.history.push({ attemptId: attemptId, at: nowR, servedIds: servedR, answers: answersR, score: stored.score, total: stored.total, correctCount: stored.correctCount, route: stored.route, timing: stored.timing || null });
-            arecR.count = (arecR.count || 0) + 1;
-            arecR.best = arecR.best == null ? stored.score : Math.max(arecR.best, stored.score);
-            arecR.last = stored.score;
-            await acadKvPut(env, arecKeyR, JSON.stringify(arecR));
-          }
-          if (!progAppliedR) {
-            const lpR = progR.lessons[lessonIdR] || { status: 'not_started', bestScore: null, mastery: 0, attempts: 0, completedAt: null };
-            lpR.attempts = (lpR.attempts || 0) + 1;
-            lpR.bestScore = lpR.bestScore == null ? stored.score : Math.max(lpR.bestScore, stored.score);
-            lpR.mastery = lpR.bestScore;
-            if (stored.score >= 70 && !lpR.completedAt) lpR.completedAt = nowR;
-            lpR.status = lpR.mastery >= 80 ? 'mastered' : (lpR.completedAt ? 'completed' : 'in_progress');
-            lpR.lastAttemptId = attemptId;
-            progR.lessons[lessonIdR] = lpR;
-            await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(progR));
-          }
+          });
           if (haveAtt) await acadRawDelete(env, akey);
           const readyR = await acadSnapshotAppend(env, g.ne).catch(function () { return null; });
           const finalResultR = Object.assign({}, stored, { readiness: readyR ? { score: readyR.score, components: readyR.components, history: readyR.history, gate: readyR.gate } : null });
@@ -31710,33 +31914,18 @@ async function handleRequest(request, env, ctx) {
         // ---- winner: the completed result lands BEFORE any counter
         // side-effect, so no later finisher can ever re-count.
         await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: myToken, at: Date.now(), final: false, result: resultBase }), 86400);
-        const arecKey = 'acattempt:' + g.ne + ':' + att.lessonId;
-        let arec = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
-        if (!arec || !Array.isArray(arec.history)) arec = { lessonId: att.lessonId, count: 0, best: null, last: null, history: [] };
-        // Crash-recovery guard: if a previous winner already recorded
-        // this attemptId in the history, the counters below were
-        // already applied — never apply them twice.
-        const alreadyCounted = arec.history.some(function (h) { return h && h.attemptId === attemptId; });
-        if (!alreadyCounted) {
-          if (wrongQs.length) { const mkB = await tutorLoadMistakes(env, g.ne); await acadHarvestMistakes(env, g.ne, mkB, nowF, function (doc) { for (const w of wrongQs) acadQuizMistakeWrite(doc, w.qq, w.chosen, nowF); return { changed: true }; }); } // Pack R14-01 (R13-01): the whole finish batch is ONE merge-disciplined harvest — pre-R14 it whole-doc put and lost parallel harvests
-          arec.history.push({ attemptId: attemptId, at: nowF, servedIds: att.servedIds, answers: att.answers || {}, score: score, total: total, correctCount: correctCount, route: route, timing: timing });
-          arec.count = (arec.count || 0) + 1;
-          arec.best = arec.best == null ? score : Math.max(arec.best, score);
-          arec.last = score;
-          await acadKvPut(env, arecKey, JSON.stringify(arec));
-          let prog = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
-          if (!prog || typeof prog !== 'object') prog = { lessons: {} };
-          if (!prog.lessons) prog.lessons = {};
-          const lp = prog.lessons[att.lessonId] || { status: 'not_started', bestScore: null, mastery: 0, attempts: 0, completedAt: null };
-          lp.attempts = (lp.attempts || 0) + 1;
-          lp.bestScore = lp.bestScore == null ? score : Math.max(lp.bestScore, score);
-          lp.mastery = lp.bestScore;
-          if (score >= 70 && !lp.completedAt) lp.completedAt = nowF;
-          lp.status = lp.mastery >= 80 ? 'mastered' : (lp.completedAt ? 'completed' : 'in_progress');
-          lp.lastAttemptId = attemptId; // R5-W2-01: progress-applied marker, written atomically in this same put — the finish REPAIR path applies the progress increment iff this marker is not this attemptId (the arec history guard alone cannot tell a progress-put throw from a delete throw).
-          prog.lessons[att.lessonId] = lp;
-          await acadKvPut(env, 'acprogress:' + g.ne, JSON.stringify(prog));
-        }
+        // Pack R15-01 (R14-01): the counter block rides
+        // acadFinishCounters — per-attempt conditional append for
+        // the attempt record, CAS/bounded-merge for progress.
+        // Pre-R15 both records were bare whole-doc RMWs computed
+        // from this block's own reads, so a racing finish of a
+        // DIFFERENT attempt erased this finish's whole increment
+        // and history entry. The mistake harvest below runs (via
+        // onFirstCount) only when this attempt was not already
+        // counted — the pre-R15 alreadyCounted guard's semantics.
+        await acadFinishCounters(env, g.ne, att.lessonId, attemptId, { attemptId: attemptId, at: nowF, servedIds: att.servedIds, answers: att.answers || {}, score: score, total: total, correctCount: correctCount, route: route, timing: timing }, score, nowF, async function () {
+          if (wrongQs.length) { const mkB = await tutorLoadMistakes(env, g.ne); await acadHarvestMistakes(env, g.ne, mkB, nowF, function (doc) { for (const w of wrongQs) acadQuizMistakeWrite(doc, w.qq, w.chosen, nowF); return { changed: true }; }); } // Pack R14-01 (R13-01): the whole finish batch is ONE merge-disciplined harvest
+        });
         await acadRawDelete(env, akey);
         // Pack Line1FixA (F2): the readiness snapshot is
         // bookkeeping AFTER every state write has landed — a
