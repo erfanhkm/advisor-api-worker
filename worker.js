@@ -61,7 +61,9 @@
 //   GET  /api/admin/alerts              -> per-search alert status (auth)
 //   POST /api/admin/followups/run       -> runs the search-alert + viewing-reminder automations now (auth);
 //                                          the same two run from the scheduled() trigger. Mail is only
-//                                          ever QUEUED (mailq), never sent, until the mailer activates.
+//                                          ever QUEUED (mailq) by the automations — queueing never sends;
+//                                          cfg:mail provisioning (2026-12-01) enabled ONLY the owner's
+//                                          per-item release path, not automatic sending (GV-FIX-4 H1).
 
 const ALLOWED_ORIGINS = [
   'https://real-estate-platform-0aei.onrender.com',
@@ -3018,8 +3020,10 @@ function publicSettings(s, base) {
      'usagealert:<metricKey>|<periodId>' (period rules identical to
      the retired cron script: utc-day / vancouver-day / monthly) plus
      a single 'usagealert:lastcheck' stamp. NO per-check audit keys.
-   - Delivery is fully internal (cfg:mail is unprovisioned and
-     auto-send stays OFF): (a) a portal Web Push via puNotifyPush,
+   - Delivery is fully internal (auto-send stays OFF — the
+     2026-12-01 cfg:mail provisioning enabled only the owner's
+     per-item release, never an automatic send): (a) a portal Web
+     Push via puNotifyPush,
      (b) a HELD queueMail record kind 'usage-alert' (sent:false)
      carrying the full Persian body — the push and the held mail are
      attempted independently; one failing never blocks the other.
@@ -3271,7 +3275,7 @@ async function buildUsageSplit(env, reqCtx) {
           }
           mqUnsent = n; mqOldest = oldest;
         } catch (e) {}
-        siteM.push({ key: 'mail_queue', label: 'Mail queue — unsent', used: mqUnsent, limit: null, unit: 'emails', pct: null, resetText: 'No reset — the queue drains only when sending is provisioned.', resetKind: 'none', fallback: 'None — mail sending is unprovisioned (cfg:mail unset, auto-send off); held mail waits for the December activation.', state: mqUnsent === null ? 'unreadable' : 'info', note: 'Unsent records only. The queue list also counts already-sent history, so its total can read higher.', extra: { oldestUnsentAt: mqOldest } });
+        siteM.push({ key: 'mail_queue', label: 'Mail queue — unsent', used: mqUnsent, limit: null, unit: 'emails', pct: null, resetText: 'No reset — held mail leaves only via the owner\'s per-item release.', resetKind: 'none', fallback: 'None — the mailer IS provisioned (cfg:mail, 2026-12-01) and auto-send is off by design; held mail waits for the owner\'s per-item release.', state: mqUnsent === null ? 'unreadable' : 'info', note: 'Unsent records only. The queue list also counts already-sent history, so its total can read higher.', extra: { oldestUnsentAt: mqOldest } });
         let bkS = null;
         try { bkS = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) {}
         siteM.push({ key: 'kv_backup', label: 'Last KV backup (LEADS)', used: null, limit: null, unit: '', pct: null, resetText: 'Auto-backup runs nightly from Dec 1; the weekly snapshot stamps here too.', resetKind: 'none', fallback: 'In-namespace rollback copy only — the off-platform export is resilience P0-4.', state: (bkS && bkS.verifiedAgainstLog === false) ? 'unverified' : 'info', note: bkS ? ((bkS.verifiedAgainstLog === false) ? 'Backup stamp is NOT verified against backup:log — treat its keys/bytes as unconfirmed.' : null) : 'No backup stamp recorded yet.', extra: bkS ? { at: bkS.at || null, keys: bkS.keys || 0, verifiedAgainstLog: bkS.verifiedAgainstLog === undefined ? null : !!bkS.verifiedAgainstLog, unverified: bkS.verifiedAgainstLog === false } : null }); // W-TRUTH-FIX Defect 4: this reader now consults verifiedAgainstLog (only === false bites; runFullBackup stamps carry no field)
@@ -37291,7 +37295,7 @@ async function handleRequest(request, env, ctx) {
         return json({ ok: true, result: r, push: await puPushStatus(env) }, 200, origin);
       }
 
-      // ---- admin: outgoing mail queue (drained by the mailer cron once a sender is configured) ----
+      // ---- admin: outgoing mail queue (held records only — there is NO mailer cron and the queue never drains itself; a send happens solely via the owner's per-item release in mailReleaseSend — GV-FIX-4 H1) ----
       if (path === '/api/admin/mailq' && request.method === 'GET') {
         /* Pack PMV2 (PM P23): the list used to sort by KEY NAME reversed
            — keyed records ('k-…' ids) sorted arbitrarily against
@@ -37366,7 +37370,11 @@ async function handleRequest(request, env, ctx) {
          apiKey} is EH Realty's OWN Resend key (domain-scoped; the provision stamps the news@ehrealtybc.com default sender + the academy@ehrealtybc.com Academy sender);
          one-shot (409 once set), values never echoed, logged or
          returned. Rotation afterwards is a deliberate cfg edit, never
-         a re-provision. */
+         a re-provision: POST /api/admin/config {key:'mail', value:
+         {provider:'resend', apiKey, from, fromAcademy, provisionedAt}}
+         under the owner session (brick-guarded, backup-before-write,
+         audited) — documented + harness-tested in GV-FIX-4
+         (REPLACEMENT-PATH.md). */
       if (path === '/api/admin/mail/provision' && request.method === 'POST') {
         let d = null;
         try { d = await request.json(); } catch (e) {}
