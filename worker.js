@@ -19769,7 +19769,18 @@ async function acadSnapshotAppendD1(env, ne, cur) {
     await db.prepare('INSERT INTO readiness_snapshots (email, idx, at_ms, score) SELECT ?, COALESCE(MAX(idx), -1) + 1, ?, ? FROM readiness_snapshots WHERE email = ?').bind(ne, atMs, cur.score, ne).run();
     if (cnt && Number(cnt.n) >= 30) await db.prepare('DELETE FROM readiness_snapshots WHERE email = ? AND idx <= (SELECT MAX(idx) FROM readiness_snapshots WHERE email = ?) - 30').bind(ne, ne).run(); // the >30 trim is a WRITE only when the cap is actually reached — the common append costs exactly 2 write statements (snapshot + rollup), the pre-R11 diff-put's own count
     await db.prepare("INSERT INTO readiness (email, score, components_json, gate_json, updated_at) VALUES (?, (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 1), ?, json_object('threshold', 78, 'sustained', CASE WHEN (SELECT COUNT(*) FROM (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 3)) >= 3 AND (SELECT MIN(score) FROM (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 3)) >= 78 THEN json('true') ELSE json('false') END), ?) ON CONFLICT (email) DO UPDATE SET score = excluded.score, components_json = excluded.components_json, gate_json = excluded.gate_json, updated_at = excluded.updated_at").bind(ne, ne, cur.components ? JSON.stringify(cur.components) : null, ne, ne, new Date(atMs).toISOString()).run();
-  } catch (e) { return null; }
+  } catch (e) {
+    // Pack R14-02 (R13-03): the snapshot INSERT may already have
+    // landed (the fault hit ONLY the trim or the rollup statement).
+    // Probe by this append's own atMs: a landed row means the append
+    // DID persist — report it distinctly so the caller never
+    // re-pushes it through the legacy RMW (whose re-read already
+    // contains the inserted snapshot and would duplicate it). Only
+    // a probe showing no landed row returns null — the genuine
+    // fallthrough (e.g. a fault AT the insert: nothing landed).
+    try { const landed = await db.prepare('SELECT COUNT(*) AS n FROM readiness_snapshots WHERE email = ? AND at_ms = ?').bind(ne, atMs).first(); if (landed && Number(landed.n) > 0) return { __r14Landed: true }; } catch (e2) {}
+    return null;
+  }
   const rec = await acadKvGet(env, 'acready:' + ne, { type: 'json' }).catch(() => null);
   return rec || null;
 }
@@ -19786,7 +19797,7 @@ async function acadSnapshotAppend(env, ne) {
   // carries readiness:null, and the next healthy snapshot
   // recomputes from the same records.
   if (cur.mocksKnown === false || cur.inputsKnown === false) return null; // Pack R10-09 (R9C-09): ANY unknown input skips persistence (the mocksKnown precedent, completed) — no poisoned snapshot is written; the assessment still counts, the response carries readiness:null, and the next healthy append recomputes from the same records
-  if (acadD1(env)) { const rD = await acadSnapshotAppendD1(env, ne, cur); if (rD) return rD; } // Pack R11-08 (R10-08): D1 mode appends atomically (single-statement idx allocation + table-derived rollup) — the whole-doc RMW below is the KV-mode path and the D1 error fallthrough only
+  if (acadD1(env)) { const rD = await acadSnapshotAppendD1(env, ne, cur); if (rD && rD.__r14Landed) { const recL = await acadKvGet(env, 'acready:' + ne, { type: 'json' }).catch(() => null); return recL || null; } if (rD) return rD; } // Pack R11-08 (R10-08): D1 mode appends atomically (single-statement idx allocation + table-derived rollup) — the whole-doc RMW below is the KV-mode path and the D1 error fallthrough only // Pack R14-02 (R13-03): a landed-but-rollup-failed append returns the standing record (or null) and NEVER reaches the RMW re-push below — the snapshot already persisted exactly once; the next healthy append re-derives the rollup from the table
   const key = 'acready:' + ne;
   const entry = { score: cur.score, at: Date.now() };
   const updatedAt = new Date().toISOString();
@@ -20988,7 +20999,21 @@ async function tutorRecordMisconception(env, ne, concept, lessonId) {
       return;
     }
     // KV mode: bounded read-merge-put-verify — append only the new
-    // item onto the freshest record each round.
+    // item onto the freshest record each round. Pack R14-03 (QC-2):
+    // the verify now covers the WHOLE merged record (the pre-put
+    // items plus the new item, as a multiset) — pre-R14 it checked
+    // only its OWN item, so a concurrent append was silently lost
+    // 5/5 at realistic 2/5/20 ms put latencies. A settle re-verify
+    // (350 ms, the r3 §1.6 shape) follows a passing verify: a
+    // competitor landing inside the settle window is seen and
+    // re-merged next round instead of overwritten. Residual,
+    // honestly: a competitor whose read predates every write here
+    // and whose put lands after the final verify still wins the
+    // last write — the documented no-CAS KV class (register
+    // language in the R14 BUILD-REPORT). Put arithmetic: happy
+    // path exactly 1 put (unchanged); contention rounds add at
+    // most 7 further puts; the verifies are reads (not capped).
+    function r14MisCovers(have, need) { const mm = new Map(); for (const x of have) { const k = JSON.stringify(x); mm.set(k, (mm.get(k) || 0) + 1); } for (const x of need) { const k = JSON.stringify(x); const c = mm.get(k) || 0; if (c < 1) return false; mm.set(k, c - 1); } return true; }
     for (let round = 0; round < 8; round++) {
       const cur = (await acadRawGet(env, key, { type: 'json' })) || { items: [] };
       const items = Array.isArray(cur.items) ? cur.items : [];
@@ -20996,7 +21021,12 @@ async function tutorRecordMisconception(env, ne, concept, lessonId) {
       const next = { items: items.concat([item]).slice(-TUTOR_MISCON_CAP) };
       await acadRawPut(env, key, JSON.stringify(next));
       const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
-      if (verify && Array.isArray(verify.items) && verify.items.some(function (x) { return JSON.stringify(x) === itemJson; })) return;
+      if (verify && Array.isArray(verify.items) && r14MisCovers(verify.items, next.items)) {
+        await r3Sleep(350);
+        const verify2 = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
+        if (!verify2) return;
+        if (Array.isArray(verify2.items) && r14MisCovers(verify2.items, next.items)) return;
+      }
       await r3Sleep(25 + round * 25);
     }
   } catch (e) {}
@@ -21542,6 +21572,132 @@ function tutorQuestionPayload(q) {
   // explanations NEVER leave the server in a served question.
   return { qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, difficulty: q.difficulty || null, stem: q.stem, options: (q.options || []).map(function (o) { return { key: o.key, text: o.text }; }) };
 }
+/* Pack R14-01 (R13-01): HARVEST MERGE DISCIPLINE. Every server-side
+   mistake harvest (quiz/answer, quiz/finish winner + repair,
+   review/answer, tutorGradeBankAnswer and its deferred-write
+   callers) used to load the whole mistake doc, mutate it in memory
+   and acadKvPut it back whole: in D1 mode acadStorePut's mistakes
+   branch is a POSITIONAL diff-write, so two parallel harvests that
+   read the same base collided at the same idx — one item was lost
+   and totalEver rewound; two parallel correct answers each computed
+   streak 0->1 from the same base and the ladder never resolved.
+   acadHarvestMistakes routes every harvest through a delta: the
+   caller's mutation runs on a clone of the base it read and the
+   helper classifies the result per qid —
+     * a NEW qid, or an item rewritten in place (a wrong-answer
+       reset), is merged through acadStoreMergeMistakes, the proven
+       CAS/repair union merge (D1), whose totals algebra (MAX with
+       the merged item count) makes concurrent creations additive;
+     * a LADDER STEP (reviews+1 AND streak+1 on an open item) can
+       NOT be expressed as an absolute item — the union merge takes
+       the later-`at` item and would keep streak at 1 — so it rides
+       acadStoreLadderMistake, ONE conditional UPDATE that
+       increments the stored row atomically (see below);
+     * in KV mode there is no CAS, so the mutation is re-applied to
+       the FRESHEST record each round of a bounded
+       read-merge-put-verify loop (8 rounds) whose verify requires
+       the stored record to ABSORB the candidate (r3MistAbsorbs
+       plus a per-item merge probe and a streak floor), followed by
+       a settle re-verify (350 ms, the r3 §1.6 shape). Happy path =
+       exactly 1 put, the pre-R14 count; worst case 8 puts per
+       harvest CALL (a finish batch is one call for all its items).
+   mutate(doc) returns {abort:true} to veto the write entirely
+   (review/answer's no-open-mistake 409 keeps costing zero puts). */
+async function acadStoreLadderMistake(env, key, qid, nowMs) {
+  const db = acadD1(env);
+  if (!db) return ACAD_STORE_MISS;
+  const p = acadParseKey(key);
+  if (!p || p.fam !== 'mistakes') return ACAD_STORE_MISS;
+  // ONE conditional UPDATE on the OPEN row for this qid: reviews and
+  // streak increment against the STORED values (never a stale base),
+  // so two concurrent steps land as streak 1 then streak 2 and the
+  // second resolves the item; the resolution transition (and only
+  // it) increments resolved_ever on the rollup, gated on this
+  // statement's own RETURNING row (the codebase's counter/lock
+  // idiom): only the step whose OWN update set streak >= 2 on a
+  // resolved row performs the rollup increment, so two concurrent
+  // steps sharing a millisecond can never double-count. The mirror
+  // columns and item_json are updated with the same expressions,
+  // so the two never diverge. No RETURNING row means the item is
+  // gone or already resolved (a competitor's step resolved it) —
+  // this step is moot, not lost: the ladder's goal state stands.
+  const stageDays = "CASE MIN(COALESCE(stage,0)+1,4) WHEN 1 THEN 3 WHEN 2 THEN 7 WHEN 3 THEN 14 ELSE 30 END";
+  try {
+    const row = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)+1, streak = COALESCE(streak,0)+1, resolved = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN 1 ELSE COALESCE(resolved,0) END, resolved_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE resolved_at_ms END, stage = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN stage ELSE MIN(COALESCE(stage,0)+1,4) END, due_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN due_at_ms ELSE ? + (" + stageDays + ") * 86400000 END, item_json = json_set(json_set(json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)+1), '$.streak', COALESCE(streak,0)+1), '$.resolved', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json('true') ELSE json('false') END), '$.resolvedAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE json_extract(item_json, '$.resolvedAt') END), '$.stage', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.stage') ELSE MIN(COALESCE(stage,0)+1,4) END), '$.dueAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.dueAt') ELSE ? + (" + stageDays + ") * 86400000 END) WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 0 RETURNING streak, resolved").bind(nowMs, nowMs, nowMs, nowMs, p.email, qid).first();
+    if (!row) return 'gone';
+    if (Number(row.resolved) === 1 && Number(row.streak) >= 2) {
+      await db.prepare('INSERT INTO mistakes_rollup (email, total_ever, resolved_ever) VALUES (?,0,1) ON CONFLICT (email) DO UPDATE SET resolved_ever = resolved_ever + 1').bind(p.email).run();
+      return 'resolved';
+    }
+    return 'applied';
+  } catch (e) { return 'gone'; }
+}
+function r14MistAbsorbs(fresh, cand) {
+  if (!r3MistAbsorbs(fresh, cand)) return false;
+  const byQid = new Map();
+  for (const f of fresh.items) if (f && typeof f.qid === 'string' && !byQid.has(f.qid)) byQid.set(f.qid, f);
+  for (const c of cand.items) {
+    const f = byQid.get(c.qid);
+    if (!f) return false;
+    if ((Number(f.streak) || 0) < (Number(c.streak) || 0)) return false;
+    const probe = r3MergeMistakes({ items: [f], totalEver: 0, resolvedEver: 0 }, [c], 0, 0);
+    if (JSON.stringify(probe.items[0]) !== JSON.stringify(f)) return false;
+  }
+  return true;
+}
+async function acadHarvestMistakes(env, ne, baseDoc, nowMs, mutate) {
+  const key = 'acmistakes:' + ne;
+  const base = (baseDoc && Array.isArray(baseDoc.items)) ? baseDoc : { items: [], totalEver: 0, resolvedEver: 0 };
+  const clone = function (d) { return JSON.parse(JSON.stringify(d)); };
+  const work = clone(base);
+  const result = mutate(work);
+  if (result && result.abort) return { aborted: true, doc: base, result: result };
+  if (acadD1(env)) {
+    const baseByQid = new Map();
+    for (const b of base.items) { if (!b || typeof b.qid !== 'string') continue; const cur = baseByQid.get(b.qid); if (!cur || (cur.resolved && !b.resolved)) baseByQid.set(b.qid, b); }
+    const mergeItems = []; const ladderQids = [];
+    for (const w of work.items) {
+      if (!w || typeof w.qid !== 'string') continue;
+      const b = baseByQid.get(w.qid);
+      if (!b) { mergeItems.push(w); continue; }
+      if (JSON.stringify(b) === JSON.stringify(w)) continue;
+      const isLadder = !b.resolved && (Number(w.reviews) || 0) === (Number(b.reviews) || 0) + 1 && (Number(w.streak) || 0) === (Number(b.streak) || 0) + 1 && !!w.resolved === ((Number(w.streak) || 0) >= 2);
+      if (isLadder) ladderQids.push(w.qid); else mergeItems.push(w);
+    }
+    let usedStore = false;
+    if (mergeItems.length) { const r = await acadStoreMergeMistakes(env, key, mergeItems, work.totalEver, work.resolvedEver); if (r !== ACAD_STORE_MISS) usedStore = true; }
+    for (const qid of ladderQids) { const r = await acadStoreLadderMistake(env, key, qid, nowMs); if (r !== ACAD_STORE_MISS) usedStore = true; }
+    if (usedStore || (!mergeItems.length && !ladderQids.length)) {
+      const doc = await tutorLoadMistakes(env, ne).catch(() => work);
+      return { doc: doc, result: result };
+    }
+    // The store declined (non-mistakes key parse): fall through to
+    // the bounded KV loop below.
+  }
+  let lastDoc = work, lastResult = result;
+  for (let round = 0; round < 8; round++) {
+    const fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
+    const freshDoc = (fresh && Array.isArray(fresh.items)) ? fresh : { items: [], totalEver: 0, resolvedEver: 0 };
+    const cand = clone(freshDoc);
+    const res = mutate(cand);
+    lastResult = res;
+    if (res && res.abort) return { aborted: true, doc: freshDoc, result: res };
+    if (JSON.stringify(cand) === JSON.stringify(freshDoc)) return { doc: freshDoc, result: res };
+    lastDoc = cand;
+    try { await acadKvPut(env, key, JSON.stringify(cand)); } catch (e) {}
+    const verify = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
+    if (verify && Array.isArray(verify.items) && r14MistAbsorbs(verify, cand)) {
+      await r3Sleep(350);
+      const verify2 = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
+      if (!verify2) return { doc: cand, result: res };
+      if (Array.isArray(verify2.items) && r14MistAbsorbs(verify2, cand)) return { doc: verify2, result: res };
+      // A competitor landed inside the settle window and its record
+      // does not absorb this harvest: re-merge against it next round.
+    }
+    await r3Sleep(25 + round * 25);
+  }
+  return { doc: lastDoc, result: lastResult };
+}
 async function tutorLoadMistakes(env, ne, probe) {
   try { const m = await acadKvGet(env, 'acmistakes:' + ne, { type: 'json' }); if (m && Array.isArray(m.items)) { if ((m.totalEver || 0) < m.items.length) m.totalEver = m.items.length; return m; } } catch (e) { if (probe) probe.failed = true; } // Pack R10-09 (R9C-09): optional probe out-param — a store FAULT is now distinguishable from an empty mistake bank by callers that persist derived state (acadReadinessCompute); all other callers pass no probe and are unchanged
   return { items: [], totalEver: 0, resolvedEver: 0 };
@@ -21556,28 +21712,40 @@ async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs, deferMistakeWrite
   // climbs and the due date follows SPACING_DAYS); correct with no
   // open item → no mistake-bank change. Model text is never the
   // grader — this function is the only grading path.
+  // Pack R14-01 (R13-01): the mutation is expressed ONCE as a pure
+  // applyGrade(doc) and the WRITE rides acadHarvestMistakes — the
+  // pre-R14 whole-doc acadKvPut of the locally mutated doc lost
+  // parallel harvests (different qids collided positionally in D1;
+  // same-qid correct answers collapsed the ladder at streak 1).
   const correct = chosen === q.correct;
   const mk = await tutorLoadMistakes(env, ne);
-  let pendingMk = null; // R5-W2-02: when deferMistakeWrite is set, the mutated mistake doc is RETURNED (grade._pendingMk) instead of written, so the caller can persist it only after its next bank fetch succeeds; a 503 retry then re-grades cleanly (no double streak/reviews increment).
+  const mkBase = JSON.parse(JSON.stringify(mk));
+  let pendingMk = null, pendingBase = null; // R5-W2-02: when deferMistakeWrite is set, the mutated mistake doc is RETURNED (grade._pendingMk, with its pre-mutation base in grade._mkBase) instead of written, so the caller can persist it only after its next bank fetch succeeds; a 503 retry then re-grades cleanly (no double streak/reviews increment). The caller's persist now rides acadHarvestMistakes against _mkBase, never a whole-doc put.
   let resolvedNow = false;
-  if (!correct) {
-    const ex = mk.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
-    if (ex) { ex.stage = 0; ex.streak = 0; ex.chosen = chosen; ex.at = nowMs; ex.dueAt = nowMs + TUTOR_DAY_MS; ex.reviews = (ex.reviews || 0) + 1; }
-    else { mk.items.push({ qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, trap: q.trap || null, chosen: chosen, at: nowMs, stage: 0, dueAt: nowMs + TUTOR_SPACING_DAYS[0] * TUTOR_DAY_MS, streak: 0, resolved: false, resolvedAt: null, reviews: 0 }); mk.totalEver = (mk.totalEver || 0) + 1; }
-    if (deferMistakeWrite) pendingMk = mk; else try { await acadKvPut(env, 'acmistakes:' + ne, JSON.stringify(mk)); } catch (e) {}
-  } else {
-    const ex = mk.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
-    if (ex) {
-      ex.reviews = (ex.reviews || 0) + 1;
-      ex.streak = (ex.streak || 0) + 1;
-      if (ex.streak >= 2) { ex.resolved = true; ex.resolvedAt = nowMs; mk.resolvedEver = (mk.resolvedEver || 0) + 1; resolvedNow = true; }
-      else { ex.stage = Math.min((ex.stage || 0) + 1, TUTOR_SPACING_DAYS.length - 1); ex.dueAt = nowMs + TUTOR_SPACING_DAYS[ex.stage] * TUTOR_DAY_MS; }
-      if (deferMistakeWrite) pendingMk = mk; else try { await acadKvPut(env, 'acmistakes:' + ne, JSON.stringify(mk)); } catch (e) {}
+  const applyGrade = function (doc) {
+    if (!correct) {
+      const ex = doc.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
+      if (ex) { ex.stage = 0; ex.streak = 0; ex.chosen = chosen; ex.at = nowMs; ex.dueAt = nowMs + TUTOR_DAY_MS; ex.reviews = (ex.reviews || 0) + 1; }
+      else { doc.items.push({ qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, trap: q.trap || null, chosen: chosen, at: nowMs, stage: 0, dueAt: nowMs + TUTOR_SPACING_DAYS[0] * TUTOR_DAY_MS, streak: 0, resolved: false, resolvedAt: null, reviews: 0 }); doc.totalEver = (doc.totalEver || 0) + 1; }
+      return { changed: true };
     }
+    const ex = doc.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
+    if (!ex) return { changed: false };
+    ex.reviews = (ex.reviews || 0) + 1;
+    ex.streak = (ex.streak || 0) + 1;
+    if (ex.streak >= 2) { ex.resolved = true; ex.resolvedAt = nowMs; doc.resolvedEver = (doc.resolvedEver || 0) + 1; }
+    else { ex.stage = Math.min((ex.stage || 0) + 1, TUTOR_SPACING_DAYS.length - 1); ex.dueAt = nowMs + TUTOR_SPACING_DAYS[ex.stage] * TUTOR_DAY_MS; }
+    return { changed: true };
+  };
+  if (deferMistakeWrite) {
+    const work = JSON.parse(JSON.stringify(mkBase));
+    if (applyGrade(work).changed) { pendingMk = work; pendingBase = mkBase; }
+  } else {
+    const hv = await acadHarvestMistakes(env, ne, mkBase, nowMs, applyGrade);
+    if (correct && hv && hv.doc && Array.isArray(hv.doc.items)) { const itF = hv.doc.items.find(function (i) { return i && i.qid === q.id; }); resolvedNow = !!(itF && itF.resolved); }
   }
-  return { correct: correct, correctKey: q.correct, explain: q.explain || '', resolvedNow: resolvedNow, _pendingMk: pendingMk, options: (q.options || []).map(function (o) { return { key: o.key, text: o.text, why: o.why || '', isCorrect: o.key === q.correct }; }) };
-}
-function tutorFeedbackText(lang, grade, q) {
+  return { correct: correct, correctKey: q.correct, explain: q.explain || '', resolvedNow: resolvedNow, _pendingMk: pendingMk, _mkBase: pendingBase, options: (q.options || []).map(function (o) { return { key: o.key, text: o.text, why: o.why || '', isCorrect: o.key === q.correct }; }) };
+}function tutorFeedbackText(lang, grade, q) {
   if (grade.correct) return (lang === 'fa' ? 'درست است. ' : 'Correct. ') + grade.explain;
   return (lang === 'fa' ? 'نه — پاسخ درست ' + grade.correctKey + ' است. ' : 'Not quite — the correct answer is ' + grade.correctKey + '. ') + grade.explain;
 }
@@ -31203,7 +31371,7 @@ async function handleRequest(request, env, ctx) {
           if (recL.conflict) return json({ ok: false, error: 'record_conflict' }, 409, origin); // Pack R10-06 (R9C-06): KV-mode bound exhaustion — no grade, no ok, for an answer that was not recorded
           att = recL.att;
           grade = acadGradePayload(qq, att.answers[qid] !== undefined ? att.answers[qid] : chosen);
-          if (recL.recorded && !grade.correct) { const mk = await tutorLoadMistakes(env, g.ne); acadQuizMistakeWrite(mk, qq, att.answers[qid], Date.now()); await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mk)); }
+          if (recL.recorded && !grade.correct) { const mkB = await tutorLoadMistakes(env, g.ne); const nowH = Date.now(); const chosenH = att.answers[qid]; await acadHarvestMistakes(env, g.ne, mkB, nowH, function (doc) { acadQuizMistakeWrite(doc, qq, chosenH, nowH); return { changed: true }; }); } // Pack R14-01 (R13-01): harvest rides the merge discipline — pre-R14 this line whole-doc put a locally mutated doc and lost parallel harvests
         }
         const answeredCount = Object.keys(att.answers || {}).length;
         return json({ ok: true, qid: qid, correct: grade.correct, answeredCount: answeredCount, total: att.servedIds.length, allAnswered: answeredCount === att.servedIds.length, feedback: Object.assign({ qid: qid, concept: qq.concept, trap: qq.trap || null, chosen: att.answers[qid] }, grade) }, 200, origin);
@@ -31350,11 +31518,13 @@ async function handleRequest(request, env, ctx) {
             if (wrongQs.length) {
               const mkR = await tutorLoadMistakes(env, g.ne);
               let touchedR = false;
-              for (const w of wrongQs) {
-                if (w.cond && mkR.items.some(function (i) { return i && i.qid === w.qq.id && !i.resolved; })) continue;
-                acadQuizMistakeWrite(mkR, w.qq, w.chosen, nowR); touchedR = true;
-              }
-              if (touchedR) await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mkR));
+              await acadHarvestMistakes(env, g.ne, mkR, nowR, function (doc) { // Pack R14-01 (R13-01): repair-path harvest rides the merge discipline (one call for the batch)
+                for (const w of wrongQs) {
+                  if (w.cond && doc.items.some(function (i) { return i && i.qid === w.qq.id && !i.resolved; })) continue;
+                  acadQuizMistakeWrite(doc, w.qq, w.chosen, nowR); touchedR = true;
+                }
+                return { changed: touchedR };
+              });
             }
             arecR.history.push({ attemptId: attemptId, at: nowR, servedIds: servedR, answers: answersR, score: stored.score, total: stored.total, correctCount: stored.correctCount, route: stored.route, timing: stored.timing || null });
             arecR.count = (arecR.count || 0) + 1;
@@ -31544,7 +31714,7 @@ async function handleRequest(request, env, ctx) {
         // already applied — never apply them twice.
         const alreadyCounted = arec.history.some(function (h) { return h && h.attemptId === attemptId; });
         if (!alreadyCounted) {
-          if (wrongQs.length) { const mk = await tutorLoadMistakes(env, g.ne); for (const w of wrongQs) acadQuizMistakeWrite(mk, w.qq, w.chosen, nowF); await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mk)); }
+          if (wrongQs.length) { const mkB = await tutorLoadMistakes(env, g.ne); await acadHarvestMistakes(env, g.ne, mkB, nowF, function (doc) { for (const w of wrongQs) acadQuizMistakeWrite(doc, w.qq, w.chosen, nowF); return { changed: true }; }); } // Pack R14-01 (R13-01): the whole finish batch is ONE merge-disciplined harvest — pre-R14 it whole-doc put and lost parallel harvests
           arec.history.push({ attemptId: attemptId, at: nowF, servedIds: att.servedIds, answers: att.answers || {}, score: score, total: total, correctCount: correctCount, route: route, timing: timing });
           arec.count = (arec.count || 0) + 1;
           arec.best = arec.best == null ? score : Math.max(arec.best, score);
@@ -31593,45 +31763,45 @@ async function handleRequest(request, env, ctx) {
         const bankLang = 'en'; // QUIZ-EN-ONLY owner ruling 2026-12-01: review bank read is always English; lang is used only for this bank read in this handler, all other behaviour unchanged.
         const qq = await tutorBankQuestion(env, bankLang, qid); // QUIZ-EN-ONLY owner ruling 2026-12-01 (was lang)
         if (!qq) return json({ ok: false, error: 'question_not_found' }, 404, origin);
-        const mk = await tutorLoadMistakes(env, g.ne);
-        let item = mk.items.find(function (i) { return i && i.qid === qid && !i.resolved; });
-        if (!item && d.item && typeof d.item === 'object') {
-          // Pack Line1FixA (F2, 2026-11-12): adopt-on-first-contact.
-          // The review queue is served from the portal's LOCAL
-          // engine state; its items reach the server only through
-          // the best-effort first-sign-in progress-sync. When that
-          // sync never landed (the sample account's seed queue met
-          // the 2026-11-12 KV-cap window), the server held no open
-          // mistake and EVERY review answer failed 409
-          // no_open_mistake behind the client's generic "Something
-          // went wrong". A client-presented item is adopted ONLY
-          // when it validates against the BANK record for the same
-          // qid (lesson/module/concept must match the bank exactly;
-          // unresolved; stage inside the ladder; already due) —
-          // the bank, never the client, stays the authority on
-          // what the question is. The portal change that sends the
-          // item is pack B's; without it this branch never fires
-          // and the 409 stands, exactly as before.
-          const ci = d.item;
-          const stageOkA = Number.isInteger(ci.stage) && ci.stage >= 0 && ci.stage < TUTOR_SPACING_DAYS.length;
-          const dueOkA = typeof ci.dueAt === 'number' && isFinite(ci.dueAt) && ci.dueAt <= Date.now() + 60000;
-          if (ci.qid === qid && ci.lessonId === qq.lessonId && ci.moduleId === qq.moduleId && ci.concept === qq.concept && ci.resolved !== true && stageOkA && dueOkA) {
-            item = { qid: qid, lessonId: qq.lessonId, moduleId: qq.moduleId, concept: qq.concept, trap: qq.trap || null, chosen: null, at: Date.now(), stage: ci.stage, dueAt: ci.dueAt, streak: Math.min(1, Math.max(0, Number.isInteger(ci.streak) ? ci.streak : 0)), resolved: false, resolvedAt: null, reviews: Math.max(0, Number.isInteger(ci.reviews) ? ci.reviews : 0) };
-            mk.items.push(item);
-            if ((mk.totalEver || 0) < mk.items.length) mk.totalEver = mk.items.length;
-          }
-        }
-        if (!item) return json({ ok: false, error: 'no_open_mistake' }, 409, origin);
-        // engine.js submitReview, verbatim semantics.
+        // Pack R14-01 (R13-01): the whole review mutation (adopt +
+        // ladder/reset) is ONE acadHarvestMistakes call — pre-R14
+        // this block loaded the doc, mutated it and whole-doc put it
+        // back, so a parallel harvest for the same student was lost
+        // (and two parallel correct reviews collapsed the ladder).
+        // The adopt-on-first-contact validation (Pack Line1FixA F2)
+        // is unchanged and runs INSIDE the mutation, against the
+        // freshest doc on every merge round; a missing item aborts
+        // the write (zero puts) and keeps the 409 below.
         const nowR = Date.now();
         const correct = chosen === qq.correct;
-        item.reviews = (item.reviews || 0) + 1;
-        if (correct) {
-          item.streak = (item.streak || 0) + 1;
-          if (item.streak >= 2) { item.resolved = true; item.resolvedAt = nowR; mk.resolvedEver = (mk.resolvedEver || 0) + 1; }
-          else { item.stage = Math.min((item.stage || 0) + 1, TUTOR_SPACING_DAYS.length - 1); item.dueAt = nowR + TUTOR_SPACING_DAYS[item.stage] * TUTOR_DAY_MS; }
-        } else { item.streak = 0; item.stage = 0; item.chosen = chosen; item.dueAt = nowR + TUTOR_DAY_MS; }
-        await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mk));
+        const mkBaseR = await tutorLoadMistakes(env, g.ne);
+        const boxR = {};
+        const hvR = await acadHarvestMistakes(env, g.ne, mkBaseR, nowR, function (doc) {
+          let item = doc.items.find(function (i) { return i && i.qid === qid && !i.resolved; });
+          if (!item && d.item && typeof d.item === 'object') {
+            const ci = d.item;
+            const stageOkA = Number.isInteger(ci.stage) && ci.stage >= 0 && ci.stage < TUTOR_SPACING_DAYS.length;
+            const dueOkA = typeof ci.dueAt === 'number' && isFinite(ci.dueAt) && ci.dueAt <= Date.now() + 60000;
+            if (ci.qid === qid && ci.lessonId === qq.lessonId && ci.moduleId === qq.moduleId && ci.concept === qq.concept && ci.resolved !== true && stageOkA && dueOkA) {
+              item = { qid: qid, lessonId: qq.lessonId, moduleId: qq.moduleId, concept: qq.concept, trap: qq.trap || null, chosen: null, at: Date.now(), stage: ci.stage, dueAt: ci.dueAt, streak: Math.min(1, Math.max(0, Number.isInteger(ci.streak) ? ci.streak : 0)), resolved: false, resolvedAt: null, reviews: Math.max(0, Number.isInteger(ci.reviews) ? ci.reviews : 0) };
+              doc.items.push(item);
+              if ((doc.totalEver || 0) < doc.items.length) doc.totalEver = doc.items.length;
+            }
+          }
+          if (!item) return { abort: true };
+          // engine.js submitReview, verbatim semantics.
+          item.reviews = (item.reviews || 0) + 1;
+          if (correct) {
+            item.streak = (item.streak || 0) + 1;
+            if (item.streak >= 2) { item.resolved = true; item.resolvedAt = nowR; doc.resolvedEver = (doc.resolvedEver || 0) + 1; }
+            else { item.stage = Math.min((item.stage || 0) + 1, TUTOR_SPACING_DAYS.length - 1); item.dueAt = nowR + TUTOR_SPACING_DAYS[item.stage] * TUTOR_DAY_MS; }
+          } else { item.streak = 0; item.stage = 0; item.chosen = chosen; item.dueAt = nowR + TUTOR_DAY_MS; }
+          boxR.item = item;
+          return { changed: true };
+        });
+        if (hvR.aborted || !boxR.item) return json({ ok: false, error: 'no_open_mistake' }, 409, origin);
+        let item = boxR.item;
+        if (hvR.doc && Array.isArray(hvR.doc.items)) { const itF = hvR.doc.items.find(function (i) { return i && i.qid === qid; }); if (itF) item = itF; }
         // Pack Line1FixA (F2): same snapshot resilience as
         // quiz/finish — the grade above has already been written;
         // a snapshot failure degrades to readiness:null, never a
@@ -31778,7 +31948,7 @@ async function handleRequest(request, env, ctx) {
         else { quiz.streak = 0; quiz.difficulty = Math.max(1, quiz.difficulty - 1); }
         const fbText = tutorFeedbackText(quiz.uiLang || quiz.lang || 'en', grade, q);
         if (quiz.asked >= quiz.target) {
-          if (grade._pendingMk) { try { await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(grade._pendingMk)); } catch (e) {} }
+          if (grade._pendingMk) { try { await acadHarvestMistakes(env, g.ne, grade._mkBase || { items: [], totalEver: 0, resolvedEver: 0 }, Date.now(), function (doc) { doc.items = JSON.parse(JSON.stringify(grade._pendingMk.items)); doc.totalEver = grade._pendingMk.totalEver; doc.resolvedEver = grade._pendingMk.resolvedEver; return { changed: true }; }); } catch (e) {} } // Pack R14-01 (R13-01): the deferred write rides the merge discipline against its pre-grade base — pre-R14 it whole-doc put the deferred doc
           const summary = { asked: quiz.asked, score: quiz.score, target: quiz.target, pct: Math.round(quiz.score / quiz.target * 100) };
           thread.state.quiz = null;
           thread.state.quizSummary = Object.assign({ at: new Date().toISOString() }, summary);
@@ -31791,7 +31961,7 @@ async function handleRequest(request, env, ctx) {
         const tiersObj2 = await tutorQuizTiers(env, 'en', g.ne, snapQ2);
         const nextQid = tiersObj2 ? tutorQuizPick(tiersObj2, g.ne, quiz) : null;
         if (!nextQid) {
-          if (grade._pendingMk) { try { await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(grade._pendingMk)); } catch (e) {} }
+          if (grade._pendingMk) { try { await acadHarvestMistakes(env, g.ne, grade._mkBase || { items: [], totalEver: 0, resolvedEver: 0 }, Date.now(), function (doc) { doc.items = JSON.parse(JSON.stringify(grade._pendingMk.items)); doc.totalEver = grade._pendingMk.totalEver; doc.resolvedEver = grade._pendingMk.resolvedEver; return { changed: true }; }); } catch (e) {} } // Pack R14-01 (R13-01): the deferred write rides the merge discipline against its pre-grade base — pre-R14 it whole-doc put the deferred doc
           const summary = { asked: quiz.asked, score: quiz.score, target: quiz.target, pct: Math.round(quiz.score / Math.max(1, quiz.asked) * 100), endedEarly: true };
           thread.state.quiz = null;
           thread.state.quizSummary = Object.assign({ at: new Date().toISOString() }, summary);
@@ -31804,7 +31974,7 @@ async function handleRequest(request, env, ctx) {
         thread.messages.push({ role: 'assistant', text: fbText, at: new Date().toISOString(), citations: [q.lessonId], kind: 'quiz' });
         const nq = await tutorBankQuestion(env, 'en', nextQid); // R5-W2-02: fetch BEFORE the thread put — on null, 503 with the stored thread byte-identical (no advance, no feedback message), so a retry works.
         if (!nq) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
-        if (grade._pendingMk) { try { await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(grade._pendingMk)); } catch (e) {} }
+        if (grade._pendingMk) { try { await acadHarvestMistakes(env, g.ne, grade._mkBase || { items: [], totalEver: 0, resolvedEver: 0 }, Date.now(), function (doc) { doc.items = JSON.parse(JSON.stringify(grade._pendingMk.items)); doc.totalEver = grade._pendingMk.totalEver; doc.resolvedEver = grade._pendingMk.resolvedEver; return { changed: true }; }); } catch (e) {} } // Pack R14-01 (R13-01): the deferred write rides the merge discipline against its pre-grade base — pre-R14 it whole-doc put the deferred doc
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
         return json({ ok: true, correct: grade.correct, correctKey: grade.correctKey, explain: grade.explain, options: grade.options, done: false, next: tutorQuestionPayload(nq), progress: { asked: quiz.asked, score: quiz.score, target: quiz.target } }, 200, origin);
       }
