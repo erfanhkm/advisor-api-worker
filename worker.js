@@ -16756,13 +16756,20 @@ async function academyB2Get(env, key, range) {
   if (!resp || resp.status === 404 || resp.status === 416) return null;
   if (resp.status !== 200 && resp.status !== 206) return null;
   const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
+  // Pack R16-04 (R15-04): a RANGED request answered with anything
+  // but a 206 carrying exactly the requested length is the
+  // range-ignored shape the binding leg refuses — the full object
+  // is NOT the slice. Return null (a miss) so the next leg / the
+  // route's 404 semantics decide, never the full object mislabelled
+  // as the slice.
+  if (range && resp.status !== 206) return null;
+  if (range && isFinite(len) && len > 0 && len !== range.length) return null;
   return {
     body: resp.body,
     size: isFinite(len) && len > 0 ? len : 0,
     text: async function () { return await resp.clone().text(); }
   };
-}
-async function academyB2Probe(env) {
+}async function academyB2Probe(env) {
   // Pack B2Probe (2026-11-12): the diagnostic behind the portal
   // B2 card's "Test read" button. academyB2Get swallows every
   // upstream failure into null (the playback route then answers
@@ -16951,13 +16958,18 @@ async function academyR2S3Get(env, key, range) {
   if (!resp || resp.status === 404 || resp.status === 416) return null;
   if (resp.status !== 200 && resp.status !== 206) return null;
   const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
+  // Pack R16-04 (R15-04): the range-ignored refusal, mirroring the
+  // binding leg's posture (see academyB2Get) — a ranged request
+  // answered 200, or with a Content-Length other than the
+  // requested slice length, is a miss, not the slice.
+  if (range && resp.status !== 206) return null;
+  if (range && isFinite(len) && len > 0 && len !== range.length) return null;
   return {
     body: resp.body,
     size: isFinite(len) && len > 0 ? len : 0,
     text: async function () { return await resp.clone().text(); }
   };
-}
-async function academyR2S3Head(env, key) {
+}async function academyR2S3Head(env, key) {
   let resp;
   try { resp = await academyR2Request(env, 'HEAD', key, {}); } catch (e) { return null; }
   if (!resp || resp.status !== 200) return null;
@@ -17147,18 +17159,63 @@ function acadStoreCapError(e) {
   return false;
 }
 async function acadKvPut(env, key, value, ttlSeconds) {
-  if (acadD1(env)) { const rD = await acadStorePut(env, key, value, ttlSeconds); if (rD !== ACAD_STORE_MISS) return; }
+  const putStartMs = Date.now(); // Pack R16-03 (R15-03): the supersede guard's epoch — an envelope constructed at/after this instant is never deleted by THIS put
+  // Pack R16-03 (R15-03): SPILLWAY SUPERSEDE, nested so this
+  // function stays self-contained for the audit harnesses'
+  // verbatim extraction. Pre-R16 a spill envelope was cleared
+  // only by acadKvDelete or the kv-drain, so once a write had
+  // spilled, every LATER successful KV put stayed invisible to
+  // acadKvGet (which prefers a live envelope) until an operator
+  // drained — and the drain then replayed the stale envelope
+  // over those newer writes. Now every successful put supersedes
+  // the key's envelope: ONE bucket head per covered put (bounded
+  // — an R2 Class B op; the get+delete run only when an object
+  // actually exists). The get composes with the R10-07 tombstone
+  // discipline: a tombstone is deleted too — the drained value
+  // it guards is older than this put by construction, and reads
+  // fall through to the store either way; and an envelope whose
+  // `at` stamp is at/after THIS put's start is a concurrent
+  // writer's spill that landed during our put — NEWER than our
+  // value — and is left untouched (the next successful put, or
+  // the drain's prevHash proof, resolves it). Best-effort
+  // throughout: any R2 fault leaves the envelope in place, which
+  // degrades to the pre-R16 posture, never to a failed write.
+  const supersede = async function () {
+    const bucket = spillBucket(env);
+    if (!bucket || typeof bucket.head !== 'function' || typeof bucket.delete !== 'function') return;
+    let objKey;
+    try { objKey = await spillObjKey(key); } catch (e) { return; }
+    let head = null;
+    try { head = await bucket.head(objKey); } catch (e) { return; }
+    if (!head) return;
+    let ent = null;
+    try { const o = await bucket.get(objKey); if (!o) return; try { ent = JSON.parse(await o.text()); } catch (e) { ent = null; } } catch (e) { return; } // a get fault leaves the envelope untouched (pre-R16 posture); an unreadable object is superseded like any other
+    if (ent && typeof ent.at === 'number' && ent.at >= putStartMs) return; // a spill constructed at/after our put began is newer than our value — leave it
+    try { await bucket.delete(objKey); } catch (e) {}
+  };
+  if (acadD1(env)) { const rD = await acadStorePut(env, key, value, ttlSeconds); if (rD !== ACAD_STORE_MISS) { await supersede(); return; } }
   const opts = (typeof ttlSeconds === 'number' && ttlSeconds > 0) ? { expirationTtl: ttlSeconds } : undefined;
-  try { await env.LEADS.put(key, value, opts); return; }
+  try { await env.LEADS.put(key, value, opts); await supersede(); return; }
   catch (kvErr) {
     const bucket = spillBucket(env);
     if (!bucket) throw kvErr;
-    const ent = { key: key, value: value, exp: (opts ? Date.now() + ttlSeconds * 1000 : null) };
+    // Pack R16-03 (R15-03): the envelope is STAMPED — `at` (the
+    // spill instant; the supersede guard above) and `prevHash`
+    // (the sha256 of the store value this envelope supersedes,
+    // read back at spill time; null when the key was absent; the
+    // field is OMITTED when that read itself failed, which is
+    // what marks an envelope unstamped/unprovable). The stamps
+    // are what let acadKvGet and the kv-drain PROVE a later store
+    // value post-dates the envelope instead of guessing from
+    // content.
+    let prevHash;
+    try { const pv = await env.LEADS.get(key); prevHash = (typeof pv === 'string') ? await sha256hex(pv) : null; } catch (e) { prevHash = undefined; }
+    const ent = { key: key, value: value, exp: (opts ? Date.now() + ttlSeconds * 1000 : null), at: Date.now() };
+    if (prevHash !== undefined) ent.prevHash = prevHash;
     try { await bucket.put(await spillObjKey(key), JSON.stringify(ent), { httpMetadata: { contentType: 'application/json' } }); }
     catch (e) { throw kvErr; }
   }
-}
-async function acadKvGet(env, key, opts) {
+}async function acadKvGet(env, key, opts) {
   if (acadD1(env)) { const rD = await acadStoreGet(env, key, opts); if (rD !== ACAD_STORE_MISS) return rD; }
   const bucket = spillBucket(env);
   if (bucket) {
@@ -17176,6 +17233,23 @@ async function acadKvGet(env, key, opts) {
     } catch (e) { ent = null; }
     if (ent && ent.tombstone === true) ent = null; // Pack R13-06 (R10-07): a drain TOMBSTONE reads as ABSENT — the drained KV value decides (a later real spill overwrites the tombstone unconditionally)
     if (ent && typeof ent.value === 'string' && (ent.exp === null || ent.exp === undefined || Number(ent.exp) > Date.now())) {
+      // Pack R16-03 (R15-03): a STAMPED envelope (prevHash present
+      // — null means the key was ABSENT at spill time) yields to a
+      // store value that PROVABLY post-dates it: the current KV
+      // value differs both from the envelope's value and from the
+      // exact value the envelope superseded, so it landed after
+      // the spill (last-writer-wins by landing time — the store's
+      // own semantics). Unstamped (pre-R16) envelopes keep the
+      // original preference: no proof, no override. A faulted
+      // proof read likewise falls back to the envelope.
+      if (ent.prevHash !== undefined) {
+        let kvRaw = null, kvOk = false;
+        try { kvRaw = await env.LEADS.get(key); kvOk = true; } catch (e) {}
+        if (kvOk && typeof kvRaw === 'string' && kvRaw !== ent.value && (ent.prevHash === null || (await sha256hex(kvRaw)) !== ent.prevHash)) {
+          if (opts && opts.type === 'json') { try { return JSON.parse(kvRaw); } catch (e) { return null; } }
+          return kvRaw;
+        }
+      }
       if (opts && opts.type === 'json') { try { return JSON.parse(ent.value); } catch (e) { return null; } }
       return ent.value;
     }
@@ -17185,8 +17259,7 @@ async function acadKvGet(env, key, opts) {
     return await kvP;
   }
   return await env.LEADS.get(key, opts);
-}
-async function acadKvDelete(env, key) {
+}async function acadKvDelete(env, key) {
   if (acadD1(env)) { const rD = await acadStoreDelete(env, key); if (rD !== ACAD_STORE_MISS) return; }
   let kvErr = null;
   try { await env.LEADS.delete(key); } catch (e) { kvErr = e; }
@@ -19016,7 +19089,8 @@ function r3Depth(v, d) {
   return m;
 }
 // Sanitise ONE lesson entry (C-03). Returns null for a non-object entry
-// (the caller drops it). Only the five engine fields survive; status is
+// (the caller drops it). Only the six engine fields survive (the five counters
+// plus the finish-repair marker lastAttemptId, Pack R16-02); status is
 // NOT trusted from the wire — r3LessonStatus derives it at merge time.
 function r3SanitizeLesson(e) {
   if (!e || typeof e !== 'object' || Array.isArray(e)) return null;
@@ -19026,10 +19100,18 @@ function r3SanitizeLesson(e) {
     attempts: r3ClampInt(e.attempts, 0, 10000, 0),
     bestScore: (e.bestScore === null || e.bestScore === undefined) ? null : ((typeof e.bestScore === 'number' && isFinite(e.bestScore)) ? Math.min(100, Math.max(0, Math.round(e.bestScore))) : null),
     mastery: r3ClampInt(e.mastery, 0, 100, 0),
-    completedAt: ca
+    completedAt: ca,
+    // Pack R16-02 (R15-01): the finish-repair marker survives
+    // sanitisation — pre-R16 it was dropped from BOTH sides of
+    // every sync merge, so a sync landing between a non-final
+    // finish and its repair stripped the only proof the progress
+    // increment had already landed and the repair re-applied it
+    // (attempts double-counted). String-validated in the attempt
+    // id shape the quiz routes accept (att-<base36>-<hex>; the
+    // R3_QID_RE charset/bound), anything else becomes null.
+    lastAttemptId: (typeof e.lastAttemptId === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$/.test(e.lastAttemptId)) ? e.lastAttemptId : null
   };
-}
-// The status derivation quiz/finish and the client engine both apply —
+}// The status derivation quiz/finish and the client engine both apply —
 // deriving (never copying) makes completion sticky for free, because it
 // follows from the sticky completedAt.
 function r3LessonStatus(x) {
@@ -19038,7 +19120,7 @@ function r3LessonStatus(x) {
   if (x.attempts > 0 || x.bestScore !== null) return 'in_progress';
   return 'not_started';
 }
-function r3WithStatus(x) { return { status: r3LessonStatus(x), bestScore: x.bestScore, mastery: x.mastery, attempts: x.attempts, completedAt: x.completedAt }; }
+function r3WithStatus(x) { return { status: r3LessonStatus(x), bestScore: x.bestScore, mastery: x.mastery, attempts: x.attempts, completedAt: x.completedAt, lastAttemptId: x.lastAttemptId || null }; } // Pack R16-02 (R15-01): the finish-repair marker rides every sanitised lesson shape, so GET /progress hands it to the client and a sync can echo it back
 // Per-lesson merge (C-02 algebra, DESIGN-NOTE §1.1): completed sticky
 // (earliest completedAt), bestScore / mastery / attempts = max (attempts
 // is a cumulative counter on both sides — max, never sum, so sync
@@ -19048,14 +19130,22 @@ function r3MergeLesson(storedRaw, incRaw) {
   const i = incRaw ? r3SanitizeLesson(incRaw) : null;
   if (!s) return i ? r3WithStatus(i) : null;
   if (!i) return r3WithStatus(s);
+  // Pack R16-02 (R15-01): the marker names the LAST attempt folded
+  // into the attempts total, so it follows the counter — it comes
+  // from the side carrying the max attempts; on a tie the STORED
+  // side wins (server-stamped markers are authoritative, and an
+  // honest client echo is identical anyway). A side whose marker
+  // is null contributes null: the merged total's last folded
+  // attempt is then unmarked, exactly as that side recorded it.
+  const mMarker = s.attempts > i.attempts ? s.lastAttemptId : (i.attempts > s.attempts ? i.lastAttemptId : (s.lastAttemptId || i.lastAttemptId));
   return r3WithStatus({
     attempts: Math.max(s.attempts, i.attempts),
     bestScore: (s.bestScore === null) ? i.bestScore : ((i.bestScore === null) ? s.bestScore : Math.max(s.bestScore, i.bestScore)),
     mastery: Math.max(s.mastery, i.mastery),
-    completedAt: (s.completedAt === null) ? i.completedAt : ((i.completedAt === null) ? s.completedAt : Math.min(s.completedAt, i.completedAt))
+    completedAt: (s.completedAt === null) ? i.completedAt : ((i.completedAt === null) ? s.completedAt : Math.min(s.completedAt, i.completedAt)),
+    lastAttemptId: mMarker
   });
-}
-function r3CompletedCount(lessons) {
+}function r3CompletedCount(lessons) {
   let n = 0;
   if (lessons && typeof lessons === 'object') for (const k of Object.keys(lessons)) { const e = lessons[k]; if (e && typeof e === 'object' && e.completedAt) n++; }
   return n;
@@ -22270,6 +22360,33 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
   // expired runs FROM NOW; blocked keeps the block (window moves by the
   // same rules, profile stays blocked). A paid product REPLACES the
   // record's product/accessMonths (they describe the latest grant).
+  // Pack R16-01 (R15-02): pre-R16 this was the student record's last
+  // bare whole-record RMW writer — academyGet -> mutate the snapshot
+  // -> academyPut — so a concurrent distinct purchase lost its
+  // extension, an enrol in flight across an admin block resurrected
+  // the blocked student, and one in flight across a password change
+  // reverted the new pw hash. The write below now follows
+  // acadAdminStudentMutate's discipline EXACTLY, self-contained in
+  // this function (the audit harnesses extract this function with a
+  // fixed callee set, so the mechanism is nested, not a new
+  // top-level helper): the enrol-owned field set is ONLY product /
+  // accessMonths / expiresAt (plus name when the FRESH record has
+  // none), derived from the fresh record on every round, so
+  // status/block fields and pw are preserved by construction. D1
+  // leg: field-scoped json_set update gated on the exact
+  // profile_json the fields were computed from (changes === 1 is
+  // the ticket; a lost CAS recomputes from the fresh row). KV leg:
+  // the per-student claim-verify lock (acadminlock:<ne>, the
+  // mutate's own lock) — re-read, compute, put, verify, alone.
+  // The create is INSERT-IF-ABSENT (D1: INSERT ... ON CONFLICT DO
+  // NOTHING, changes === 1 the ticket; KV: the same lock's
+  // re-read) with an EXTEND fallback when a concurrent first
+  // purchase won the create — two concurrent first purchases grant
+  // both purchases, exactly as sequential delivery does. A write
+  // that cannot land answers 500 enrol_conflict: the webhook
+  // releases the event claim and Stripe retries — never a false
+  // enrolled success. academyAddMonths and the month arithmetic
+  // are untouched (sweep-proven sound).
   const email = String((sess.customer_details && sess.customer_details.email) || sess.customer_email || '').trim().toLowerCase();
   const custName = acadProfileName(sess.customer_details && sess.customer_details.name);
   if (!EMAIL_RE.test(email)) return { status: 400, body: { ok: false, error: 'no_email' } };
@@ -22278,24 +22395,106 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
   const nowMs = Date.now();
   const nowIso = new Date(nowMs).toISOString();
   const staleMs = typeof evtCreated === 'number' && isFinite(evtCreated) ? Math.max(0, nowMs - evtCreated * 1000) : 0;
+  const ne = normEmail(email);
+  const enrolFields = function (fresh) {
+    const prevE = fresh.expiresAt;
+    const baseIso = Date.parse(prevE) > nowMs ? prevE : nowIso;
+    const fields = { product: tier.product, accessMonths: tier.accessMonths, expiresAt: academyAddMonths(baseIso, tier.accessMonths) };
+    if (!fresh.name && custName) fields.name = custName;
+    return fields;
+  };
+  // enrolWrite(recIfCreate) -> {kind:'created', rec} |
+  // {kind:'extended', prev, rec} | {kind:'existed'} (KV create
+  // found another creator's record standing in its place — the
+  // caller retries once with recIfCreate null) |
+  // {kind:'not_found'|'conflict'}.
+  const enrolWrite = async function (recIfCreate) {
+    const db = acadD1(env);
+    if (db) {
+      const p = acadParseKey('academy:' + ne);
+      if (!p || p.fam !== 'student') return { kind: 'conflict' };
+      const COLS = { name: 'name', product: 'product', accessMonths: 'access_months', expiresAt: 'expires_at', updatedAt: 'updated_at' };
+      for (let round = 0; round < 8; round++) {
+        const row = await db.prepare('SELECT * FROM students WHERE email = ?').bind(p.email).first();
+        if (!row) {
+          if (!recIfCreate) return { kind: 'not_found' };
+          const enc = acadStudentEncode(recIfCreate);
+          const restDoc = {};
+          for (const k of Object.keys(recIfCreate)) if (k !== 'pw') restDoc[k] = recIfCreate[k];
+          const c = enc.cols;
+          const ri = await db.prepare('INSERT INTO students (email, name, product, status, access_months, activated_at, expires_at, source, created_by, created_at, updated_at, blocked_at, block_reason, note, pw_algo, pw_iter, pw_salt, pw_hash, pw_set_at, profile_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (email) DO NOTHING')
+            .bind(p.email, c.name, c.product, c.status, (typeof c.access_months === 'number' ? c.access_months : null), c.activated_at, c.expires_at, c.source, c.created_by, c.created_at, c.updated_at, c.blocked_at, c.block_reason, c.note, enc.pw ? enc.pw.algo : null, enc.pw ? enc.pw.iter : null, enc.pw ? enc.pw.salt : null, enc.pw ? enc.pw.hash : null, enc.pw ? enc.pw.setAt : null, JSON.stringify(restDoc)).run();
+          if (ri && ri.meta && Number(ri.meta.changes) === 1) return { kind: 'created', rec: recIfCreate };
+          continue; // a concurrent creator won the insert — the next round extends their record
+        }
+        const fresh = acadStudentDecode(row);
+        const fields = Object.assign({}, enrolFields(fresh), { updatedAt: new Date().toISOString() });
+        const keys = Object.keys(fields).filter(function (k) { return !!COLS[k]; });
+        let jExpr = 'profile_json'; const binds = [];
+        for (const k of keys) { jExpr = "json_set(" + jExpr + ",'$." + k + "',json(?))"; binds.push(JSON.stringify(fields[k] === undefined ? null : fields[k])); }
+        const sets = [];
+        for (const k of keys) { sets.push(COLS[k] + ' = ?'); binds.push(fields[k] === undefined ? null : fields[k]); }
+        const sql = 'UPDATE students SET profile_json = ' + jExpr + ', ' + sets.join(', ') + ' WHERE email = ? AND profile_json = ?';
+        binds.push(p.email, row.profile_json);
+        let r = null;
+        try { r = await db.prepare(sql).bind(...binds).run(); } catch (e) { return { kind: 'conflict' }; }
+        if (r && r.meta && Number(r.meta.changes) === 1) return { kind: 'extended', prev: fresh, rec: Object.assign({}, fresh, fields) };
+      }
+      return { kind: 'conflict' };
+    }
+    const lockKey = 'acadminlock:' + ne;
+    const myTok = randHex(8);
+    let locked = false;
+    for (let a = 0; a < 12 && !locked; a++) {
+      let cur = null, lerr = false;
+      try { cur = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { lerr = true; }
+      if (lerr) return { kind: 'conflict' };
+      if (cur) { await wsafRmwPause(450); continue; }
+      try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 30); } catch (e) { return { kind: 'conflict' }; }
+      await wsafRmwPause(400);
+      let ver = null;
+      try { ver = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { return { kind: 'conflict' }; } // verify error: fail closed — do NOT write unlocked
+      if (ver && ver.token === myTok) locked = true;
+    }
+    if (!locked) return { kind: 'conflict' };
+    try {
+      const fresh = await academyGet(env, email);
+      if (!fresh) {
+        if (!recIfCreate) return { kind: 'not_found' };
+        await acadKvPut(env, 'academy:' + ne, JSON.stringify(recIfCreate));
+        await wsafRmwPause(400); // the U-41 claim-verify pause (acadStripeClaim's shape): a just-landed KV put is not yet visible to a read under propagation lag — verify only once it can be seen; a still-unseen record answers conflict (Stripe retries), never a false success
+        const verifyC = await academyGet(env, email);
+        if (!verifyC) return { kind: 'conflict' };
+        if (verifyC.expiresAt !== recIfCreate.expiresAt || verifyC.createdAt !== recIfCreate.createdAt) return { kind: 'existed' }; // a non-lock writer's create stands in our place — the caller extends it
+        return { kind: 'created', rec: recIfCreate };
+      }
+      const fields = enrolFields(fresh);
+      const rec = Object.assign({}, fresh, fields);
+      await academyPut(env, rec);
+      await wsafRmwPause(400); // the U-41 claim-verify pause, as in the create leg above
+      const verify = await academyGet(env, email);
+      let ok = !!verify;
+      if (ok) for (const k of Object.keys(fields)) { if (JSON.stringify(verify[k]) !== JSON.stringify(fields[k])) { ok = false; break; } }
+      if (!ok) return { kind: 'conflict' };
+      return { kind: 'extended', prev: fresh, rec: verify };
+    } finally {
+      try { const curL = await acadRawGet(env, lockKey, { type: 'json' }); if (curL && curL.token === myTok) await acadRawDelete(env, lockKey); } catch (e) {}
+    }
+  };
   const existing = await academyGet(env, email);
-  if (!existing) {
-    const rec = { email: email, name: custName, product: tier.product, status: 'active', accessMonths: tier.accessMonths, activatedAt: nowIso, expiresAt: academyAddMonths(nowIso, tier.accessMonths), source: 'stripe', createdBy: 'stripe', createdAt: nowIso, updatedAt: nowIso, blockedAt: null, blockReason: null, note: null };
-    await acadKvPut(env, 'academy:' + normEmail(email), JSON.stringify(rec));
-    await academyAudit(env, 'academy.create', normEmail(email), ip, { product: tier.product, accessMonths: tier.accessMonths, expiresAt: rec.expiresAt, source: 'stripe', stripeEvent: eventId || null, stripeSession: sess.id || null, staleMs: staleMs });
-    return { status: 200, body: { ok: true, enrolled: 'created', email: normEmail(email), product: tier.product, expiresAt: rec.expiresAt } };
+  const recIfCreate = existing ? null : { email: email, name: custName, product: tier.product, status: 'active', accessMonths: tier.accessMonths, activatedAt: nowIso, expiresAt: academyAddMonths(nowIso, tier.accessMonths), source: 'stripe', createdBy: 'stripe', createdAt: nowIso, updatedAt: nowIso, blockedAt: null, blockReason: null, note: null };
+  let w = await enrolWrite(recIfCreate);
+  if (w.kind === 'existed') w = await enrolWrite(null);
+  if (w.kind === 'created') {
+    await academyAudit(env, 'academy.create', ne, ip, { product: tier.product, accessMonths: tier.accessMonths, expiresAt: w.rec.expiresAt, source: 'stripe', stripeEvent: eventId || null, stripeSession: sess.id || null, staleMs: staleMs });
+    return { status: 200, body: { ok: true, enrolled: 'created', email: ne, product: tier.product, expiresAt: w.rec.expiresAt } };
   }
-  if (!existing.name && custName) existing.name = custName;
-  const prev = existing.expiresAt;
-  const baseIso = Date.parse(prev) > nowMs ? prev : nowIso;
-  existing.product = tier.product;
-  existing.accessMonths = tier.accessMonths;
-  existing.expiresAt = academyAddMonths(baseIso, tier.accessMonths);
-  await academyPut(env, existing);
-  await academyAudit(env, 'academy.extend', normEmail(email), ip, { months: tier.accessMonths, previousExpiresAt: prev, source: 'stripe', stripeEvent: eventId || null, stripeSession: sess.id || null, staleMs: staleMs });
-  return { status: 200, body: { ok: true, enrolled: 'extended', email: normEmail(email), product: tier.product, expiresAt: existing.expiresAt } };
-}
-async function academyStripeWebhook(request, env, ip) {
+  if (w.kind === 'extended') {
+    await academyAudit(env, 'academy.extend', ne, ip, { months: tier.accessMonths, previousExpiresAt: w.prev.expiresAt, source: 'stripe', stripeEvent: eventId || null, stripeSession: sess.id || null, staleMs: staleMs });
+    return { status: 200, body: { ok: true, enrolled: 'extended', email: ne, product: tier.product, expiresAt: w.rec.expiresAt } };
+  }
+  return { status: 500, body: { ok: false, error: 'enrol_conflict' } };
+}async function academyStripeWebhook(request, env, ip) {
   const cfg = await stripeCfg(env);
   if (!cfg || !cfg.webhookSecret) return { status: 503, body: { ok: false, error: 'not_configured' } };
   let raw = '';
@@ -28088,6 +28287,39 @@ async function handleRequest(request, env, ctx) {
             try { const tresE = await kvbucket.put(ko.key, JSON.stringify({ tombstone: true, v: 1, drainedAt: new Date().toISOString(), exp: ent.exp === undefined ? null : ent.exp }), { httpMetadata: { contentType: 'application/json' }, onlyIf: { etagMatches: kobEtag } }); expTombOk = !!tresE; } catch (e) { expTombOk = false; }
             if (expTombOk) expired++; else left++;
           } else { try { await kvbucket.delete(ko.key); } catch (e) {} expired++; }
+          continue;
+        }
+        // Pack R16-03 (R15-03): POST-DATE SKIP. A STAMPED envelope
+        // (prevHash present — the hash of the store value it
+        // superseded at spill time, null when the key was absent)
+        // whose key's CURRENT store value differs both from the
+        // envelope's value and from that superseded value was
+        // provably written AFTER the spill: replaying the envelope
+        // would permanently overwrite the newer write with the
+        // stale spilled one (the R15-03 second act). The envelope
+        // is counted `left` (its value was NOT replayed) and
+        // tombstoned under the R10-07 etag discipline so the read
+        // shadow ends here too; an etag refusal (a newer envelope
+        // won the window) simply leaves it for the next round,
+        // exactly as R10-07's left. Unstamped (pre-R16) envelopes
+        // carry no proof and replay exactly as before.
+        let skipReplay = false;
+        if (ent.prevHash !== undefined) {
+          let curKv = null, curOk = false;
+          try {
+            if (acadD1(env)) { const rD = await acadStoreGet(env, ent.key); if (rD !== ACAD_STORE_MISS) { curKv = rD; curOk = true; } }
+            if (!curOk) { curKv = await env.LEADS.get(ent.key); curOk = true; }
+          } catch (e) { curOk = false; }
+          if (curOk && typeof curKv === 'string' && curKv !== ent.value && (ent.prevHash === null || (await sha256hex(curKv)) !== ent.prevHash)) skipReplay = true;
+        }
+        if (skipReplay) {
+          left++;
+          let sEnt = null, sOk = false, sEtag = null;
+          try { const sob = await kvbucket.get(ko.key); if (sob) { sEnt = JSON.parse(await sob.text()); sOk = true; sEtag = sob.etag || null; } } catch (e) {}
+          if (sOk && sEnt && sEnt.key === ent.key && sEnt.value === ent.value && (sEnt.exp === undefined ? null : sEnt.exp) === (ent.exp === undefined ? null : ent.exp)) {
+            if (sEtag) { try { await kvbucket.put(ko.key, JSON.stringify({ tombstone: true, v: 1, drainedAt: new Date().toISOString(), exp: ent.exp === undefined ? null : ent.exp }), { httpMetadata: { contentType: 'application/json' }, onlyIf: { etagMatches: sEtag } }); } catch (e) {} }
+            else { try { await kvbucket.delete(ko.key); } catch (e) {} }
+          }
           continue;
         }
         try {
