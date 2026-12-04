@@ -18102,6 +18102,36 @@ function tutorDayItemEq(a, b) {
   for (const k of ks) { if (a[k] !== b[k]) return false; }
   return true;
 }
+/* Pack R9-03 (R6-D2 companion): the session family's D1-native
+   delete-by-email, mirroring acadSetpwDeleteForEmail below. The
+   D1 schema carries the support — student_sessions.email is
+   NOT NULL and indexed (idx_sessions_email; verified in
+   ACADEMY-D1-MIGRATION/schema.sql) — so in D1 mode revocation is
+   ONE indexed DELETE instead of acadRevokeSessions' 1,000-key
+   scan. Returns the removed count when handled in D1 mode, or
+   null when not handled (KV mode / site scope / unparseable
+   exceptKey / D1 error), in which case the caller runs its exact
+   pre-R9 scan. exceptKey (the just-issued session acadIssueSession
+   must keep) is honoured via token_hash != ?. */
+async function acadSessionDeleteForEmail(env, ne, exceptKey) {
+  const db = acadD1(env);
+  if (!db) return null;
+  let exceptHash = null;
+  if (exceptKey) { const ep = acadParseKey(exceptKey); if (!ep || ep.fam !== 'session') return null; exceptHash = ep.hash; }
+  try {
+    // Indexed probe first (idx_sessions_email; live rows only, the
+    // scan's own LIVE filter): when nothing needs revoking the
+    // DELETE is skipped entirely, so a login with no prior sessions
+    // keeps its exact pre-R9 write count (the R6/R7 contract).
+    const res = await db.prepare('SELECT token_hash FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).all();
+    const hashes = ((res && res.results) || []).map(function (r) { return r.token_hash; });
+    const targets = exceptHash ? hashes.filter(function (h) { return h !== exceptHash; }) : hashes;
+    if (!targets.length) return 0;
+    if (exceptHash) await db.prepare('DELETE FROM student_sessions WHERE email = ? AND token_hash != ?').bind(ne, exceptHash).run();
+    else await db.prepare('DELETE FROM student_sessions WHERE email = ?').bind(ne).run();
+    return targets.length;
+  } catch (e) { return null; }
+}
 async function acadSetpwDeleteForEmail(env, ne) {
   const db = acadD1(env);
   if (!db) return false;
@@ -19166,6 +19196,24 @@ async function acadDiagLeadBridge(env, rec) {
     return !!(j && j.ok === true);
   } catch (e) { return false; }
 }
+/* Pack R9-01 (R8-05): durable diag-bridge fallback counter.
+   acadDiagLeadBridge's failure used to be observable only as the
+   handler's single console.error line — a post-deploy bridge break
+   silently restored the R6-A1 invisibility with no count anywhere.
+   acadDiagFallbackNote bumps ONE observability counter per fallback
+   engagement, on the existing tutor counter infrastructure (the
+   only counter family readable in both store modes): key
+   'tutor:usage:<VancouverDay>:prov:diagbridge'. The prov: scope is
+   the observability namespace (noteProvider's prov:<kind> bumps) —
+   the tutor-insights enumeration excludes prov:* from its student
+   listing, so this can never masquerade as a student. The
+   receiver-partial-failure duplicate facet is indistinguishable
+   bridge-side (it presents as a bridge failure) and is counted
+   here as a fallback engagement. Fail-soft by construction: a
+   counter failure never blocks the fallback lead write. */
+async function acadDiagFallbackNote(env) {
+  try { await tutorUsageBump(env, 'tutor:usage:' + todayVancouver() + ':prov:diagbridge'); } catch (e) {}
+}
 async function acadSessionRecord(env, request) {
   const h = request.headers.get('Authorization') || '';
   const m = h.match(/^Bearer ([0-9a-f]{64})$/);
@@ -19180,6 +19228,21 @@ async function acadSessionRecord(env, request) {
 // bounded prefix scan filtered by the record's email.
 async function acadRevokeSessions(env, ne, exceptKey) {
   let removed = 0;
+  // Pack R9-03 (R6-D2 companion): in D1 mode revocation is the ONE
+  // indexed DELETE in acadSessionDeleteForEmail (student_sessions
+  // carries an email index) — the fallback enumeration below (the
+  // R8-S1 uncapped listAllKeysC scan, which superseded the pre-R9
+  // 1,000-key prefix scan) runs only when the D1 path does not
+  // handle it (KV mode unchanged).
+  // In D1 mode a purely-KV stok: record is invisible to every
+  // D1-mode reader by the store layer's design (only acfinish: has
+  // a dual-read), so the D1 delete covers every live session a
+  // reader can see; the KvSpillway overflow sweep below runs in
+  // BOTH modes, verbatim, as before.
+  const d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey);
+  if (d1Removed !== null) {
+    removed += d1Removed;
+  } else {
   // R8-S1 (fixes R7-S1): enumerate with the completeness-aware lister
   // UNCAPPED — the old capped listAllKeys(…,1000) silently stopped at
   // 1,000 keys, so revocation past the cap silently missed live
@@ -19189,6 +19252,7 @@ async function acadRevokeSessions(env, ne, exceptKey) {
     if (exceptKey && k.name === exceptKey) continue;
     const rec = await acadKvGet(env, k.name, { type: 'json' }).catch(() => null);
     if (rec && normEmail(rec.email || '') === ne) { await acadKvDelete(env, k.name); removed++; }
+  }
   }
   // Pack KvSpillway (2026-11-12): a session issued while KV puts
   // were capped exists ONLY as an overflow object — the KV scan
@@ -26749,7 +26813,7 @@ async function handleRequest(request, env, ctx) {
         const tdayU = todayVancouver();
         const provU = {};
         for (const p of ['groq', 'gemini', 'workers-ai']) provU[p] = await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':prov:' + p);
-        uout.tutor = { configured: tutorReady(tcfgU), day: tdayU, globalUsed: await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':_global'), globalCap: capsU.global, perStudentCap: capsU.perStudent, perProvider: provU, voiceUsed: await tutorUsageCount(env, 'tutor:voiceusage:' + tdayU + ':_global') };
+        uout.tutor = { configured: tutorReady(tcfgU), day: tdayU, globalUsed: await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':_global'), globalCap: capsU.global, perStudentCap: capsU.perStudent, perProvider: provU, voiceUsed: await tutorUsageCount(env, 'tutor:voiceusage:' + tdayU + ':_global'), diagBridgeFallback: await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':prov:diagbridge') }; // Pack R9-01 (R8-05): diag-bridge fallback engagements today (Vancouver day), readable where the other usage counters are — the watchdog already polls this route
       } catch (e) { uout.tutor = null; }
       try {
         const listedU = await listAllKeysC(env, 'academy:', 5000); const namesU = listedU.keys; // W-TRUTH D-23
@@ -29577,9 +29641,11 @@ async function handleRequest(request, env, ctx) {
           // actually grounded on. The suffix slice reuses the
           // already-built snapshot/practice suffixes verbatim
           // (tutorSystemPrompt is deterministic, so the slice is
-          // exact). Failed calls never spend budget
-          // (spend-on-success), so a rescued turn still costs
-          // exactly one draft unit.
+          // exact). The draft unit was already RESERVED before
+          // the first provider call (Pack R8-03: spend-on-attempt
+          // — a failed call DOES spend its reserved unit), and
+          // this retry rides that same single reservation, so a
+          // rescued turn still costs exactly one draft unit.
           const reducedStrong = ret.strong.slice(0, 2);
           const sysSuffix = sysText.slice(tutorSystemPrompt(lang, ret.strong, ret.nearest).length);
           const turnsR = [{ role: 'system', text: tutorSystemPrompt(lang, reducedStrong, ret.nearest) + sysSuffix }].concat(turns.slice(1));
@@ -30257,6 +30323,7 @@ async function handleRequest(request, env, ctx) {
         if (limited('acdiagemail:' + email, 3, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
         if (!(await acadDiagLeadBridge(env, diagRec))) {
           console.error(JSON.stringify({ event: 'diag_lead_bridge_fallback', id: diagLeadId }));
+          await acadDiagFallbackNote(env); // Pack R9-01 (R8-05): the fallback is now also DURABLY counted (usage route: tutor.diagBridgeFallback) — a post-deploy bridge break can no longer silently restore the R6-A1 invisibility; the fallback lead write below is unchanged
           await env.LEADS.put('lead:' + diagLeadId, JSON.stringify(diagRec));
           await idxAdd(env, 'leads', diagLeadId);
         }
