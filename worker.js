@@ -18372,7 +18372,7 @@ async function acadSetpwClaim(env, tkey) {
   if (db) {
     const p = acadParseKey(tkey);
     if (!p || p.fam !== 'setpw') return false;
-    try { const r = await db.prepare('DELETE FROM setpw_tokens WHERE token_hash = ?').bind(p.hash).run(); return !!(r && r.meta && Number(r.meta.changes) === 1); } catch (e) { return false; }
+    try { const r = await db.prepare('DELETE FROM setpw_tokens WHERE token_hash = ?').bind(p.hash).run(); return !!(r && r.meta && Number(r.meta.changes) === 1); } catch (e) { if (acadStoreCapError(e)) throw e; return false; } // Pack R20-05 (R19-05): a cap-shaped fault is NOT an invalid token — rethrow so the classifier's honest 503 class surfaces (the EXISTING acadStoreCapError, no parallel classifier); a generic fault keeps false exactly
   }
   try { const v = await env.LEADS.get(tkey); if (v === null || v === undefined) return false; await env.LEADS.delete(tkey); return true; } catch (e) { return false; }
 }
@@ -19733,7 +19733,31 @@ async function acadRevokeSessions(env, ne, exceptKey) {
   // a dual-read), so the D1 delete covers every live session a
   // reader can see; the KvSpillway overflow sweep below runs in
   // BOTH modes, verbatim, as before.
-  const d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey);
+  // Pack R20-01 (R19-02): in D1 mode a FAULTED bounded delete
+  // (acadSessionDeleteForEmail returns null on ANY D1 error —
+  // the same value it returns with no D1 handle) is retried
+  // BOUNDED here in the caller. Pre-R20 the null fell through
+  // to the pre-R9 unbounded stok: scan below (no rowid bound,
+  // no exceptRid discipline), so a middle issuer whose fallback
+  // list ran after a later issuer completed deleted the later
+  // issuer's session too: three logins, one faulted probe, ZERO
+  // live sessions. The probe inside acadSessionDeleteForEmail
+  // is byte-untouched by this pack (register item N2 — the
+  // probe's missing LIMIT is a separate carried item, NOT
+  // fixed or moved here). If the bounded delete still cannot
+  // run, the revoke FAILS LOUD (throws) rather than reporting
+  // a clean success for a revocation that never happened:
+  // callers either tolerate a throw (issuer, purge, delete,
+  // block) or surface it as a route error — never a false
+  // success; a surviving older session is the lesser failure
+  // than deleting the newest login. With no D1 handle the
+  // scan below remains the standing KV-posture path
+  // (best-effort class shape, unchanged).
+  let d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey);
+  if (d1Removed === null && acadD1(env)) {
+    for (let rvR = 0; rvR < 8 && d1Removed === null; rvR++) { await r3Sleep(25 + rvR * 25); d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey); }
+    if (d1Removed === null) throw new Error('acad_revoke_d1_failed');
+  }
   if (d1Removed !== null) {
     removed += d1Removed;
   } else {
@@ -21793,7 +21817,7 @@ async function acadStoreLadderMistake(env, key, qid, nowMs) {
       // pre-step counters, so a later healthy ladder call re-runs
       // the step and lands item + rollup together. The stranded
       // shape (resolved item, unmoved rollup, nothing repairable)
-      // can no longer persist past this call.
+      // can no longer persist past this call in the single-fault shape; if the compensation itself fault-exhausts, the call still reports 'retry' and the shape can persist (double-fault — BUILD-REPORT §3 residual (ii)).
       for (let ca = 0; ca < 3; ca++) {
         try {
           const cr = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)-1, streak = COALESCE(streak,0)-1, resolved = 0, resolved_at_ms = NULL, item_json = json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)-1), '$.streak', COALESCE(streak,0)-1), '$.resolved', json('false')), '$.resolvedAt', json('null')) WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 1 AND resolved_at_ms IS ?").bind(p.email, qid, nowMs).run();
@@ -22268,7 +22292,27 @@ async function tutorLogGap(env, entry) {
   // land at distinct idx. Pre-R15 this read the whole day doc and
   // acadRawPut it back, and the store's positional diff-write let a
   // stale-base caller overwrite the concurrent item at the same idx.
-  if (acadD1(env)) { if (await acadGapAppend(env, todayVancouver(), item)) return; }
+  // Pack R20-04 (R19-01b): in D1 mode a faulted append is
+  // retried ATOMICALLY (bounded) and the merge fallback below
+  // runs only with no D1 handle — pre-R20 a single fault fell
+  // through to the merge loop in D1 mode too, where its store
+  // put is a positional per-idx upsert of its stale list,
+  // silently deleting a concurrent atomic append that landed
+  // in its read->put window (and its cover-verify passed
+  // because it checked only the candidate). A retry first
+  // checks the standing list: acadGapAppend can also return
+  // false on a fault AFTER its INSERT landed (cap trim /
+  // expiry refresh), and re-appending then would duplicate
+  // the item. Exhaustion drops the item (never duplicates).
+  if (acadD1(env)) {
+    if (await acadGapAppend(env, todayVancouver(), item)) return;
+    for (let gpR = 0; gpR < 8; gpR++) {
+      await r3Sleep(25 + gpR * 25);
+      try { const gv = await acadRawGet(env, 'tutor:gaps:' + todayVancouver(), { type: 'json' }); if (gv && Array.isArray(gv.items) && gv.items.some(function (x) { return x && x.q === item.q && x.at === item.at; })) return; } catch (e) {}
+      if (await acadGapAppend(env, todayVancouver(), item)) return;
+    }
+    return;
+  }
   const key = 'tutor:gaps:' + todayVancouver();
   const itemJson = JSON.stringify(item);
   // KV mode: bounded read-merge-put-verify over the WHOLE merged
@@ -22280,11 +22324,16 @@ async function tutorLogGap(env, entry) {
     const next = { items: cur.items.concat([item]).slice(-TUTOR_GAPS_CAP) };
     try { await acadRawPut(env, key, JSON.stringify(next), 45 * 86400); } catch (e) { return; }
     const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
-    if (verify && Array.isArray(verify.items) && r15ItemsCover(verify.items, next.items)) {
+    // Pack R20-04 (R19-01b): the verify covers the MERGED
+    // STANDING SET — this round's standing items (cur.items)
+    // as a multiset, per the R13 QC-2 precedent — not the
+    // candidate (next.items) alone, so a put that lost a
+    // standing item can no longer pass its own verify.
+    if (verify && Array.isArray(verify.items) && r15ItemsCover(verify.items, next.items) && r15ItemsCover(verify.items, cur.items)) {
       await r3Sleep(350);
       const verify2 = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
       if (!verify2) return;
-      if (Array.isArray(verify2.items) && r15ItemsCover(verify2.items, next.items)) return;
+      if (Array.isArray(verify2.items) && r15ItemsCover(verify2.items, next.items) && r15ItemsCover(verify2.items, cur.items)) return;
     }
     await r3Sleep(25 + round * 25);
   }
@@ -31336,12 +31385,26 @@ async function handleRequest(request, env, ctx) {
           // (acadLockBump: one INSERT ... ON CONFLICT ... RETURNING
           // against login_locks, the B-6 tutor-counter shape) — a
           // parallel wrong-password burst can no longer collapse
-          // increments and delay the 5-strike lock. KV mode (and any
-          // D1 error) keeps the exact pre-R6 RMW below.
-          const bumpedL = await acadLockBump(env, ne, nowL);
+          // increments and delay the 5-strike lock. KV mode keeps
+          // the exact pre-R6 RMW below (Pack R20-02: a D1 error now
+          // retries the atomic bump bounded instead).
+          // Pack R20-02 (R19-03): in D1 mode a faulted lock bump
+          // is retried ATOMICALLY (bounded, the R19-04 discipline);
+          // the RMW fallback below runs only with no D1 handle —
+          // pre-R20 it ran in D1 mode too, recomputing from the
+          // pre-check read and SETting the lock doc absolutely, so
+          // a concurrent atomic bump landing inside its window was
+          // overwritten (two increments atop fails=3 left fails=4
+          // and no lock instead of the 5-strike threshold). If
+          // every retry faults, the increment drops (never
+          // inflates) and nothing is written — the final else
+          // answers from the pre-check read (disclosed exhaustion
+          // posture, the R18-04 family shape).
+          let bumpedL = await acadLockBump(env, ne, nowL);
+          if (!bumpedL && acadD1(env)) { for (let lkR = 0; lkR < 8 && !bumpedL; lkR++) { await r3Sleep(25 + lkR * 25); bumpedL = await acadLockBump(env, ne, nowL); } }
           let failsL, lockedUntilL;
           if (bumpedL) { failsL = bumpedL.fails; lockedUntilL = bumpedL.lockedUntil; }
-          else {
+          else if (!acadD1(env)) {
             failsL = ((lock && Number(lock.fails)) || 0) + 1;
             lockedUntilL = 0;
             const newLock = { fails: failsL, lockedUntil: 0 };
@@ -31349,6 +31412,7 @@ async function handleRequest(request, env, ctx) {
             try { await acadRawPut(env, lockKeyL, JSON.stringify(newLock), 3600); } catch (e) {}
             failsL = newLock.fails; lockedUntilL = newLock.lockedUntil;
           }
+          else { failsL = ((lock && Number(lock.fails)) || 0); lockedUntilL = (lock && Number(lock.lockedUntil)) || 0; } // Pack R20-02: D1 bump-retry exhaustion — the increment drops, nothing is written, the answer uses the pre-check read (never inflates)
           if (lockedUntilL > nowL) return json({ ok: false, error: 'locked', retryAfterMin: 15 }, 429, origin); // R6-DELTA D-QC1: a stale past locked_until is not a lock (same comparison as the pre-check)
           return json({ ok: false, error: 'invalid_credentials', attemptsLeft: Math.max(0, 5 - failsL) }, 401, origin); // Pack R2-1 (R2-A-03): warn before the 5th-failure lock lands
         }
@@ -31401,7 +31465,15 @@ async function handleRequest(request, env, ctx) {
         // password. Only the claim winner (exactly one DELETE
         // removed the row) proceeds; the loser is refused here and
         // never writes a password or mints a session.
-        if (!(await acadSetpwClaim(env, tkey))) return json({ ok: false, error: 'invalid_token' }, 400, origin);
+        // Pack R20-05 (R19-05): a cap-shaped claim fault surfaces
+        // the honest retryable 503 storage_unavailable (via the
+        // EXISTING acadStoreCapError classifier) — never the 400
+        // invalid_token a genuinely absent/consumed token earns;
+        // the token row survives a cap fault, so a healthy retry
+        // can still claim it.
+        let spwClaimed = false;
+        try { spwClaimed = await acadSetpwClaim(env, tkey); } catch (e) { if (acadStoreCapError(e)) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); throw e; }
+        if (!spwClaimed) return json({ ok: false, error: 'invalid_token' }, 400, origin);
         // Pack R17-01 (R16-03): field-scoped pw write on the FRESH
         // record via acadAdminStudentMutate (blocked refuses) + a
         // fresh block re-check before the session mint.
@@ -32697,7 +32769,27 @@ async function handleRequest(request, env, ctx) {
         }
         if (vote === 'down' && d.excerpt) {
           const fbItem = { excerpt: String(d.excerpt).slice(0, 500), lang: TUTOR_LANGS.indexOf(String(d.lang || '')) !== -1 ? String(d.lang) : 'en', at: new Date().toISOString() };
-          if (!(await acadFeedbackDownAppend(env, dayF, fbItem))) {
+          // Pack R20-03 (R19-01a): in D1 mode a faulted append is
+          // retried ATOMICALLY (bounded); the whole-list fallback
+          // below runs only with no D1 handle — pre-R20 it ran in
+          // D1 mode too, where its store put is DELETE-all +
+          // re-insert of its stale list, silently deleting a
+          // concurrent atomic append that landed in its
+          // read->put window. Exhaustion drops the excerpt
+          // (never duplicates it).
+          let fbDownOk = await acadFeedbackDownAppend(env, dayF, fbItem);
+          if (!fbDownOk && acadD1(env)) {
+            for (let fdR = 0; fdR < 8 && !fbDownOk; fdR++) {
+              await r3Sleep(25 + fdR * 25);
+              try { const lv = await acadRawGet(env, 'tutor:feedback-down:' + dayF, { type: 'json' }); if (lv && Array.isArray(lv.items) && lv.items.some(function (x) { return x && x.excerpt === fbItem.excerpt && x.lang === fbItem.lang && x.at === fbItem.at; })) { fbDownOk = true; break; } } catch (e) {}
+              fbDownOk = await acadFeedbackDownAppend(env, dayF, fbItem);
+            }
+          }
+          // R32 REBASE: the fallback gated here is the rebased
+          // base's R8-SW02 bounded write-verify-retry KV leg, which
+          // follows verbatim inside this block (the pack base's
+          // plain whole-list leg does not exist in this base).
+          if (!fbDownOk && !acadD1(env)) {
             // Pack R8-SW02 (R8-SW-02): KV leg — bounded write-verify-
             // retry (max 3 attempts), same discipline as tutorLogGap:
             // fbItem was built ONCE above; each attempt re-reads the
