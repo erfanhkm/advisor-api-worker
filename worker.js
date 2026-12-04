@@ -17170,6 +17170,7 @@ async function acadKvGet(env, key, opts) {
       const obj = await bucket.get(await spillObjKey(key));
       if (obj) ent = JSON.parse(await obj.text());
     } catch (e) { ent = null; }
+    if (ent && ent.tombstone === true) ent = null; // Pack R13-06 (R10-07): a drain TOMBSTONE reads as ABSENT — the drained KV value decides (a later real spill overwrites the tombstone unconditionally)
     if (ent && typeof ent.value === 'string' && (ent.exp === null || ent.exp === undefined || Number(ent.exp) > Date.now())) {
       if (opts && opts.type === 'json') { try { return JSON.parse(ent.value); } catch (e) { return null; } }
       return ent.value;
@@ -18805,6 +18806,88 @@ async function academyGet(env, email) {
   if (!email) return null;
   return await acadKvGet(env, 'academy:' + normEmail(email), { type: 'json' });
 }
+/* Pack R13-02 (R12-02): GUARDED per-student admin mutation. The
+   admin per-student actions (extend / block / unblock / rename)
+   used to mutate the handler-top snapshot and academyPut the WHOLE
+   record: an extend in flight across a block resurrected the
+   blocked student (status active, block fields wiped, no unblock
+   audit), and two concurrent extends computed from the same prev,
+   landed as ONE extension, and both wrote success audits.
+   compute(fresh) returns {fields:{...}} (ONLY the fields the action
+   owns) or {error}. D1 mode: the update is field-scoped (mirror
+   columns + json_set paths on profile_json) AND gated on the exact
+   profile_json the mutation was computed from (a whole-doc CAS —
+   changes === 1 is the only success ticket); a competitor's change
+   makes it 0 and the loop recomputes from the fresh row, so a
+   block can never be overwritten by an extend (extend never names
+   the status fields) and concurrent extends serialize honestly.
+   KV mode has no CAS and a guard/verify loop cannot see a
+   competitor landing between the guard read and the put, so KV
+   mutations serialize on a per-student CLAIM-VERIFY LOCK (the
+   U-41 shape, 'acadminlock:<ne>', 30 s TTL backstop): the holder
+   re-reads, computes, puts and verifies alone; a contender spins
+   bounded and then answers conflict — never a false success.
+   Returns {ok:true, prev, rec} | {error:'not_found'|'conflict'|…} —
+   the caller audits ONLY on ok, with the landed mutation's prev. */
+async function acadAdminStudentMutate(env, email, compute) {
+  const ne = normEmail(email);
+  const COLS = { name: 'name', product: 'product', status: 'status', accessMonths: 'access_months', activatedAt: 'activated_at', expiresAt: 'expires_at', source: 'source', createdBy: 'created_by', createdAt: 'created_at', updatedAt: 'updated_at', blockedAt: 'blocked_at', blockReason: 'block_reason', note: 'note' };
+  const db = acadD1(env);
+  if (db) {
+    const p = acadParseKey('academy:' + ne);
+    if (!p || p.fam !== 'student') return { error: 'not_found' };
+    for (let round = 0; round < 8; round++) {
+      const row = await db.prepare('SELECT * FROM students WHERE email = ?').bind(p.email).first();
+      if (!row) return { error: 'not_found' };
+      const fresh = acadStudentDecode(row);
+      const res = compute(fresh);
+      if (!res || res.error) return res || { error: 'conflict' };
+      const fields = Object.assign({}, res.fields, { updatedAt: new Date().toISOString() });
+      const keys = Object.keys(fields).filter(function (k) { return !!COLS[k]; });
+      if (!keys.length) return { error: 'conflict' };
+      let jExpr = 'profile_json'; const binds = [];
+      for (const k of keys) { jExpr = "json_set(" + jExpr + ",'$." + k + "',json(?))"; binds.push(JSON.stringify(fields[k] === undefined ? null : fields[k])); }
+      const sets = [];
+      for (const k of keys) { sets.push(COLS[k] + ' = ?'); binds.push(fields[k] === undefined ? null : fields[k]); }
+      const sql = 'UPDATE students SET profile_json = ' + jExpr + ', ' + sets.join(', ') + ' WHERE email = ? AND profile_json = ?';
+      binds.push(p.email, row.profile_json);
+      let r = null;
+      try { r = await db.prepare(sql).bind(...binds).run(); } catch (e) { return { error: 'conflict' }; }
+      if (r && r.meta && Number(r.meta.changes) === 1) return { ok: true, prev: fresh, rec: Object.assign({}, fresh, fields) };
+    }
+    return { error: 'conflict' };
+  }
+  const lockKey = 'acadminlock:' + ne;
+  const myTok = randHex(8);
+  let locked = false;
+  for (let a = 0; a < 12 && !locked; a++) {
+    let cur = null, lerr = false;
+    try { cur = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { lerr = true; }
+    if (lerr) return { error: 'conflict' };
+    if (cur) { await wsafRmwPause(450); continue; }
+    try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 30); } catch (e) { return { error: 'conflict' }; }
+    await wsafRmwPause(400);
+    let ver = null;
+    try { ver = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { return { error: 'conflict' }; } // verify error: fail closed — do NOT mutate unlocked (the possibly-ours lock expires in 30 s)
+    if (ver && ver.token === myTok) locked = true;
+  }
+  if (!locked) return { error: 'conflict' };
+  try {
+    const fresh = await academyGet(env, email);
+    if (!fresh) return { error: 'not_found' };
+    const res = compute(fresh);
+    if (!res || res.error) return res || { error: 'conflict' };
+    const rec = Object.assign({}, fresh, res.fields);
+    await academyPut(env, rec);
+    const verify = await academyGet(env, email);
+    let ok = !!verify;
+    if (ok) for (const k of Object.keys(res.fields)) { if (JSON.stringify(verify[k]) !== JSON.stringify(res.fields[k])) { ok = false; break; } }
+    if (!ok) return { error: 'conflict' };
+    return { ok: true, prev: fresh, rec: verify };
+  } finally {
+    try { const curL = await acadRawGet(env, lockKey, { type: 'json' }); if (curL && curL.token === myTok) await acadRawDelete(env, lockKey); } catch (e) {}
+  }
+}
 async function academyPut(env, rec) {
   rec.updatedAt = new Date().toISOString();
   await acadKvPut(env, 'academy:' + normEmail(rec.email), JSON.stringify(rec));
@@ -19190,6 +19273,77 @@ async function acadQuizRecordAnswer(env, akey, att0, qid, chosen) {
     if (!freshL) return { recorded: false, att: att0, missing: true };
     // Row exists but the conditional update did not land (store
     // shape changed under us): fall through to the generic loop.
+  }
+  // Pack R13-03 (R12-03): KV-mode exactly-one via a per-answer CLAIM
+  // key — the U-41 claim-verify shape (the R12 Stripe claim's KV
+  // leg) at answer scale. Pre-R13 the KV leg below was a
+  // read-merge-put-verify loop whose verify could not see a
+  // competitor who read the SAME base and put AFTER the verify:
+  // both recorders returned recorded:true with different choices
+  // and the store kept only the last. Now the FIRST recorder claims
+  // 'acans:<email>:<attempt>:<qid>' (one put, 24 h TTL — the
+  // attempt doc's own TTL); only the claim holder falls through to
+  // the doc loop, so exactly one writer ever records this qid.
+  // A competitor whose verify shows a foreign token stands down
+  // with recorded:false and the CLAIM's choice in its att (the
+  // handler grades it on the first answer — the same answer finish
+  // will grade from the doc the holder is writing). A standing
+  // claim whose doc write never landed (holder died mid-flight) is
+  // REPAIRED by the next caller: the claimed choice is merged into
+  // the doc, still recorded:false — the first answer stands.
+  // Write budget (KV cap = 1,000 successful writes/day
+  // account-wide): a sequential first answer costs exactly ONE
+  // extra put (the claim) over pre-R13 — 2 puts per answer total;
+  // a replay costs ZERO extra puts (the doc pre-check returns
+  // first); a concurrent pair costs 2 claim puts + the winner's
+  // doc puts. No deletes, no polling writes: the claim is bounded
+  // at 1 put per recorder attempt, so the fix is affordable in
+  // rollback posture and no reasoned acceptance is needed.
+  if (!db && p && p.fam === 'quiz' && /^[A-Za-z0-9._-]+$/.test(qid)) {
+    const claimKey = 'acans:' + p.email + ':' + p.attempt + ':' + qid;
+    let claim0 = null, claimErr = false;
+    try { claim0 = await acadRawGet(env, claimKey, { type: 'json' }); } catch (e) { claimErr = true; }
+    if (claimErr) return { recorded: false, att: att0, conflict: true }; // fail closed: never record unclaimed
+    const docNow = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+    if (docNow && docNow.answers && docNow.answers[qid] !== undefined) return { recorded: false, att: docNow };
+    if (claim0 && typeof claim0.chosen === 'string') {
+      // Standing claim: the first answer stands. The holder may
+      // still be in flight (its doc write follows its claim by
+      // ~one pause), so first WAIT bounded for the doc to show the
+      // claimed answer — no writes while waiting.
+      for (let wr = 0; wr < 20; wr++) {
+        const wd = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+        if (wd && wd.answers && wd.answers[qid] !== undefined) return { recorded: false, att: wd };
+        await r3Sleep(100);
+      }
+      // The holder died mid-flight: complete its doc write with the
+      // CLAIMED choice (repair), then answer recorded:false.
+      for (let rr = 0; rr < 8; rr++) {
+        const ddoc = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+        if (ddoc && ddoc.answers && ddoc.answers[qid] !== undefined) return { recorded: false, att: ddoc };
+        const baseD = ddoc || att0;
+        const nextD = Object.assign({}, baseD, { answers: Object.assign({}, (baseD && baseD.answers) || {}, { [qid]: claim0.chosen }), answerAt: Object.assign({}, (baseD && baseD.answerAt) || {}, { [qid]: (typeof claim0.at === 'number' ? claim0.at : Date.now()) }) });
+        await acadRawPut(env, akey, JSON.stringify(nextD), 86400);
+        const vD = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+        if (vD && vD.answers && vD.answers[qid] === claim0.chosen) return { recorded: false, att: vD };
+        await r3Sleep(25 + rr * 25);
+      }
+      return { recorded: false, att: Object.assign({}, att0, { answers: Object.assign({}, att0.answers || {}, { [qid]: claim0.chosen }) }), conflict: true };
+    }
+    // The ownership token + pause deliberately use only this
+    // function's pre-existing dependency set (r3Sleep, Math.random)
+    // — no new free-function deps for sliced-function harnesses.
+    const myToken = 't' + Date.now().toString(36) + Math.floor(Math.random() * 1e12).toString(36) + Math.floor(Math.random() * 1e12).toString(36); const myAt = Date.now();
+    try { await acadRawPut(env, claimKey, JSON.stringify({ chosen: chosen, token: myToken, at: myAt }), 86400); } catch (e) { return { recorded: false, att: att0, conflict: true }; }
+    await r3Sleep(400);
+    let verifyC = null;
+    try { verifyC = await acadRawGet(env, claimKey, { type: 'json' }); } catch (e) { return { recorded: false, att: att0, conflict: true }; } // verify error: fail closed — the claim may be ours; its TTL is the backstop and a retry repairs/reads it
+    if (!verifyC || verifyC.token !== myToken) {
+      if (verifyC && typeof verifyC.chosen === 'string') return { recorded: false, att: Object.assign({}, att0, { answers: Object.assign({}, att0.answers || {}, { [qid]: verifyC.chosen }), answerAt: Object.assign({}, att0.answerAt || {}, { [qid]: (typeof verifyC.at === 'number' ? verifyC.at : Date.now()) }) }) };
+      return { recorded: false, att: att0, conflict: true };
+    }
+    // Claim held: fall through to the generic loop below — it now
+    // has exactly ONE writer for this qid.
   }
   let cur = att0;
   for (let round = 0; round < 8; round++) {
@@ -20597,10 +20751,20 @@ function tutorNotCoveredReply(lang, nearest) {
   return 'That point is not covered in the course material I can search, and I won\'t guess at it.' + (ptr ? ' The nearest lesson to your question is ' + ptr + '.' : '') + ' Try asking again with the exact concept name from that lesson, and I\'ll answer strictly from the lesson text.';
 }
 async function tutorThreadGet(env, ne) {
-  try { const t = await acadRawGet(env, 'tutor:thread:' + ne, { type: 'json' }); if (t && Array.isArray(t.messages)) return t; } catch (e) {}
-  return { messages: [] };
-}
-function tutorThreadTtlSeconds(enrolment) {
+  let t = null;
+  try { const g = await acadRawGet(env, 'tutor:thread:' + ne, { type: 'json' }); if (g && Array.isArray(g.messages)) t = g; } catch (e) {}
+  if (!t) t = { messages: [] };
+  // Pack R13-01 (R12-01): remember the EXACT base this caller read,
+  // as a non-enumerable snapshot. tutorThreadPut diffs the caller's
+  // mutated thread against this snapshot to compute the turn's DELTA
+  // (appended messages + changed state keys) and merges that delta
+  // onto the freshest stored record instead of whole-record putting
+  // the stale snapshot — two parallel turns for one student no
+  // longer last-write-win each other. Non-enumerable, so the
+  // snapshot never serializes into the stored record or a response.
+  try { Object.defineProperty(t, '__r13Base', { value: JSON.stringify({ messages: t.messages, state: (t.state && typeof t.state === 'object') ? t.state : null }), enumerable: false, writable: true, configurable: true }); } catch (e) {}
+  return t;
+}function tutorThreadTtlSeconds(enrolment) {
   // Aligned with enrolment: until expiry + the 7-day grace, clamped
   // to [1 day, 400 days] so a thread never outlives its course access
   // by more than the grace window.
@@ -20610,16 +20774,119 @@ function tutorThreadTtlSeconds(enrolment) {
   return Math.min(400 * 86400, Math.max(86400, s));
 }
 async function tutorThreadPut(env, ne, thread, enrolment) {
-  const msgs = thread.messages.slice(-TUTOR_THREAD_CAP);
-  // Pack Tutor2: the thread record also carries `state` (pending
-  // practice qid, reverse-quiz session, mock-debrief progress) —
-  // preserved across writes so those flows are resumable.
-  const rec = { messages: msgs, updatedAt: new Date().toISOString() };
-  if (thread.state && typeof thread.state === 'object') rec.state = thread.state;
-  try { await acadRawPut(env, 'tutor:thread:' + ne, JSON.stringify(rec), tutorThreadTtlSeconds(enrolment)); } catch (e) {}
-  return msgs;
-}
-/* Pack R10-03 (R9C-03): atomic tutor reservation pair. Pre-R10
+  const key = 'tutor:thread:' + ne;
+  const ttl = tutorThreadTtlSeconds(enrolment);
+  const inMsgs = Array.isArray(thread.messages) ? thread.messages : [];
+  const inState = (thread.state && typeof thread.state === 'object') ? thread.state : null;
+  // ---- Pack R13-01 (R12-01): DELTA vs the tutorThreadGet snapshot.
+  let baseMsgs = null, baseState = null;
+  try { if (thread.__r13Base) { const b = JSON.parse(thread.__r13Base); if (b && Array.isArray(b.messages)) { baseMsgs = b.messages; baseState = (b.state && typeof b.state === 'object') ? b.state : null; } } } catch (e) {}
+  if (!baseMsgs) {
+    // No snapshot (a caller that did not come through
+    // tutorThreadGet): the pre-R13 whole-record put, unchanged —
+    // every current caller goes through Get, so this is a
+    // defensive fallback only.
+    const msgs0 = inMsgs.slice(-TUTOR_THREAD_CAP);
+    const rec0 = { messages: msgs0, updatedAt: new Date().toISOString() };
+    if (inState) rec0.state = inState;
+    try { await acadRawPut(env, key, JSON.stringify(rec0), ttl); } catch (e) {}
+    return msgs0;
+  }
+  let deltaMsgs;
+  let isPrefix = inMsgs.length >= baseMsgs.length;
+  if (isPrefix) for (let i = 0; i < baseMsgs.length; i++) { if (JSON.stringify(inMsgs[i]) !== JSON.stringify(baseMsgs[i])) { isPrefix = false; break; } }
+  if (isPrefix) deltaMsgs = inMsgs.slice(baseMsgs.length);
+  else {
+    const cnt = new Map();
+    for (const m of baseMsgs) { const k = JSON.stringify(m); cnt.set(k, (cnt.get(k) || 0) + 1); }
+    deltaMsgs = [];
+    for (const m of inMsgs) { const k = JSON.stringify(m); const c = cnt.get(k) || 0; if (c > 0) cnt.set(k, c - 1); else deltaMsgs.push(m); }
+  }
+  // Changed state keys (top level): a key whose JSON differs from
+  // the base, a key added, or a base key the caller removed
+  // (undefined below = json_remove / key delete). The parked
+  // practice qid is one such key: a turn that does not touch
+  // `practice` leaves it OUT of its delta, so a competitor's parked
+  // qid survives this turn's put.
+  const changed = [];
+  const allKeys = new Set([...Object.keys(baseState || {}), ...Object.keys(inState || {})]);
+  for (const k of allKeys) {
+    if (!/^[A-Za-z0-9_]+$/.test(k)) continue;
+    const inHas = !!inState && Object.prototype.hasOwnProperty.call(inState, k);
+    const baseHas = !!baseState && Object.prototype.hasOwnProperty.call(baseState, k);
+    if (inHas && (!baseHas || JSON.stringify(inState[k]) !== JSON.stringify(baseState[k]))) changed.push([k, inState[k]]);
+    else if (!inHas && baseHas) changed.push([k, undefined]);
+  }
+  const db = acadD1(env);
+  const p = acadParseKey(key);
+  if (db && p && p.fam === 'thread') {
+    // D1 mode: ONE atomic statement. The INSERT arm carries the
+    // caller's whole thread (the row-absent case); the ON CONFLICT
+    // arm applies ONLY the delta to the stored row: json_insert
+    // appends each delta message (the cap trim rides the same
+    // expression), json_set / json_remove apply the changed state
+    // keys, and every other stored field — a competitor's messages
+    // AND its parked practice state — is untouched by construction.
+    try {
+      const nowIso = new Date().toISOString();
+      const exp = acadD1Exp(ttl);
+      let mExpr = 'messages_json';
+      const mBinds = [];
+      for (const m of deltaMsgs) { mExpr = "json_insert(" + mExpr + ",'$[#]',json(?))"; mBinds.push(JSON.stringify(m)); }
+      mExpr = '(SELECT json_group_array(json(v)) FROM (SELECT v, k FROM (SELECT value AS v, key AS k FROM json_each(' + mExpr + ') ORDER BY k DESC LIMIT ' + TUTOR_THREAD_CAP + ') ORDER BY k ASC))';
+      let sExpr = null; const sBinds = [];
+      if (changed.length) {
+        sExpr = "COALESCE(state_json,'{}')";
+        for (const [k, v] of changed) { if (v === undefined) { sExpr = "json_remove(" + sExpr + ",'$." + k + "')"; } else { sExpr = "json_set(" + sExpr + ",'$." + k + "',json(?))"; sBinds.push(JSON.stringify(v)); } }
+      }
+      const sql = 'INSERT INTO tutor_threads (email, messages_json, state_json, updated_at, expires_at) VALUES (?,?,?,?,?) ON CONFLICT (email) DO UPDATE SET messages_json = ' + mExpr + (sExpr ? ', state_json = ' + sExpr : '') + ', updated_at = ?, expires_at = ?';
+      const binds = [p.email, JSON.stringify(inMsgs.slice(-TUTOR_THREAD_CAP)), inState ? JSON.stringify(inState) : null, nowIso, exp, ...mBinds, ...sBinds, nowIso, exp];
+      await db.prepare(sql).bind(...binds).run();
+      const fresh = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
+      if (fresh && Array.isArray(fresh.messages)) return fresh.messages.slice(-TUTOR_THREAD_CAP);
+      return inMsgs.slice(-TUTOR_THREAD_CAP);
+    } catch (e) { /* fall through to the bounded merge loop below */ }
+  }
+  // KV mode (and the D1 fallback): bounded read-merge-put-verify —
+  // the R10-06 quiz-recorder discipline at thread scale. Each round
+  // re-reads the freshest record, merges ONLY this turn's delta
+  // onto it, puts, and verifies the merged record landed whole; a
+  // competitor landing mid-round is seen by the next round's
+  // re-read and its contribution is preserved, never overwritten.
+  function r13MsgCounts(list) { const mm = new Map(); for (const m of list) { const k = JSON.stringify(m); mm.set(k, (mm.get(k) || 0) + 1); } return mm; }
+  function r13Covers(have, need) { const mm = r13MsgCounts(have); for (const m of need) { const k = JSON.stringify(m); const c = mm.get(k) || 0; if (c < 1) return false; mm.set(k, c - 1); } return true; }
+  let mergedMsgs = inMsgs.slice(-TUTOR_THREAD_CAP);
+  for (let round = 0; round < 8; round++) {
+    let fresh = null;
+    try { fresh = await acadRawGet(env, key, { type: 'json' }); } catch (e) {}
+    const freshMsgs = (fresh && Array.isArray(fresh.messages)) ? fresh.messages : [];
+    const freshState = (fresh && fresh.state && typeof fresh.state === 'object') ? fresh.state : null;
+    // Delta messages already present in the fresh record beyond the
+    // base multiset (e.g. our own previous round's put) are not
+    // appended twice.
+    const rem = r13MsgCounts(freshMsgs);
+    for (const m of baseMsgs) { const k = JSON.stringify(m); const c = rem.get(k) || 0; if (c > 0) rem.set(k, c - 1); }
+    const toAdd = [];
+    for (const m of deltaMsgs) { const k = JSON.stringify(m); const c = rem.get(k) || 0; if (c > 0) rem.set(k, c - 1); else toAdd.push(m); }
+    mergedMsgs = freshMsgs.concat(toAdd).slice(-TUTOR_THREAD_CAP);
+    let mergedState = freshState ? Object.assign({}, freshState) : null;
+    if (changed.length) { if (!mergedState) mergedState = {}; for (const [k, v] of changed) { if (v === undefined) delete mergedState[k]; else mergedState[k] = v; } }
+    if (JSON.stringify(mergedMsgs) === JSON.stringify(freshMsgs) && JSON.stringify(mergedState || null) === JSON.stringify(freshState || null)) return mergedMsgs; // delta already fully landed (or nothing to add): no put spent
+    const rec = { messages: mergedMsgs, updatedAt: new Date().toISOString() };
+    if (mergedState && (Object.keys(mergedState).length || freshState)) rec.state = mergedState;
+    try { await acadRawPut(env, key, JSON.stringify(rec), ttl); } catch (e) {}
+    let verify = null;
+    try { verify = await acadRawGet(env, key, { type: 'json' }); } catch (e) {}
+    if (verify && Array.isArray(verify.messages) && r13Covers(verify.messages, freshMsgs) && r13Covers(verify.messages, deltaMsgs)) {
+      let stateOk = true;
+      const vState = (verify.state && typeof verify.state === 'object') ? verify.state : {};
+      for (const [k, v] of changed) { if (v === undefined) { if (Object.prototype.hasOwnProperty.call(vState, k)) { stateOk = false; break; } } else if (JSON.stringify(vState[k]) !== JSON.stringify(v)) { stateOk = false; break; } }
+      if (stateOk) return verify.messages.slice(-TUTOR_THREAD_CAP);
+    }
+    await r3Sleep(25 + round * 25);
+  }
+  return mergedMsgs;
+}/* Pack R10-03 (R9C-03): atomic tutor reservation pair. Pre-R10
    reserveUnit bumped the student and global counters in two
    sequential tutorUsageBump calls: a fault on the first still
    bumped the second (sibling leak), and EVERY denial consumed
@@ -20706,14 +20973,34 @@ function tutorStripMisconception(text) {
 async function tutorRecordMisconception(env, ne, concept, lessonId) {
   try {
     const key = 'tutor:miscon:' + ne;
-    const cur = (await acadRawGet(env, key, { type: 'json' })) || { items: [] };
-    if (!Array.isArray(cur.items)) cur.items = [];
-    cur.items.push({ concept: concept, lessonId: lessonId || null, at: new Date().toISOString(), source: 'tutor' });
-    if (cur.items.length > TUTOR_MISCON_CAP) cur.items = cur.items.slice(-TUTOR_MISCON_CAP);
-    await acadRawPut(env, key, JSON.stringify(cur));
+    const item = { concept: concept, lessonId: lessonId || null, at: new Date().toISOString(), source: 'tutor' };
+    const itemJson = JSON.stringify(item);
+    const db = acadD1(env);
+    const p = acadParseKey(key);
+    if (db && p && p.fam === 'miscon') {
+      // Pack R13-01 (R12-01 family): D1 atomic append — ONE statement
+      // appends only the new item to the stored array (json_insert
+      // on the ON CONFLICT arm); a concurrent append is never
+      // overwritten by a stale whole-record put. The cap trim is a
+      // second, conditional statement (fires only over the cap).
+      await db.prepare("INSERT INTO tutor_misconceptions (email, items_json) VALUES (?, json(?)) ON CONFLICT (email) DO UPDATE SET items_json = json_insert(COALESCE(items_json,'[]'),'$[#]',json(?))").bind(p.email, JSON.stringify([item]), itemJson).run();
+      await db.prepare("UPDATE tutor_misconceptions SET items_json = (SELECT json_group_array(json(v)) FROM (SELECT v, k FROM (SELECT value AS v, key AS k FROM json_each(items_json) ORDER BY k DESC LIMIT " + TUTOR_MISCON_CAP + ") ORDER BY k ASC)) WHERE email = ? AND json_array_length(items_json) > " + TUTOR_MISCON_CAP).bind(p.email).run();
+      return;
+    }
+    // KV mode: bounded read-merge-put-verify — append only the new
+    // item onto the freshest record each round.
+    for (let round = 0; round < 8; round++) {
+      const cur = (await acadRawGet(env, key, { type: 'json' })) || { items: [] };
+      const items = Array.isArray(cur.items) ? cur.items : [];
+      if (items.some(function (x) { return JSON.stringify(x) === itemJson; })) return;
+      const next = { items: items.concat([item]).slice(-TUTOR_MISCON_CAP) };
+      await acadRawPut(env, key, JSON.stringify(next));
+      const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
+      if (verify && Array.isArray(verify.items) && verify.items.some(function (x) { return JSON.stringify(x) === itemJson; })) return;
+      await r3Sleep(25 + round * 25);
+    }
   } catch (e) {}
-}
-async function tutorCallGroq(prov, turns) {
+}async function tutorCallGroq(prov, turns) {
   const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + String(prov.apiKey || '') },
@@ -21106,12 +21393,50 @@ function tutorBankQuestionValid(q) {
   if (typeof q.id !== 'string' || !q.id.length) return false;
   if (typeof q.stem !== 'string' || !q.stem.trim().length) return false;
   if (!Array.isArray(q.options) || q.options.length < 2) return false;
-  for (const o of q.options) { if (!o || typeof o !== 'object' || typeof o.key !== 'string' || !o.key.length) return false; }
+  const seenKeys = new Set();
+  for (const o of q.options) {
+    if (!o || typeof o !== 'object' || typeof o.key !== 'string' || !o.key.length) return false;
+    // Pack R13-04 (QC-1): an option with empty/missing `text` is
+    // served as a blank choice the student cannot read, and a
+    // duplicate option key makes acadGradePayload mark two options
+    // correct — both are served-unanswerable shapes in the R11-03
+    // family, so the validator now refuses them too. (Canonical
+    // bank scan: 0 of either across all 1,620 questions — the
+    // regression gate still passes with 0 refusals.)
+    if (typeof o.text !== 'string' || !o.text.trim().length) return false;
+    if (seenKeys.has(o.key)) return false;
+    seenKeys.add(o.key);
+  }
   if (typeof q.correct !== 'string' || !q.correct.length) return false;
   return q.options.some(function (o) { return o.key === q.correct; });
-}
-function tutorBankPartValid(d) {
+}function tutorBankPartValid(d) {
   return !!d && Array.isArray(d.questions) && d.questions.length > 0 && d.questions.length <= 400 && d.questions.every(tutorBankQuestionValid);
+}
+/* Pack R13-05 (QC-2): per-entry validation for bank-index seeding.
+   The bank-index branch used to validate only the envelope
+   (concepts/qmeta are non-array objects): an individual qmeta
+   entry was unchecked, so a null entry later THREW at the serve
+   pool filters (bix.qmeta[x].l on null) instead of failing closed
+   with a 503, and a malformed entry (no string m/l) silently made
+   its lesson unresolvable. An entry is valid exactly when it is a
+   plain object carrying a non-empty string module (m) and lesson
+   (l) — the two fields every resolver dereferences — with the
+   concept (c) and difficulty (d) fields, when present, of their
+   served types. Enforced pre-guard in both seed handler copies
+   (a refused part costs zero puts and zero budget), and the serve
+   pool filters are null-guarded in the same pack. */
+function tutorBankIndexEntryValid(e) {
+  if (!e || typeof e !== 'object' || Array.isArray(e)) return false;
+  if (typeof e.m !== 'string' || !e.m.length) return false;
+  if (typeof e.l !== 'string' || !e.l.length) return false;
+  if (e.c !== undefined && typeof e.c !== 'string') return false;
+  if (e.d !== undefined && (typeof e.d !== 'number' || !isFinite(e.d))) return false;
+  return true;
+}
+function tutorBankIndexValid(d) {
+  if (!d || !d.qmeta || typeof d.qmeta !== 'object' || Array.isArray(d.qmeta)) return false;
+  for (const k of Object.keys(d.qmeta)) { if (!tutorBankIndexEntryValid(d.qmeta[k])) return false; }
+  return true;
 }
 function tutorSeedPartAllowed(lang, part) {
   if (lang === 'en') return true;
@@ -21194,7 +21519,7 @@ async function tutorBankByConcept(env, lang, concept) {
   if (!want.size) return [];
   const eq = [], sup = [], ovl = [];
   for (const qid of Object.keys(ix.qmeta)) {
-    const c = new Set(tutorTagTokens(ix.qmeta[qid].c));
+    const c = new Set(tutorTagTokens(ix.qmeta[qid] && ix.qmeta[qid].c));
     let inter = 0;
     want.forEach(function (t) { if (c.has(t)) inter++; });
     if (inter === want.size && c.size === want.size) eq.push(qid);
@@ -21293,7 +21618,7 @@ async function tutorQuizTiers(env, lang, ne, snap) {
   const openQids = (snap.openItems || []).map(function (i) { return i.qid; }).filter(function (x) { return ix.qmeta[x]; });
   if (openQids.length) tiers.push(openQids);
   if (snap.topConcepts && snap.topConcepts.length) { const pool = await tutorBankByConcept(env, lang, snap.topConcepts[0].concept); if (pool.length) tiers.push(pool); }
-  if (snap.weakestModule && snap.weakestModule.weakestLesson) { const lp = all.filter(function (x) { return ix.qmeta[x].l === snap.weakestModule.weakestLesson; }); if (lp.length) tiers.push(lp); }
+  if (snap.weakestModule && snap.weakestModule.weakestLesson) { const lp = all.filter(function (x) { return ix.qmeta[x] && ix.qmeta[x].l === snap.weakestModule.weakestLesson; }); if (lp.length) tiers.push(lp); }
   tiers.push(all);
   return { qmeta: ix.qmeta, tiers: tiers };
 }
@@ -27043,6 +27368,7 @@ async function handleRequest(request, env, ctx) {
         // aligned in its branch below), like v2-index.
         if (d.part === 'bank-module' && !tutorBankPartValid(d)) return json({ ok: false, error: 'validation' }, 400, origin);
         if (d.part === 'v2-module' && (!Array.isArray(d.lessons) || !d.lessons.length)) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.part === 'bank-index' && !tutorBankIndexValid(d)) return json({ ok: false, error: 'validation' }, 400, origin); // Pack R13-05 (QC-2): qmeta entries validated pre-guard in both copies — a refused part costs zero puts and zero budget
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
@@ -27348,40 +27674,65 @@ async function handleRequest(request, env, ctx) {
       try { kvres = await kvbucket.list({ prefix: SPILL_PREFIX, limit: kvlimit, cursor: kvreqCursor }); } catch (e) { return json({ ok: false, error: 'r2_list_failed' }, 502, origin); }
       const kvobjs = (kvres && kvres.objects) || [];
       const kvip = ipKey(request.headers.get('CF-Connecting-IP') || 'unknown');
-      let drained = 0, expired = 0, failed = 0, stopped = false;
+      let drained = 0, expired = 0, failed = 0, stopped = false, left = 0, tombstones = 0; // Pack R13-06 (R10-07): left = tombstone refused (newer envelope won the window); tombstones = markers skipped
       for (let kvi = 0; kvi < kvobjs.length; kvi++) {
         const ko = kvobjs[kvi];
-        let ent = null;
-        try { const kob = await kvbucket.get(ko.key); if (kob) ent = JSON.parse(await kob.text()); } catch (e) { ent = null; }
+        let ent = null, kobEtag = null;
+        try { const kob = await kvbucket.get(ko.key); if (kob) { ent = JSON.parse(await kob.text()); kobEtag = kob.etag || null; } } catch (e) { ent = null; }
+        // Pack R13-06 (R10-07): an object left by a previous drain's tombstone put is already drained — skip it (counted, so the page-completion math still closes); any later real spill to the same key overwrites it.
+        if (ent && ent.tombstone === true) { tombstones++; continue; }
         if (!ent || typeof ent.key !== 'string' || typeof ent.value !== 'string') { failed++; continue; }
         const nowKv = Date.now();
         const expKv = (ent.exp === null || ent.exp === undefined) ? null : Number(ent.exp);
         if (expKv !== null && (!isFinite(expKv) || expKv - nowKv < 60000)) {
-          try { await kvbucket.delete(ko.key); } catch (e) {}
-          expired++;
+          // Pack R13-06 (R10-07): an expired envelope is TOMBSTONED,
+          // not deleted — the tombstone put is gated on the etag of
+          // the read above (onlyIf etagMatches), so a newer envelope
+          // landing in the read->write window changes the etag, the
+          // put is refused (null return, no throw) and the newer
+          // envelope survives for the next drain round (counted
+          // `left`, not expired, not an error).
+          if (kobEtag) {
+            let expTombOk = false;
+            try { const tresE = await kvbucket.put(ko.key, JSON.stringify({ tombstone: true, v: 1, drainedAt: new Date().toISOString(), exp: ent.exp === undefined ? null : ent.exp }), { httpMetadata: { contentType: 'application/json' }, onlyIf: { etagMatches: kobEtag } }); expTombOk = !!tresE; } catch (e) { expTombOk = false; }
+            if (expTombOk) expired++; else left++;
+          } else { try { await kvbucket.delete(ko.key); } catch (e) {} expired++; }
           continue;
         }
         try {
           await acadDrainPut(env, ent.key, ent.value, expKv !== null ? Math.floor((expKv - nowKv) / 1000) : undefined);
         } catch (e) { failed++; stopped = true; break; }
-        // Pack R11-07 (R10-07): CONDITIONAL delete — pre-R11 the
-        // object was deleted unconditionally after the replay, so a
-        // NEWER envelope spilled to this same deterministic key
-        // mid-drain was erased and reads returned the stale drained
-        // value. Re-read and delete ONLY if the envelope is still
-        // the one drained; a newer envelope stays (it wins reads by
-        // spillway precedence and drains on a later call).
-        let curEnt = null, curOk = false;
-        try { const cob = await kvbucket.get(ko.key); if (cob) { curEnt = JSON.parse(await cob.text()); curOk = true; } } catch (e) {}
-        if (curOk && curEnt && curEnt.key === ent.key && curEnt.value === ent.value && (curEnt.exp === undefined ? null : curEnt.exp) === (ent.exp === undefined ? null : ent.exp)) { try { await kvbucket.delete(ko.key); } catch (e) {} }
-        drained++;
+        // Pack R13-06 (R10-07), superseding the R11-07 conditional
+        // DELETE: re-read and compare exactly as R11-07 did, but the
+        // removal is now a conditional-put TOMBSTONE gated on the
+        // re-read object's ETAG (onlyIf:{etagMatches} — semantics
+        // PROVEN on this bucket, see packs/ACADEMY-FULL-AUDIT-R13/
+        // r1007/R1007-PROOF.md: correct etag succeeds; stale etag is
+        // REFUSED with a null return and no throw, value unchanged).
+        // A newer envelope landing between the re-read and the
+        // tombstone put changes the etag: the put returns null, the
+        // envelope survives untouched, and the object counts as
+        // LEFT for the next round — not drained, not an error. The
+        // tombstone body carries no key/value, and acadKvGet treats
+        // the marker as absent explicitly, so reads fall back to the
+        // just-drained KV value; a later real spill put to the same
+        // deterministic key overwrites the tombstone unconditionally.
+        let curEnt = null, curOk = false, curEtag = null;
+        try { const cob = await kvbucket.get(ko.key); if (cob) { curEnt = JSON.parse(await cob.text()); curOk = true; curEtag = cob.etag || null; } } catch (e) {}
+        if (curOk && curEnt && curEnt.key === ent.key && curEnt.value === ent.value && (curEnt.exp === undefined ? null : curEnt.exp) === (ent.exp === undefined ? null : ent.exp)) {
+          if (curEtag) {
+            let tombOk = false;
+            try { const tres = await kvbucket.put(ko.key, JSON.stringify({ tombstone: true, v: 1, drainedAt: new Date().toISOString(), exp: ent.exp === undefined ? null : ent.exp }), { httpMetadata: { contentType: 'application/json' }, onlyIf: { etagMatches: curEtag } }); tombOk = !!tres; } catch (e) { tombOk = false; }
+            if (tombOk) drained++; else left++;
+          } else { try { await kvbucket.delete(ko.key); } catch (e) {} drained++; }
+        } else drained++;
       }
-      const processed = drained + expired + failed;
+      const processed = drained + expired + failed + left + tombstones;
       const pageDone = !stopped && processed >= kvobjs.length;
       const outCursor = stopped ? (kvreqCursor || null) : (pageDone && kvres.truncated && kvres.cursor ? String(kvres.cursor) : null);
       const remaining = stopped ? (kvobjs.length - processed) : (pageDone && kvres.truncated ? null : 0);
-      try { await acadAuditPut(env, JSON.stringify({ action: 'kv_drain', target: SPILL_PREFIX, ip: kvip, at: new Date().toISOString(), detail: { via: 'internal', drained: drained, expired: expired, failed: failed } })); } catch (e) {}
-      return json({ ok: true, drained: drained, expired: expired, failed: failed, cursor: outCursor, remaining: remaining }, 200, origin);
+      try { await acadAuditPut(env, JSON.stringify({ action: 'kv_drain', target: SPILL_PREFIX, ip: kvip, at: new Date().toISOString(), detail: { via: 'internal', drained: drained, expired: expired, failed: failed, left: left, tombstones: tombstones } })); } catch (e) {}
+      return json({ ok: true, drained: drained, expired: expired, failed: failed, left: left, tombstones: tombstones, cursor: outCursor, remaining: remaining }, 200, origin);
     }
     /* Pack SiteKvSpillway (resilience P0-2, 2026-11-12): the
        Academy-side bridge for the SITE deployment's KV spillway
@@ -30121,7 +30472,7 @@ async function handleRequest(request, env, ctx) {
               let poolT = [];
               const pcT = String(ret.topConcept || concept || '').trim().toLowerCase();
               if (pcT) poolT = await tutorBankByConcept(env, 'en', pcT);
-              if (!poolT.length && citations.length) poolT = Object.keys(bixT.qmeta).filter(function (x) { return bixT.qmeta[x].l === citations[0]; }).sort();
+              if (!poolT.length && citations.length) poolT = Object.keys(bixT.qmeta).filter(function (x) { return bixT.qmeta[x] && bixT.qmeta[x].l === citations[0]; }).sort();
               if (poolT.length && trimmedSupported && trimmedSupported.length) {
                 if (!thread.state || typeof thread.state !== 'object') thread.state = {};
                 const exT = new Set(thread.state.practice && thread.state.practice.qid ? [thread.state.practice.qid] : []);
@@ -30744,7 +31095,7 @@ async function handleRequest(request, env, ctx) {
         }
         const bix = await tutorBankIndex(env, bankLang); // QUIZ-EN-ONLY owner ruling 2026-12-01
         if (!bix || !bix.qmeta || !Object.keys(bix.qmeta).length) return json({ ok: false, error: 'bank_not_seeded' }, 503, origin);
-        let pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x].l === lessonId; }).sort();
+        let pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x] && bix.qmeta[x].l === lessonId; }).sort();
         if (isMock && pool.length < 100) {
           // Pack Line1FixA (F3) + owner scope ruling 2026-11-12
           // 18:04: the dedicated mock bank (300 items in the
@@ -31323,7 +31674,7 @@ async function handleRequest(request, env, ctx) {
         if (concept) pool = await tutorBankByConcept(env, 'en', concept);
         if (!pool.length && d.lessonId && ACADEMY_VIDEO_LESSON_RE.test(String(d.lessonId))) {
           const lid = String(d.lessonId).toLowerCase();
-          pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x].l === lid; }).sort();
+          pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x] && bix.qmeta[x].l === lid; }).sort();
           if (pool.length && !concept) concept = bix.qmeta[pool[0]].c;
         }
         if (!pool.length) {
@@ -35005,33 +35356,56 @@ async function handleRequest(request, env, ctx) {
           d = d || {};
           if (action === 'extend') {
             if (d.months !== undefined && d.expiresAt !== undefined) return json({ ok: false, error: 'invalid_window' }, 400, origin);
-            const prev = rec.expiresAt;
+            // Pack R13-02 (R12-02): the mutation is computed from
+            // the FRESH record inside acadAdminStudentMutate and
+            // lands as a guarded, field-scoped update — never a
+            // whole-record put of the handler-top snapshot. A block
+            // landing mid-extend survives (extend owns only the
+            // expiry fields); two concurrent extends each compute
+            // from the other's landed result, so both extensions
+            // count; the audit below is written only for a mutation
+            // that actually landed, carrying ITS prev.
+            let extSpec = null;
             if (d.expiresAt !== undefined) {
               const t = Date.parse(d.expiresAt);
-              const entitledNow = effectiveStatus(rec, nowMs) === 'active';
-              if (isNaN(t) || (entitledNow ? t <= Date.parse(prev) : t <= nowMs)) return json({ ok: false, error: 'invalid_window' }, 400, origin);
-              rec.expiresAt = new Date(t).toISOString();
-              await academyPut(env, rec);
-              await academyAudit(env, 'academy.extend', ne, ip, { expiresAt: rec.expiresAt, previousExpiresAt: prev });
+              if (isNaN(t)) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+              extSpec = { absMs: t };
             } else {
               const months = Number(d.months);
               if (!isFinite(months) || Math.floor(months) !== months || months < 1 || months > 60) return json({ ok: false, error: 'invalid_window' }, 400, origin);
+              extSpec = { months: months };
+            }
+            const extRes = await acadAdminStudentMutate(env, target, function (fresh) {
+              const prevE = fresh.expiresAt;
+              if (extSpec.absMs !== undefined) {
+                const entitledNow = effectiveStatus(fresh, nowMs) === 'active';
+                if (entitledNow ? extSpec.absMs <= Date.parse(prevE) : extSpec.absMs <= nowMs) return { error: 'invalid_window' };
+                return { fields: { expiresAt: new Date(extSpec.absMs).toISOString() } };
+              }
               // §4.3: from the current expiresAt while the window is in
               // the future (blocked included — extend never unblocks);
               // from now once expired.
-              const baseIso = Date.parse(prev) > nowMs ? prev : new Date(nowMs).toISOString();
-              rec.expiresAt = academyAddMonths(baseIso, months);
-              rec.accessMonths = months;
-              await academyPut(env, rec);
-              await academyAudit(env, 'academy.extend', ne, ip, { months: months, previousExpiresAt: prev });
-            }
-            return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
+              const baseIso = Date.parse(prevE) > nowMs ? prevE : new Date(nowMs).toISOString();
+              return { fields: { expiresAt: academyAddMonths(baseIso, extSpec.months), accessMonths: extSpec.months } };
+            });
+            if (extRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (extRes.error === 'invalid_window') return json({ ok: false, error: 'invalid_window' }, 400, origin);
+            if (!extRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
+            if (extSpec.absMs !== undefined) await academyAudit(env, 'academy.extend', ne, ip, { expiresAt: extRes.rec.expiresAt, previousExpiresAt: extRes.prev.expiresAt });
+            else await academyAudit(env, 'academy.extend', ne, ip, { months: extSpec.months, previousExpiresAt: extRes.prev.expiresAt });
+            return json({ ok: true, student: await academySummary(env, extRes.rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
           if (action === 'block') {
-            rec.status = 'blocked';
-            rec.blockedAt = new Date(nowMs).toISOString();
-            rec.blockReason = d.reason ? String(d.reason).slice(0, 300) : null;
-            await academyPut(env, rec);
+            // Pack R13-02 (R12-02): field-scoped guarded update (see
+            // extend above) — block owns ONLY status/blockedAt/
+            // blockReason, so it can neither be resurrected by a
+            // stale extend nor wipe a concurrent extension.
+            const blkRes = await acadAdminStudentMutate(env, target, function (fresh) {
+              return { fields: { status: 'blocked', blockedAt: new Date(nowMs).toISOString(), blockReason: d.reason ? String(d.reason).slice(0, 300) : null } };
+            });
+            if (blkRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (!blkRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
+            const rec = blkRes.rec;
             try { await acadRevokeSessions(env, ne, null); } catch (e) {} // Pack R7-D1 (R6-D1): a block must CUT access — every live student session dies with it (was: sessions survived and renewed through the block)
             try { await acadRevokeSetPwTokens(env, ne); } catch (e) {} // Pack R7-Delta Q2: a block also revokes acsetpw: tokens (defence in depth — a blocked account must not be re-passworded back to life)
             await academyAudit(env, 'academy.block', ne, ip, rec.blockReason ? { reason: rec.blockReason } : {});
@@ -35039,14 +35413,26 @@ async function handleRequest(request, env, ctx) {
           }
           if (action === 'unblock') {
             // §2.1: the blocked period does NOT extend the window.
-            rec.status = 'active'; rec.blockedAt = null; rec.blockReason = null;
-            await academyPut(env, rec);
+            // Pack R13-02 (R12-02): field-scoped guarded update —
+            // unblock owns ONLY status/blockedAt/blockReason.
+            const unbRes = await acadAdminStudentMutate(env, target, function (fresh) {
+              return { fields: { status: 'active', blockedAt: null, blockReason: null } };
+            });
+            if (unbRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (!unbRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
+            const rec = unbRes.rec;
             await academyAudit(env, 'academy.unblock', ne, ip, {});
             return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
           if (action === 'rename') {
-            rec.name = acadProfileName(d.name);
-            await academyPut(env, rec);
+            // Pack R13-02 (R12-02): field-scoped guarded update —
+            // rename owns ONLY the name field.
+            const renRes = await acadAdminStudentMutate(env, target, function (fresh) {
+              return { fields: { name: acadProfileName(d.name) } };
+            });
+            if (renRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (!renRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
+            const rec = renRes.rec;
             await academyAudit(env, 'academy.rename', ne, ip, { name: rec.name });
             return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
@@ -35459,6 +35845,7 @@ async function handleRequest(request, env, ctx) {
         // aligned in its branch below), like v2-index.
         if (d.part === 'bank-module' && !tutorBankPartValid(d)) return json({ ok: false, error: 'validation' }, 400, origin);
         if (d.part === 'v2-module' && (!Array.isArray(d.lessons) || !d.lessons.length)) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (d.part === 'bank-index' && !tutorBankIndexValid(d)) return json({ ok: false, error: 'validation' }, 400, origin); // Pack R13-05 (QC-2): qmeta entries validated pre-guard in both copies — a refused part costs zero puts and zero budget
         // Pack KvWriteDiscipline (2026-11-12): seed put guard —
         // one part call performs exactly 3 KV puts (data + ONE
         // summary audit + content stamp); the projection is
