@@ -16463,7 +16463,7 @@ function seedRunIdOf(d) { const r = (d && typeof d.runId === 'string') ? d.runId
 async function seedRunUsed(env, runId) { if (!runId) return 0; try { const c = await acadRawGet(env, 'seedrun:' + runId, { type: 'json' }); return (c && typeof c.puts === 'number' && isFinite(c.puts) && c.puts > 0) ? Math.floor(c.puts) : 0; } catch (e) { return 0; } }
 // Pack R8-06 (R7-06): the budget is no longer opt-in. seedRunKeyOf
 // returns the caller's valid runId, or — for an absent/invalid one —
-// a DEFAULT budgeted run key, per Vancouver day: every runId-less
+// a DEFAULT budgeted run key, per UTC day: every runId-less
 // seed call shares 'auto-<YYYYMMDD>' and is budgeted together
 // against SEED_PUT_BUDGET, instead of the pre-R8 behaviour where
 // seedRunGuard('') always passed and seedRunCommit('') was a no-op.
@@ -17191,14 +17191,19 @@ async function acadKvDelete(env, key) {
   }
   if (kvErr) throw kvErr;
 }
-// Bounded overflow listing for the session-revoke sweep: parses
-// each envelope and hands {objKey, ent} to the visitor. Stops at
-// 10 pages x 200 — far beyond any plausible capped-window backlog.
+// Overflow listing for the session-revoke sweep: parses each
+// envelope and hands {objKey, ent} to the visitor. Pack R11-06
+// (R10-06): the listing is followed UNTIL it is no longer
+// truncated — pre-R11 it stopped at 10 pages x 200 = 2,000
+// objects, so spilled sessions beyond that bound were invisible
+// to acadRevokeSessions' sweep and survived revocation until
+// TTL/drain. The page ceiling below is a runaway guard against
+// a broken cursor only, never a completeness bound.
 async function spillEach(env, fn) {
   const bucket = spillBucket(env);
   if (!bucket || typeof bucket.list !== 'function') return;
   let cursor = undefined;
-  for (let page = 0; page < 10; page++) {
+  for (let page = 0; page < 100000; page++) {
     const lr = await bucket.list({ prefix: SPILL_PREFIX, limit: 200, cursor: cursor });
     const objs = (lr && lr.objects) || [];
     for (const o of objs) {
@@ -18172,14 +18177,51 @@ async function acadSessionDeleteForEmail(env, ne, exceptKey) {
     // scan's own LIVE filter): when nothing needs revoking the
     // DELETE is skipped entirely, so a login with no prior sessions
     // keeps its exact pre-R9 write count (the R6/R7 contract).
-    const res = await db.prepare('SELECT token_hash FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).all();
-    const hashes = ((res && res.results) || []).map(function (r) { return r.token_hash; });
-    const targets = exceptHash ? hashes.filter(function (h) { return h !== exceptHash; }) : hashes;
+    const res = await db.prepare('SELECT rowid AS _rid, token_hash FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).all();
+    const rows = (res && res.results) || [];
+    // Pack R11-01/02 (R10-01/R10-02): the DELETE below is BOUNDED to
+    // this probed set — pre-R11 it was `WHERE email=? [AND hash != ?]`,
+    // so (R10-01) two interleaved logins each deleted the other's
+    // just-issued token and BOTH returned dead tokens, and (R10-02) a
+    // session created between probe and DELETE was deleted uncounted
+    // while expired rows were deleted uncounted too. Targets are the
+    // probed LIVE hashes minus the excepted hash minus any session
+    // issued AFTER the excepted one (rowid order = issuance order):
+    // a revoke pass retires only what existed when its own session
+    // was issued — the newer login's own pass retires this one, so
+    // exactly the LAST login survives an interleave.
+    let exceptRid = null;
+    if (exceptHash) for (const r of rows) { if (r.token_hash === exceptHash) { exceptRid = Number(r._rid); break; } }
+    const targets = [];
+    for (const r of rows) {
+      if (exceptHash && r.token_hash === exceptHash) continue;
+      if (exceptRid !== null && isFinite(exceptRid) && Number(r._rid) >= exceptRid) continue; // issued at/after the excepted session: not this pass's to retire
+      targets.push(r.token_hash);
+    }
     if (!targets.length) return 0;
-    if (exceptHash) await db.prepare('DELETE FROM student_sessions WHERE email = ? AND token_hash != ?').bind(ne, exceptHash).run();
-    else await db.prepare('DELETE FROM student_sessions WHERE email = ?').bind(ne).run();
-    return targets.length;
+    let removed = 0;
+    for (let ci = 0; ci < targets.length; ci += 100) {
+      const chunk = targets.slice(ci, ci + 100);
+      const ph = chunk.map(function () { return '?'; }).join(',');
+      const dr = await db.prepare('DELETE FROM student_sessions WHERE email = ? AND token_hash IN (' + ph + ')').bind(ne, ...chunk).run();
+      removed += (dr && dr.meta && Number(dr.meta.changes)) || 0; // R10-02: the return is rows ACTUALLY removed, never the probe count
+    }
+    return removed;
   } catch (e) { return null; }
+}
+/* Pack R11-03 (R10-03): atomic set-password token claim. Returns
+   true ONLY for the caller whose single DELETE statement removed
+   the token row (meta.changes === 1) — two concurrent consumes
+   can no longer both succeed. KV fallback is get+delete (KV has
+   no conditional delete; the standing no-CAS acceptance). */
+async function acadSetpwClaim(env, tkey) {
+  const db = acadD1(env);
+  if (db) {
+    const p = acadParseKey(tkey);
+    if (!p || p.fam !== 'setpw') return false;
+    try { const r = await db.prepare('DELETE FROM setpw_tokens WHERE token_hash = ?').bind(p.hash).run(); return !!(r && r.meta && Number(r.meta.changes) === 1); } catch (e) { return false; }
+  }
+  try { const v = await env.LEADS.get(tkey); if (v === null || v === undefined) return false; await env.LEADS.delete(tkey); return true; } catch (e) { return false; }
 }
 async function acadSetpwDeleteForEmail(env, ne) {
   const db = acadD1(env);
@@ -19273,7 +19315,14 @@ async function acadDiagLeadBridge(env, rec) {
    here as a fallback engagement. Fail-soft by construction: a
    counter failure never blocks the fallback lead write. */
 async function acadDiagFallbackNote(env) {
-  try { await tutorUsageBump(env, 'tutor:usage:' + todayVancouver() + ':prov:diagbridge'); } catch (e) {}
+  // Pack R11-05 (R10-05): D1 mode keeps the atomic counter bump
+  // (exact under concurrency). KV mode NO LONGER bumps the shared
+  // counter — tutorUsageBump's KV path is a read-modify-write, so
+  // 10 concurrent fallback notes counted 1. Each KV-mode note is
+  // ONE unique key; tutorUsageCount aggregates them for this
+  // counter, so no note can overwrite another.
+  if (acadD1(env)) { try { await tutorUsageBump(env, 'tutor:usage:' + todayVancouver() + ':prov:diagbridge'); } catch (e) {} return; }
+  try { await env.LEADS.put('tutor:usage:' + todayVancouver() + ':prov:diagbridge:note:' + randHex(16), JSON.stringify({ count: 1 }), { expirationTtl: 3 * 86400 }); } catch (e) {}
 }
 async function acadSessionRecord(env, request) {
   const h = request.headers.get('Authorization') || '';
@@ -19451,6 +19500,28 @@ async function acadStoreSnapshotAppend(env, ne, snap, components, updatedAt) {
 // assessment completions (quiz finish, review answer) — never by a
 // dashboard render — so "≥78 sustained over the last 3 snapshots"
 // means three real assessments, never three page views.
+/* Pack R11-08 (R10-08): D1-atomic snapshot append. Pre-R11
+   acadSnapshotAppend was a whole-doc RMW in every mode, so two
+   concurrent finish/review appends persisted only one snapshot
+   in D1 mode. Here the snapshot lands via ONE INSERT whose idx
+   is MAX(idx)+1 allocated inside the statement; the rollup's
+   score and gate are re-derived from the table by a final
+   UPDATE, so the last statement to execute always describes the
+   full stored history. Returns the re-read record, or null on a
+   store error (caller falls through to the pre-R11 path). */
+async function acadSnapshotAppendD1(env, ne, cur) {
+  const db = acadD1(env);
+  if (!db) return null;
+  const atMs = Date.now();
+  try {
+    const cnt = await db.prepare('SELECT COUNT(*) AS n FROM readiness_snapshots WHERE email = ?').bind(ne).first();
+    await db.prepare('INSERT INTO readiness_snapshots (email, idx, at_ms, score) SELECT ?, COALESCE(MAX(idx), -1) + 1, ?, ? FROM readiness_snapshots WHERE email = ?').bind(ne, atMs, cur.score, ne).run();
+    if (cnt && Number(cnt.n) >= 30) await db.prepare('DELETE FROM readiness_snapshots WHERE email = ? AND idx <= (SELECT MAX(idx) FROM readiness_snapshots WHERE email = ?) - 30').bind(ne, ne).run(); // the >30 trim is a WRITE only when the cap is actually reached — the common append costs exactly 2 write statements (snapshot + rollup), the pre-R11 diff-put's own count
+    await db.prepare("INSERT INTO readiness (email, score, components_json, gate_json, updated_at) VALUES (?, (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 1), ?, json_object('threshold', 78, 'sustained', CASE WHEN (SELECT COUNT(*) FROM (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 3)) >= 3 AND (SELECT MIN(score) FROM (SELECT score FROM readiness_snapshots WHERE email = ? ORDER BY idx DESC LIMIT 3)) >= 78 THEN json('true') ELSE json('false') END), ?) ON CONFLICT (email) DO UPDATE SET score = excluded.score, components_json = excluded.components_json, gate_json = excluded.gate_json, updated_at = excluded.updated_at").bind(ne, ne, cur.components ? JSON.stringify(cur.components) : null, ne, ne, new Date(atMs).toISOString()).run();
+  } catch (e) { return null; }
+  const rec = await acadKvGet(env, 'acready:' + ne, { type: 'json' }).catch(() => null);
+  return rec || null;
+}
 async function acadSnapshotAppend(env, ne) {
   const cur = await acadReadinessCompute(env, ne);
   // Pack R8-02 (R8 sweep R8-02): a snapshot computed from a FAILED
@@ -19464,6 +19535,7 @@ async function acadSnapshotAppend(env, ne) {
   // carries readiness:null, and the next healthy snapshot
   // recomputes from the same records.
   if (cur.mocksKnown === false || cur.inputsKnown === false) return null; // Pack R10-09 (R9C-09): ANY unknown input skips persistence (the mocksKnown precedent, completed) — no poisoned snapshot is written; the assessment still counts, the response carries readiness:null, and the next healthy append recomputes from the same records
+  if (acadD1(env)) { const rD = await acadSnapshotAppendD1(env, ne, cur); if (rD) return rD; } // Pack R11-08 (R10-08): D1 mode appends atomically (single-statement idx allocation + table-derived rollup) — the whole-doc RMW below is the KV-mode path and the D1 error fallthrough only
   const key = 'acready:' + ne;
   const entry = { score: cur.score, at: Date.now() };
   const updatedAt = new Date().toISOString();
@@ -20503,7 +20575,7 @@ async function acadTutorReservePair(env, sKey, gKey, capS, capG) {
 }
 async function tutorUsageCount(env, key) {
   if (acadD1(env)) { try { const nD = await acadCounterGet(env, key); return (typeof nD === 'number' && nD > 0) ? nD : 0; } catch (e) { return 0; } }
-  try { const v = await env.LEADS.get(key, { type: 'json' }); return v && Number.isInteger(v.count) && v.count > 0 ? v.count : 0; } catch (e) { return 0; }
+  try { const v = await env.LEADS.get(key, { type: 'json' }); let n = v && Number.isInteger(v.count) && v.count > 0 ? v.count : 0; if (/:prov:diagbridge$/.test(key)) { try { const lp = await env.LEADS.list({ prefix: key + ':note:' }); if (lp && Array.isArray(lp.keys)) n += lp.keys.length; } catch (e) {} } return n; } catch (e) { return 0; } // Pack R11-05 (R10-05): the diagbridge counter also counts its unique per-note keys (KV mode writes those instead of an RMW bump)
 }
 async function tutorUsageBump(env, key) {
   // Scan L1-L2 — DOCUMENTED ACCEPTANCE (QC Round 3 §11, Build A2 record):
@@ -26670,15 +26742,23 @@ async function handleRequest(request, env, ctx) {
       const dkey = 'academy:' + dne;
       const dcur = await acadKvGet(env, dkey);
       if (dcur === null || dcur === undefined) return json({ ok: true, deleted: false }, 200, origin);
-      await acadKvDelete(env, dkey);
+      // Pack R11-09 (R10-09): the profile delete NO LONGER runs
+      // here — pre-R11 this caller deleted the profile BEFORE the
+      // unwrapped purge below, so a purge abort stranded the
+      // privacy families with the profile already gone and no
+      // audit line. The purge now runs first (guarded, below) and
+      // the profile delete follows it, the R10 admin-caller shape.
       // Pack AcademyBuildA (Scan L3-N1): "delete everything" now
       // means everything — engine keys incl. acattempt:, the tutor
       // thread + misconceptions, the cohort snapshot, set-password
       // tokens and live sessions go with the profile, so nothing
       // resurrects if the same email re-enrols later.
-      const dpurged = await acadPurgeStudentData(env, dne);
+      let dpurged = { keys: [], sessionsRevoked: 0, purgePartial: true };
+      try { dpurged = await acadPurgeStudentData(env, dne); } catch (e) { dpurged = { keys: [], sessionsRevoked: 0, purgePartial: true }; } // Pack R11-09 (R10-09): guarded — a purge abort is marked partial, never an unwrapped throw past the audit line
+      await acadKvDelete(env, dkey); // Pack R11-09: profile deleted AFTER the purge cascade (see note above)
       const dafter = await acadKvGet(env, dkey);
       try { await acadAuditPut(env, JSON.stringify({ action: 'academy_student_delete', target: dne, ip: ipKey(request.headers.get('CF-Connecting-IP') || 'unknown'), at: new Date().toISOString(), detail: { via: 'internal', keysRemoved: dpurged.keys.length, sessionsRevoked: dpurged.sessionsRevoked, purgePartial: !!dpurged.purgePartial } })); } catch (e) {}
+      if (dpurged.purgePartial) return json({ ok: false, error: 'purge_partial', deleted: true, keysRemoved: dpurged.keys.length, purgePartial: true }, 500, origin); // Pack R11-09 (R10-09): a partial privacy purge is LOUD, never a clean ok (admin-caller parity)
       return json({ ok: true, deleted: true, absentAfter: dafter === null || dafter === undefined, keysRemoved: dpurged.keys.length }, 200, origin);
     }
     /* Pack BookletView (2026-11-11): booklet seed, INTERNAL family —
@@ -27147,7 +27227,16 @@ async function handleRequest(request, env, ctx) {
         try {
           await acadDrainPut(env, ent.key, ent.value, expKv !== null ? Math.floor((expKv - nowKv) / 1000) : undefined);
         } catch (e) { failed++; stopped = true; break; }
-        try { await kvbucket.delete(ko.key); } catch (e) {}
+        // Pack R11-07 (R10-07): CONDITIONAL delete — pre-R11 the
+        // object was deleted unconditionally after the replay, so a
+        // NEWER envelope spilled to this same deterministic key
+        // mid-drain was erased and reads returned the stale drained
+        // value. Re-read and delete ONLY if the envelope is still
+        // the one drained; a newer envelope stays (it wins reads by
+        // spillway precedence and drains on a later call).
+        let curEnt = null, curOk = false;
+        try { const cob = await kvbucket.get(ko.key); if (cob) { curEnt = JSON.parse(await cob.text()); curOk = true; } } catch (e) {}
+        if (curOk && curEnt && curEnt.key === ent.key && curEnt.value === ent.value && (curEnt.exp === undefined ? null : curEnt.exp) === (ent.exp === undefined ? null : ent.exp)) { try { await kvbucket.delete(ko.key); } catch (e) {} }
         drained++;
       }
       const processed = drained + expired + failed;
@@ -30095,9 +30184,16 @@ async function handleRequest(request, env, ctx) {
         const incMs = Date.parse(rec.createdAt || rec.activatedAt || '');
         if (isFinite(incMs) && incMs > Number(trec.exp) - ACAD_SETPW_TTL_MS + 5000) return json({ ok: false, error: 'invalid_token' }, 400, origin);
         if (!acadPwPolicy(d.password, rec.email)) return json({ ok: false, error: 'weak_password' }, 400, origin);
+        // Pack R11-03 (R10-03): ATOMIC claim BEFORE the password
+        // write — pre-R11 the sequence was read -> write password ->
+        // unconditional delete, so two concurrent consumes of one
+        // token both succeeded and the second overwrote the first's
+        // password. Only the claim winner (exactly one DELETE
+        // removed the row) proceeds; the loser is refused here and
+        // never writes a password or mints a session.
+        if (!(await acadSetpwClaim(env, tkey))) return json({ ok: false, error: 'invalid_token' }, 400, origin);
         rec.pw = await acadPwMake(d.password);
         await academyPut(env, rec);
-        await acadRawDelete(env, tkey); // single-use: the token dies
         const ne2 = normEmail(rec.email);
         await acadRevokeSessions(env, ne2, null); // every old session dies
         try { await acadRawDelete(env, 'acloginlock:' + ne2); } catch (e) {}
@@ -30121,6 +30217,7 @@ async function handleRequest(request, env, ctx) {
         await academyPut(env, rec);
         const ne3 = normEmail(rec.email);
         await acadRevokeSessions(env, ne3, null); // ALL sessions die…
+        try { await acadRevokeSetPwTokens(env, ne3); } catch (e) {} // Pack R11-04 (R10-04): a password CHANGE also retires outstanding set-password tokens — pre-R11 a live 48 h acsetpw: link survived the change and could re-set the password afterwards, knowledge-free (block and plain delete already revoked this family; this handler was the asymmetry)
         const fresh = await acadIssueSession(env, ne3, !!sess.rec.remember); // …and a fresh one is issued
         return json({ ok: true, token: fresh.token, expiresAt: fresh.expiresAt }, 200, origin);
       }
