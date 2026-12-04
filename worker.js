@@ -18926,6 +18926,10 @@ async function acadAdminStudentMutate(env, email, compute) {
       for (const k of keys) { jExpr = "json_set(" + jExpr + ",'$." + k + "',json(?))"; binds.push(JSON.stringify(fields[k] === undefined ? null : fields[k])); }
       const sets = [];
       for (const k of keys) { sets.push(COLS[k] + ' = ?'); binds.push(fields[k] === undefined ? null : fields[k]); }
+      // Pack R17-01 (R16-03): a pw field rides the SAME CAS as its
+      // five split mirror columns (pw is split out of profile_json
+      // by acadStudentEncode, so it is never a json_set path).
+      if (Object.prototype.hasOwnProperty.call(fields, 'pw')) { const pwv = fields.pw; sets.push('pw_algo = ?', 'pw_iter = ?', 'pw_salt = ?', 'pw_hash = ?', 'pw_set_at = ?'); binds.push(pwv ? (pwv.algo || null) : null, pwv && typeof pwv.iter === 'number' ? pwv.iter : null, pwv ? (pwv.salt || null) : null, pwv ? (pwv.hash || null) : null, pwv ? (pwv.setAt || null) : null); }
       const sql = 'UPDATE students SET profile_json = ' + jExpr + ', ' + sets.join(', ') + ' WHERE email = ? AND profile_json = ?';
       binds.push(p.email, row.profile_json);
       let r = null;
@@ -31314,11 +31318,17 @@ async function handleRequest(request, env, ctx) {
         // removed the row) proceeds; the loser is refused here and
         // never writes a password or mints a session.
         if (!(await acadSetpwClaim(env, tkey))) return json({ ok: false, error: 'invalid_token' }, 400, origin);
-        rec.pw = await acadPwMake(d.password);
-        await academyPut(env, rec);
+        // Pack R17-01 (R16-03): field-scoped pw write on the FRESH
+        // record via acadAdminStudentMutate (blocked refuses) + a
+        // fresh block re-check before the session mint.
+        const spwMade = await acadPwMake(d.password);
+        const spwRes = await acadAdminStudentMutate(env, rec.email, function (fresh) { return fresh.status === 'blocked' ? { error: 'blocked' } : { fields: { pw: spwMade } }; });
+        if (!spwRes.ok) return json({ ok: false, error: spwRes.error === 'blocked' ? 'blocked' : 'setpw_conflict' }, spwRes.error === 'blocked' ? 403 : 409, origin);
         const ne2 = normEmail(rec.email);
         await acadRevokeSessions(env, ne2, null); // every old session dies
         try { await acadRawDelete(env, 'acloginlock:' + ne2); } catch (e) {}
+        const spwF = await academyGet(env, rec.email);
+        if (!spwF || spwF.status === 'blocked') return json({ ok: false, error: 'blocked' }, 403, origin);
         const sess = await acadIssueSession(env, ne2, false);
         return json({ ok: true, token: sess.token, expiresAt: sess.expiresAt, email: rec.email }, 200, origin);
       }
@@ -32625,14 +32635,21 @@ async function handleRequest(request, env, ctx) {
         const text = String(d.text || '').trim();
         if (!text || text.length > TUTOR_VOICE_MAX_CHARS) return json({ ok: false, error: 'invalid_text' }, 400, origin);
         const dayV = todayVancouver();
-        const usedStu = await tutorUsageCount(env, 'tutor:voiceusage:' + dayV + ':' + g.ne);
-        const usedGlo = await tutorUsageCount(env, 'tutor:voiceusage:' + dayV + ':_global');
-        if (usedStu >= vc.dailyCap || usedGlo >= vc.dailyCap * 100) return json({ ok: false, error: 'voice_cap', remainingToday: Math.max(0, vc.dailyCap - usedStu) }, 429, origin);
+        // Pack R17-02 (R16-01): reserve-first, like the chat pair —
+        // pre-R17 voice read both counters, compared, called the
+        // PAID ElevenLabs pool, then bumped the two counters
+        // sequentially with both return values ignored (concurrent
+        // turns overshot the cap; a faulted global bump silently
+        // under-counted). Now acadTutorReservePair decides
+        // admission BEFORE the provider call, settles atomically,
+        // and a null pair (settlement failure) answers an honest
+        // 503 with NO provider call — never a silently served turn.
+        const vres = await acadTutorReservePair(env, 'tutor:voiceusage:' + dayV + ':' + g.ne, 'tutor:voiceusage:' + dayV + ':_global', vc.dailyCap, vc.dailyCap * 100);
+        if (!vres) return json({ ok: false, error: 'budget_store_unavailable' }, 503, origin);
+        if (!vres.admitted) return json({ ok: false, error: 'voice_cap', remainingToday: Math.max(0, vc.dailyCap - (vres.s - 1)) }, 429, origin);
         let buf = null;
         try { buf = await tutorCallElevenLabs(vc, text, lang); } catch (e) { buf = null; }
         if (!buf) return json({ ok: false, error: 'provider_unavailable' }, 502, origin);
-        await tutorUsageBump(env, 'tutor:voiceusage:' + dayV + ':' + g.ne);
-        await tutorUsageBump(env, 'tutor:voiceusage:' + dayV + ':_global');
         return new Response(buf, { status: 200, headers: { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'private, no-store', 'Access-Control-Allow-Origin': origin || '*', 'Vary': 'Origin' } });
       }
 
@@ -35286,27 +35303,37 @@ async function handleRequest(request, env, ctx) {
       // also in the read-only SERVICE allowlist, like /api/admin/users).
       if (path === '/api/admin/academy/overview' && request.method === 'GET') {
         const nowMs = Date.now();
-        const listedA = await listAllKeysC(env, 'academy:', 1000); // W-TRUTH D-22: completeness-aware
-        const keys = listedA.keys;
-        const counts = { total: 0, active: 0, blocked: 0, expired: 0, expiring14: 0 };
-        const expiring = [];
-        for (const k of keys) {
-          const rec = await academyLoadProfile(env, k.name);
-          if (!rec) continue;
-          counts.total++;
-          const st = effectiveStatus(rec, nowMs);
-          counts[st]++;
-          if (st === 'active' && Date.parse(rec.expiresAt) - nowMs <= 14 * 86400000) {
-            counts.expiring14++;
-            expiring.push({ email: rec.email, product: rec.product, expiresAt: rec.expiresAt, daysLeft: Math.ceil((Date.parse(rec.expiresAt) - nowMs) / 86400000) });
+        // Pack R17-04 (R16-04): the whole-set scan is cached
+        // in-isolate via adminCached (bounded: 20 s TTL, cleared
+        // on writes by the fetch wrapper) — pre-R17 every overview
+        // view re-scanned and re-loaded the whole student set.
+        const acadOv = await adminCached('acadoverview', async function () {
+          const nowMsO = Date.now();
+          const listedA = await listAllKeysC(env, 'academy:', 1000); // W-TRUTH D-22: completeness-aware
+          const keysO = listedA.keys;
+          const countsO = { total: 0, active: 0, blocked: 0, expired: 0, expiring14: 0 };
+          const expiringO = [];
+          for (const k of keysO) {
+            const recO = await academyLoadProfile(env, k.name);
+            if (!recO) continue;
+            countsO.total++;
+            const stO = effectiveStatus(recO, nowMsO);
+            countsO[stO]++;
+            if (stO === 'active' && Date.parse(recO.expiresAt) - nowMsO <= 14 * 86400000) {
+              countsO.expiring14++;
+              expiringO.push({ email: recO.email, product: recO.product, expiresAt: recO.expiresAt, daysLeft: Math.ceil((Date.parse(recO.expiresAt) - nowMsO) / 86400000) });
+            }
           }
-        }
-        expiring.sort(function (a, b) { return String(a.expiresAt).localeCompare(String(b.expiresAt)); });
+          expiringO.sort(function (a, b) { return String(a.expiresAt).localeCompare(String(b.expiresAt)); });
+          return { counts: countsO, expiring: expiringO, scannedKeys: keysO.length, truncated: !listedA.complete };
+        });
+        const counts = acadOv.counts;
+        const expiring = acadOv.expiring;
         const recentActions = (await academyAuditScan(env, function (v) { return String(v.action || '').indexOf('academy.') === 0; }, undefined, 10, 60)).slice(0, 10);
         // W-TRUTH D-22/D-23/D-24: truncated flag when the 1000-key cap
         // bites, the validated-profile count named for what it is, and
         // the source store that produced the count.
-        return json({ ok: true, counts: counts, studentsValidated: counts.total, scannedKeys: keys.length, truncated: !listedA.complete, sourceStore: acadD1(env) ? 'd1' : 'kv', expiring: expiring, recentActions: recentActions }, 200, origin);
+        return json({ ok: true, counts: counts, studentsValidated: counts.total, scannedKeys: acadOv.scannedKeys, truncated: acadOv.truncated, sourceStore: acadD1(env) ? 'd1' : 'kv', expiring: expiring, recentActions: recentActions }, 200, origin);
       }
       if (path === '/api/admin/academy/students' && request.method === 'GET') {
         const nowMs = Date.now();
@@ -35324,25 +35351,36 @@ async function handleRequest(request, env, ctx) {
         // scan posture, fine at Academy scale) and the PAGE is cut
         // from the filtered set; `cursor` is the opaque offset token
         // this route issues (nextCursor), not a raw KV cursor.
-        const listedS = await listAllKeysC(env, 'academy:', 1000); const allKeys = listedS.keys; // W-TRUTH D-22
-        const matched = [];
-        for (const k of allKeys) {
-          const rec = await academyLoadProfile(env, k.name);
-          if (!rec) continue;
-          if (statusF !== 'all' && effectiveStatus(rec, nowMs) !== statusF) continue;
-          if (q) {
-            const stored = String(rec.email || '').toLowerCase();
-            const keyed = k.name.slice('academy:'.length);
-            if (stored.indexOf(q) === -1 && keyed.indexOf(q) === -1) continue;
+        // Pack R17-04 (R16-04): the filtered profile set rides
+        // adminCached keyed by (status, q) — pre-R17 EVERY page
+        // re-scanned and re-loaded the whole student set (264 D1
+        // statements for one 50-student page of 60; page 2 re-paid
+        // 104 for 10 students). Now the scan is paid once per
+        // cache window and a page's cost is its own summaries.
+        const acadListSnap = await adminCached('acadstudents:' + statusF + ':' + q, async function () {
+          const nowMsL = Date.now();
+          const listedL = await listAllKeysC(env, 'academy:', 1000); // W-TRUTH D-22
+          const matchedL = [];
+          for (const k of listedL.keys) {
+            const recL = await academyLoadProfile(env, k.name);
+            if (!recL) continue;
+            if (statusF !== 'all' && effectiveStatus(recL, nowMsL) !== statusF) continue;
+            if (q) {
+              const storedL = String(recL.email || '').toLowerCase();
+              const keyedL = k.name.slice('academy:'.length);
+              if (storedL.indexOf(q) === -1 && keyedL.indexOf(q) === -1) continue;
+            }
+            matchedL.push(recL);
           }
-          matched.push(rec);
-        }
+          return { matched: matchedL, truncated: !listedL.complete };
+        });
+        const matched = acadListSnap.matched;
         let off = parseInt(qp.get('cursor') || '0', 10);
         if (!isFinite(off) || off < 0 || off > matched.length) off = 0;
         const slice = matched.slice(off, off + limit);
         const students = [];
         for (const rec of slice) students.push(await academySummary(env, rec, nowMs));
-        return json({ ok: true, students: students, totalMatched: matched.length, truncated: !listedS.complete, sourceStore: acadD1(env) ? 'd1' : 'kv', nextCursor: off + limit < matched.length ? String(off + limit) : null }, 200, origin); // W-TRUTH D-22/D-24
+        return json({ ok: true, students: students, totalMatched: matched.length, truncated: acadListSnap.truncated, sourceStore: acadD1(env) ? 'd1' : 'kv', nextCursor: off + limit < matched.length ? String(off + limit) : null }, 200, origin); // W-TRUTH D-22/D-24
       }
       // ---- admin: Academy student purge proxy (Pack StudentPurge,
       // 2026-11-11) — AGENT-ONLY. Admission is scopedAuthed() ONLY,
@@ -35913,7 +35951,14 @@ async function handleRequest(request, env, ctx) {
             // the owner invite-link route mints. Once a password is
             // set, invites stay link-free. (cfg:mail unprovisioned →
             // the 503 above fires first; behaviour unchanged.)
-            const invSetLink = rec.pw ? '' : ACAD_PORTAL_BASE + '#setpw=' + (await acadMintSetPwToken(env, ne)).token;
+            // Pack R17-03 (R16-02): snapshot the prior live token
+            // records BEFORE the mint below retires them — on a
+            // deduped verdict they are restored (see the invMid
+            // null branch), so minting never strands the student.
+            const invPriorToks = [];
+            if (!rec.pw) { try { for (const invK of await listAllKeys(env, 'acsetpw:', 1000)) { const invR = await acadRawGet(env, invK.name, { type: 'json' }).catch(() => null); if (invR && normEmail(invR.email || '') === ne) invPriorToks.push({ key: invK.name, exp: Number(invR.exp) || 0 }); } } catch (e) {} }
+            const invMinted = rec.pw ? null : await acadMintSetPwToken(env, ne);
+            const invSetLink = rec.pw ? '' : ACAD_PORTAL_BASE + '#setpw=' + invMinted.token;
             const invPostLic = await prPostLicense(env); // Pack PNA-Fix: sign-off follows the licensure flag
             const invBody = [
               'Hi ' + invName + ',',
@@ -35933,7 +35978,18 @@ async function handleRequest(request, env, ctx) {
             // queueMail dedupes per student per day (invMid null) and
             // drops banned recipients silently (also null) — either
             // way there is nothing new to release today.
-            if (!invMid) return json({ ok: true, queued: false, deduped: true }, 200, origin);
+            if (!invMid) {
+              // Pack R17-03 (R16-02): deduped (or banned) — nothing
+              // was queued and nothing will be sent carrying the
+              // replacement token, so the replacement is deleted
+              // and the prior live token(s) are restored with
+              // their original expiries: the link in the email
+              // already delivered today works again. Best-effort
+              // restore (store faults degrade to the pre-R17
+              // posture for that token, never to a false answer).
+              if (invMinted) { try { await acadRawDelete(env, 'acsetpw:' + await sha256hex(invMinted.token)); } catch (e) {} for (const invP of invPriorToks) { if (invP.exp > Date.now()) { try { await acadRawPut(env, invP.key, JSON.stringify({ email: ne, exp: invP.exp }), Math.max(1, Math.ceil((invP.exp - Date.now()) / 1000))); } catch (e) {} } } }
+              return json({ ok: true, queued: false, deduped: true }, 200, origin);
+            }
             const invRel = await mailReleaseSend(env, invMid, ip);
             if (invRel.status === 200 && invRel.body && invRel.body.sent) {
               await academyAudit(env, 'academy.resend_invite', ne, ip, { providerId: invRel.body.providerId || null });
