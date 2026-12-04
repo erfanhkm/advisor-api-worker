@@ -16422,8 +16422,38 @@ async function academyContentUpdatedAt(env) {
 const SEED_PUT_BUDGET = 400;
 function seedRunIdOf(d) { const r = (d && typeof d.runId === 'string') ? d.runId : ''; return /^[A-Za-z0-9._-]{1,64}$/.test(r) ? r : ''; }
 async function seedRunUsed(env, runId) { if (!runId) return 0; try { const c = await acadRawGet(env, 'seedrun:' + runId, { type: 'json' }); return (c && typeof c.puts === 'number' && isFinite(c.puts) && c.puts > 0) ? Math.floor(c.puts) : 0; } catch (e) { return 0; } }
-async function seedRunGuard(env, runId, projected) { const used = await seedRunUsed(env, runId); return (used + projected > SEED_PUT_BUDGET) ? { ok: false, used: used } : { ok: true, used: used }; }
-async function seedRunCommit(env, runId, used, puts) { if (!runId) return; try { await acadRawPut(env, 'seedrun:' + runId, JSON.stringify({ puts: used + puts, updatedAt: new Date().toISOString() }), 7 * 86400); } catch (e) {} }
+// Pack R8-06 (R7-06): the budget is no longer opt-in. seedRunKeyOf
+// returns the caller's valid runId, or — for an absent/invalid one —
+// a DEFAULT budgeted run key, per Vancouver day: every runId-less
+// seed call shares 'auto-<YYYYMMDD>' and is budgeted together
+// against SEED_PUT_BUDGET, instead of the pre-R8 behaviour where
+// seedRunGuard('') always passed and seedRunCommit('') was a no-op.
+function seedRunKeyOf(d) { const r = seedRunIdOf(d); return r || ('auto-' + todayVancouver().replace(/-/g, '')); }
+const seedReserveMemo = new Map(); // Pack R8-06: runId|usedBefore -> projected, so seedRunCommit can settle a D1 reservation by delta instead of an absolute set (an absolute set racing another run's reservation could rewind the counter)
+async function seedRunGuard(env, runId, projected) {
+  if (!runId) runId = seedRunKeyOf(null);
+  const db = acadD1(env);
+  if (db) {
+    // Pack R8-06 (R7-06): RESERVE-FIRST accounting — one atomic
+    // INSERT ... ON CONFLICT puts = puts + excluded.puts RETURNING
+    // statement adds the projection and returns the true running
+    // total, so concurrent calls under one runId are admitted
+    // against the real total (pre-R8: check-then-commit on a stale
+    // read — both passed, both committed the same total, and the
+    // run under-counted). A refused call's reservation STAYS in the
+    // counter (fail-closed: the run is over budget either way).
+    // seedRunCommit settles an admitted reservation by delta to
+    // the actual puts. A store error throws — fail closed, loud.
+    const row = await db.prepare('INSERT INTO seed_runs (run_id, puts, updated_at, expires_at) VALUES (?,?,?,?) ON CONFLICT (run_id) DO UPDATE SET puts = puts + excluded.puts, updated_at = excluded.updated_at, expires_at = excluded.expires_at RETURNING puts')
+      .bind(runId, projected, new Date().toISOString(), Date.now() + 7 * 86400 * 1000).first();
+    if (!row || !isFinite(Number(row.puts))) throw new Error('seed_budget_store_unavailable');
+    const total = Number(row.puts);
+    if (total <= SEED_PUT_BUDGET) seedReserveMemo.set(runId + '|' + (total - projected), projected);
+    return (total > SEED_PUT_BUDGET) ? { ok: false, used: total - projected, reserved: true } : { ok: true, used: total - projected, reserved: true };
+  }
+  const used = await seedRunUsed(env, runId); return (used + projected > SEED_PUT_BUDGET) ? { ok: false, used: used } : { ok: true, used: used }; // KV mode: check-then-commit (no atomic increment in KV — standing documented shape), now always under a run key
+}
+async function seedRunCommit(env, runId, used, puts) { if (!runId) runId = seedRunKeyOf(null); const memoKey = runId + '|' + used; const reserved = seedReserveMemo.get(memoKey); if (reserved !== undefined) { seedReserveMemo.delete(memoKey); const delta = puts - reserved; if (delta === 0) return; const dbC = acadD1(env); if (dbC) { await dbC.prepare('UPDATE seed_runs SET puts = MAX(0, puts + ?), updated_at = ? WHERE run_id = ?').bind(delta, new Date().toISOString(), runId).run(); return; } } await acadRawPut(env, 'seedrun:' + runId, JSON.stringify({ puts: used + puts, updatedAt: new Date().toISOString() }), 7 * 86400); } // Pack R8-06 (R7-06): LOUD commit — the pre-R8 catch (e) {} swallowed the accounting put's failure, making it indistinguishable from success; a failed commit now throws and the caller's response is the dispatch-level error, never a clean 200 with silently lost accounting. D1 reservations settle by DELTA (a partial batch commits fewer puts than it reserved; the common exact case writes nothing at all); the absolute-set fallback remains for KV mode and for a commit whose guard ran in another isolate.
 function scopeIsAcademyPath(path) { return path === '/api/academy' || path.indexOf('/api/academy/') === 0 || path === '/api/admin/academy' || path.indexOf('/api/admin/academy/') === 0 || path === '/api/health'; }
 function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/track') return true; /* PORTAL-ANALYTICS: each deployment counts its OWN traffic into its OWN KV */ if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/site/diag-lead') return sc === 'site'; /* Pack R7-A1: site-side receiver only */ if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
 /* Bridge positive cache (per isolate, 60 s): a validated admin token
@@ -18910,6 +18940,56 @@ async function r3SyncCommit(env, key, computeMerged, absorbs, stored0) {
    unconditional put: the client's next full-state sync heals its own
    lesson, while a clobbering put could erase a concurrent sync's
    contribution permanently (the exact P3 loss). */
+/* Pack R8-04 (R7-04): per-answer atomic record for quiz/answer.
+   Pre-R8 both answer branches read the whole attempt doc, mutated
+   att.answers[qid] and wrote the whole doc back (acadRawPut) — two
+   concurrent answers to DIFFERENT questions last-write-won and one
+   graded answer was silently erased. This helper records ONE
+   answer: in D1 mode a single json_set UPDATE merges only this
+   qid's path, conditional on the qid being unrecorded, so different
+   questions never interact and the same question admits exactly one
+   recorder (changes === 1). The generic path (KV mode, no CAS) is a
+   bounded read-merge-put loop with a post-write verify read — the
+   r3 protocol's shape at attempt scale. Returns {recorded, att}:
+   recorded=false means the qid was already recorded (by a concurrent
+   winner or an earlier call) and att carries the stored answer. */
+async function acadQuizRecordAnswer(env, akey, att0, qid, chosen) {
+  const db = acadD1(env);
+  const p = acadParseKey(akey);
+  if (db && p && p.fam === 'quiz' && /^[A-Za-z0-9._-]+$/.test(qid)) {
+    const pathA = '$.answers."' + qid + '"';
+    const pathT = '$.answerAt."' + qid + '"';
+    const nowA = Date.now();
+    const r = await db.prepare('UPDATE quiz_sessions SET doc_json = json_set(json_set(doc_json, \'' + pathA + '\', ?), \'' + pathT + '\', ?), expires_at = ? WHERE email = ? AND attempt_id = ? AND json_extract(doc_json, \'' + pathA + '\') IS NULL')
+      .bind(chosen, nowA, acadD1Exp(86400), p.email, p.attempt).run(); // values bound PLAIN (chosen as a JSON string, nowA as a JSON number): a JSON.stringify'd string bound into json_set is stored verbatim WITH its quotes (proven against node:sqlite in the R8 harness round)
+    if (r && r.meta && r.meta.changes === 1) {
+      const freshW = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+      if (freshW && freshW.answers && freshW.answers[qid] === chosen) return { recorded: true, att: freshW };
+      return { recorded: true, att: Object.assign({}, att0, { answers: Object.assign({}, att0.answers || {}, { [qid]: chosen }), answerAt: Object.assign({}, att0.answerAt || {}, { [qid]: nowA }) }) };
+    }
+    const freshL = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+    if (freshL && freshL.answers && freshL.answers[qid] !== undefined) return { recorded: false, att: freshL };
+    if (!freshL) return { recorded: false, att: att0, missing: true };
+    // Row exists but the conditional update did not land (store
+    // shape changed under us): fall through to the generic loop.
+  }
+  let cur = att0;
+  for (let round = 0; round < 8; round++) {
+    if (cur && cur.answers && cur.answers[qid] !== undefined) return { recorded: false, att: cur };
+    const nowB = Date.now();
+    const next = Object.assign({}, cur, { answers: Object.assign({}, (cur && cur.answers) || {}, { [qid]: chosen }), answerAt: Object.assign({}, (cur && cur.answerAt) || {}, { [qid]: nowB }) });
+    await acadRawPut(env, akey, JSON.stringify(next), 86400);
+    const verify = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+    if (verify && verify.answers && verify.answers[qid] === chosen) {
+      let complete = true;
+      for (const k of Object.keys(next.answers)) if (verify.answers[k] !== next.answers[k]) { complete = false; break; }
+      if (complete) return { recorded: true, att: verify };
+    }
+    cur = verify || next;
+    await r3Sleep(25 + round * 25);
+  }
+  return { recorded: true, att: cur };
+}
 async function r3ProgSyncCommit(env, key, computeMerged, absorbs, stored0) {
   if (!acadD1(env)) return r3SyncCommit(env, key, computeMerged, absorbs, stored0);
   let baseStr = await acadKvGet(env, key).catch(function () { return null; });
@@ -19185,7 +19265,8 @@ async function acadReadinessCompute(env, ne) {
   const lessons = prog && prog.lessons ? Object.values(prog.lessons) : [];
   const mastery = lessons.length ? Math.round(lessons.reduce(function (s, l) { return s + ((l && l.mastery) || 0); }, 0) / lessons.length) : 0;
   const mockScores = [];
-  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':', 200).catch(() => [])) { // Pack R7-C2 sweep: readiness computation fails soft (mock component reads as no-mocks) instead of throwing into finish/review completions
+  let mocksKnown = true; // Pack R8-02 (R8 sweep R8-02): set false iff the attempt LIST failed — "no mocks" and "mocks unknown" must not be conflated by the persisting consumer below
+  for (const ak of await listAllKeys(env, 'acattempt:' + ne + ':', 200).catch(() => { mocksKnown = false; return []; })) { // Pack R7-C2 sweep: readiness computation fails soft (mock component reads as no-mocks) instead of throwing into finish/review completions — Pack R8-02: the failure is now RECORDED in mocksKnown, not silently baked into a persisted snapshot
     if (ak.name.slice(('acattempt:' + ne + ':').length).indexOf('mock-') !== 0) continue;
     const rec = await acadKvGet(env, ak.name, { type: 'json' }).catch(() => null);
     if (rec && Array.isArray(rec.history)) for (const h of rec.history) if (h && typeof h.score === 'number') mockScores.push({ at: h.at || 0, score: h.score });
@@ -19196,7 +19277,7 @@ async function acadReadinessCompute(env, ne) {
   const mk = await tutorLoadMistakes(env, ne);
   const review = mk.totalEver > 0 ? Math.round((mk.resolvedEver / mk.totalEver) * 100) : mastery;
   const score = Math.round(0.5 * mastery + 0.3 * mocks + 0.2 * review);
-  return { score: score, components: { mastery: mastery, mocks: mocks, review: review, hasMocks: mockScores.length > 0, lessonsAttempted: lessons.length } };
+  return { score: score, mocksKnown: mocksKnown, components: { mastery: mastery, mocks: mocks, review: review, hasMocks: mockScores.length > 0, lessonsAttempted: lessons.length } }; // Pack R8-02: mocksKnown rides the result (additive — no existing field changes shape)
 }
 /* ---- Pack R8-SW03 (2026-12-01): atomic readiness-snapshot append,
    D1 leg. Mirrors the acadFeedbackDownAppend pattern (R6-B): the
@@ -19244,6 +19325,17 @@ async function acadStoreSnapshotAppend(env, ne, snap, components, updatedAt) {
 // means three real assessments, never three page views.
 async function acadSnapshotAppend(env, ne) {
   const cur = await acadReadinessCompute(env, ne);
+  // Pack R8-02 (R8 sweep R8-02): a snapshot computed from a FAILED
+  // attempt list is NOT persisted. Post-R7 the fail-soft compute
+  // fed this persisting consumer, so a transient list error wrote
+  // a durable snapshot with the mock component zeroed (up to the
+  // full 0.3 weight; three in a row could flip the sustained-≥78
+  // gate). Skipping the write mirrors the pre-R7 outcome (a list
+  // error meant no snapshot); returning null is the shape every
+  // caller already handles — the assessment counts, the response
+  // carries readiness:null, and the next healthy snapshot
+  // recomputes from the same records.
+  if (cur.mocksKnown === false) return null;
   const key = 'acready:' + ne;
   const entry = { score: cur.score, at: Date.now() };
   const updatedAt = new Date().toISOString();
@@ -19336,6 +19428,22 @@ async function acadPurgeStudentData(env, ne) {
     const rec = await acadRawGet(env, k.name, { type: 'json' }).catch(() => null);
     if (rec && normEmail(rec.email || '') === ne) { await acadRawDelete(env, k.name); keys.push(k.name); }
   }
+  // Pack R8-01 (R8 sweep R8-01): the purge now clears the two
+  // record families the R7 reset cascade clears but this cascade
+  // never did — acquiz: attempt sessions (the student's recorded
+  // answers) and acfinish: result records (the full per-question
+  // result) — in BOTH stores: the listings ride the merged
+  // listAllKeys (acfinish: merges D1 finish_records names with the
+  // legacy KV names) and the deletes ride acadRawDelete (the R7-B1
+  // dual delete for acfinish:). Fail-soft per family, the
+  // academyClearEngineKeys acattempt: posture: a list error cannot
+  // abort the purge halfway, and records it could not list are
+  // reported by their absence from the returned key list. Both
+  // families carry 24 h TTLs, so this closes a <=24 h retention
+  // asymmetry — a re-enrolment inside the window could otherwise
+  // replay its own pre-purge finish result verbatim.
+  for (const qk of await listAllKeys(env, 'acquiz:' + ne + ':').catch(() => [])) { await acadRawDelete(env, qk.name); keys.push(qk.name); }
+  for (const fk of await listAllKeys(env, 'acfinish:' + ne + ':').catch(() => [])) { await acadRawDelete(env, fk.name); keys.push(fk.name); }
   const revoked = await acadRevokeSessions(env, ne, null);
   return { keys: keys, sessionsRevoked: revoked };
 }
@@ -26414,7 +26522,7 @@ async function handleRequest(request, env, ctx) {
       if (!bsec || !timingSafeEqual(bsec, String(icfgB.secret))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
       let bd = null;
       try { bd = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
-      const bkRunId = seedRunIdOf(bd);
+      const bkRunId = seedRunKeyOf(bd);
       if (Array.isArray(bd.items)) {
         // Pack KvWriteDiscipline (2026-11-12): batch seeding —
         // up to 500 booklets in ONE invocation. Every item is
@@ -26540,7 +26648,7 @@ async function handleRequest(request, env, ctx) {
         // summary audit + content stamp); the projection is
         // checked against the run budget BEFORE the first write
         // and a refused call writes nothing.
-        const tsRunId = seedRunIdOf(d);
+        const tsRunId = seedRunKeyOf(d);
         const tsGuard = await seedRunGuard(env, tsRunId, 3);
         if (!tsGuard.ok) return json({ ok: false, error: 'seed_budget', budget: SEED_PUT_BUDGET, projected: 3, runUsed: tsGuard.used, runId: tsRunId }, 429, origin);
         // Pack Tutor2 parts: corpus v2 (concept chunks + glossary)
@@ -29204,6 +29312,7 @@ async function handleRequest(request, env, ctx) {
       }
       const vm = path.match(/^\/api\/academy\/video\/([a-z0-9]+(?:-[a-z0-9]+)*)\/(en|fa|hi|zh|es)\/(.+)$/);
       if (vm && request.method === 'GET') {
+        if (limited('acadvidsrv:' + ip, 3000, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin); // Pack R8-01 (R7-01): the serve route was the one un-rate-limited media surface — freely mintable public sample tokens made segment/playlist reads an unthrottled R2 Class-B amplifier (the owner's no-charge meter). 3,000/h/IP ≈ several full lessons/hour (legit playback ≈100 segments/lesson), far below script volume; checked BEFORE any store read so a refused request costs zero Class-B ops. Token gate, media headers and the no-download posture are unchanged.
         const cfgV2 = await academyVideoCfg(env);
         if (!cfgV2 || !cfgV2.tokenSecret) return json({ ok: false, error: 'not_configured' }, 503, origin);
         const vclaims = await academyVideoVerifyToken(String(cfgV2.tokenSecret), url.searchParams.get('t') || '', Date.now());
@@ -29426,13 +29535,37 @@ async function handleRequest(request, env, ctx) {
         turns.push({ role: 'user', text: message });
         let usedS = usedStudent, usedG = usedGlobal;
         const budgetLeft = function () { return usedS < caps.perStudent && usedG < caps.global; };
-        // Pack TutorCredits (2026-11-11): spendUnit ALSO records
-        // which provider served the successful call under
-        // tutor:usage:<day>:prov:<kind> — observability only; the
-        // budget semantics (success-only, same student/global
-        // counters, same caps) are unchanged.
-        const spendUnit = async function (kind) { usedS = await tutorUsageBump(env, 'tutor:usage:' + day + ':' + ne); usedG = await tutorUsageBump(env, 'tutor:usage:' + day + ':_global'); if (kind) { try { await tutorUsageBump(env, 'tutor:usage:' + day + ':prov:' + kind); } catch (e) {} } };
+        // Pack R8-03 (R7-03): RESERVE-FIRST budget. Pre-R8 the caps
+        // were check-then-spend: the pre-flight counts were read
+        // once and units were spent after each successful provider
+        // call, so concurrent turns all passed the same under-cap
+        // read and overshot the per-student/global budgets.
+        // reserveUnit() atomically bumps BOTH counters BEFORE a
+        // provider call (acadCounterBump in D1 mode) and the
+        // RETURNED counts are the admission ticket: the call runs
+        // only when both returned counts are within caps, so
+        // provider calls per day are hard-bounded by the caps.
+        // Semantics: SPEND-ON-ATTEMPT — a reserved unit is not
+        // refunded when its provider call fails (a refund is a
+        // second write and re-opens the race window). A bump that
+        // returns 0 is the store-error shape: the reservation fails
+        // closed and no provider call is made. In KV mode the bump
+        // keeps its documented RMW acceptance (no CAS in KV).
+        // Pack TutorCredits (2026-11-11) observability is kept as
+        // noteProvider(): the prov:<kind> counter only, bumped
+        // after a successful call; it is not a budget counter.
+        const reserveUnit = async function () { const nS = await tutorUsageBump(env, 'tutor:usage:' + day + ':' + ne); const nG = await tutorUsageBump(env, 'tutor:usage:' + day + ':_global'); if (!nS || !nG) return false; usedS = nS; usedG = nG; return usedS <= caps.perStudent && usedG <= caps.global; };
+        const noteProvider = async function (kind) { if (kind) { try { await tutorUsageBump(env, 'tutor:usage:' + day + ':prov:' + kind); } catch (e) {} } };
         let out = null;
+        // Pack R8-03 (R7-03): the DRAFT unit is reserved BEFORE the
+        // first provider call of the turn; admission is the returned
+        // counter vs the caps, not the stale pre-flight read. This
+        // one reservation also covers the reduced-prompt degradation
+        // retry below (the same draft step). Refusal shapes mirror
+        // the pre-flight cap refusals; a reservation that failed on
+        // a store-error shape (neither cap exceeded) answers the
+        // honest 503 budget_store_unavailable.
+        if (!(await reserveUnit())) { if (usedS > caps.perStudent) return json({ ok: false, error: 'daily_cap', remainingToday: 0 }, 429, origin); if (usedG > caps.global) return json({ ok: false, error: 'global_cap', remainingToday: Math.max(0, caps.perStudent - usedStudent) }, 429, origin); return json({ ok: false, error: 'budget_store_unavailable' }, 503, origin); }
         try { out = await tutorCallChain(env, cfg, turns, attachment); } catch (e) { out = null; }
         if (!out && !attachment && ret.strong.length > 2) {
           // Pack TutorQ2Error: ONE degradation retry before the
@@ -29454,7 +29587,7 @@ async function handleRequest(request, env, ctx) {
           if (out) ret.strong = reducedStrong;
         }
         if (!out) return json({ ok: false, error: 'provider_unavailable' }, 502, origin);
-        await spendUnit(out.kind);
+        await noteProvider(out.kind); // Pack R8-03: the draft unit was already reserved (spend-on-attempt) — this only attributes the provider kind
         // Pack Line1FixA (F6): deterministic draft-language guard.
         // If the draft's script does not match the student's
         // current-message language, regenerate ONCE with a strict
@@ -29462,11 +29595,11 @@ async function handleRequest(request, env, ctx) {
         // blanked, so the localized static fallback below serves
         // instead of a wrong-language answer (and the verification
         // pass is skipped for it, exactly like an empty draft).
-        if (tutorDetectLang(out.text) !== lang && budgetLeft()) {
+        if (tutorDetectLang(out.text) !== lang && budgetLeft() && (await reserveUnit())) { // Pack R8-03: the strict-language regen reserves its unit BEFORE its provider call; a denied reservation skips the regen (the draft stands)
           const strictLangTurns = [{ role: 'system', text: sysText + '\n\nSTRICT LANGUAGE RULE: your previous draft was written in the wrong language. The student\'s current message is in ' + (lang === 'fa' ? 'Persian (Farsi)' : 'English') + '. Write the ENTIRE answer in ' + (lang === 'fa' ? 'Persian (Farsi)' : 'English') + ' (exam terms stay in English).' }].concat(turns.slice(1));
           let outLang = null;
           try { outLang = await tutorCallChain(env, cfg, strictLangTurns, attachment); } catch (e) { outLang = null; }
-          if (outLang) { await spendUnit(outLang.kind); out = outLang; }
+          if (outLang) { await noteProvider(outLang.kind); out = outLang; } // Pack R8-03: unit reserved above (spend-on-attempt)
         }
         const langOkDraft = tutorDetectLang(out.text) === lang;
         let stripped = tutorStripMisconception(out.text);
@@ -29489,30 +29622,31 @@ async function handleRequest(request, env, ctx) {
         let trimmedSupported = null; // Build A2 (Scan L1-L3): the trim branch's surviving claims, hoisted so the citation step below can prune to them
         if (emptyDraft) { verifyOutcome = 'inconclusive'; await tutorVerifyLog(env, 'inconclusive'); }
         else if (!budgetLeft()) { verifyOutcome = 'skipped_budget'; await tutorVerifyLog(env, 'skipped_budget'); }
+        else if (!(await reserveUnit())) { verifyOutcome = 'skipped_budget'; await tutorVerifyLog(env, 'skipped_budget'); } // Pack R8-03: the verify call reserves BEFORE it runs; a denied reservation is the skipped_budget outcome, exactly as a spent budget was pre-R8
         else {
           const v1res = await tutorVerifyDraft(env, cfg, lang, ret.strong, ret.nearest, reply, out.kind, attachment);
           if (!v1res.called) { verifyOutcome = 'inconclusive'; await tutorVerifyLog(env, 'inconclusive'); }
           else {
-            await spendUnit(v1res.kind);
+            await noteProvider(v1res.kind); // Pack R8-03: unit reserved above (spend-on-attempt)
             if (v1res.status === 'clean') { verifyOutcome = 'clean'; await tutorVerifyLog(env, 'clean'); }
             else if (v1res.status === 'inconclusive') { verifyOutcome = 'inconclusive'; await tutorVerifyLog(env, 'inconclusive'); }
             else {
               let trimmedFrom = v1res;
               let regenOk = false;
-              if (budgetLeft()) {
+              if (budgetLeft() && (await reserveUnit())) { // Pack R8-03: the strict regen reserves BEFORE its provider call; a denied reservation falls to the trim path below
                 const strictTurns = [{ role: 'system', text: sysText + '\n\nSTRICT REWRITE: your previous draft contained claims the excerpts do not support (' + v1res.unsupported.slice(0, 3).join(' | ') + '). Rewrite the answer using ONLY claims the excerpts support; drop everything else.' }].concat(turns.slice(1));
                 let out2 = null;
                 try { out2 = await tutorCallChain(env, cfg, strictTurns, attachment); } catch (e) { out2 = null; }
                 if (out2) {
-                  await spendUnit(out2.kind);
+                  await noteProvider(out2.kind); // Pack R8-03: unit reserved above (spend-on-attempt)
                   const s2 = tutorStripMisconception(out2.text);
                   const reply2 = s2.text || ''; // SCAN fix: an empty regeneration (concept line only) is never shipped raw either
                   let accepted = !!s2.text;
                   let rechecked = false;
-                  if (accepted && budgetLeft()) {
+                  if (accepted && budgetLeft() && (await reserveUnit())) { // Pack R8-03: the re-verify reserves BEFORE its provider call; a denied reservation leaves rechecked=false, so the rewrite is not shipped unchecked (the standing SCAN rule)
                     const v2res = await tutorVerifyDraft(env, cfg, lang, ret.strong, ret.nearest, reply2, out2.kind, attachment);
                     if (v2res.called) {
-                      await spendUnit(v2res.kind);
+                      await noteProvider(v2res.kind); // Pack R8-03: unit reserved above (spend-on-attempt)
                       rechecked = true;
                       if (v2res.status === 'unsupported') { trimmedFrom = v2res; accepted = false; }
                       else if (v2res.status === 'inconclusive') accepted = false; // SCAN fix (2026-11-11): an inconclusive re-check must not wave through a rewrite of a draft the FIRST verdict already flagged
@@ -29858,6 +29992,49 @@ async function handleRequest(request, env, ctx) {
         const emptyReadinessShape = d.readiness !== undefined && d.readiness !== null && typeof d.readiness === 'object' && !Array.isArray(d.readiness) && (!Array.isArray(d.readiness.history) || d.readiness.history.length === 0);
         const legacyFullyEmpty = emptyAttemptsShape && emptyReadinessShape && d.progress !== undefined && d.progress !== null && typeof d.progress === 'object' && !Array.isArray(d.progress) && d.progress.lessons !== undefined && d.progress.lessons !== null && typeof d.progress.lessons === 'object' && !Array.isArray(d.progress.lessons) && Object.keys(d.progress.lessons).length === 0 && d.mistakes !== undefined && d.mistakes !== null && typeof d.mistakes === 'object' && !Array.isArray(d.mistakes) && Array.isArray(d.mistakes.items) && d.mistakes.items.length === 0 && (d.mistakes.totalEver === undefined || d.mistakes.totalEver === null ? 0 : d.mistakes.totalEver) === 0;
         const isResetSync = d.reset === true || legacyFullyEmpty;
+        // Pack R8-02 (R7-02 remainder): on a reset, the deletion
+        // cascade runs BEFORE the progress/mistakes overwrites
+        // below. A hard throw anywhere after this block leaves the
+        // old progress/mistakes fully intact (the reset simply has
+        // not happened and the client retries it whole), and with
+        // every acquiz:/acfinish: record already deleted, no stale
+        // Finish can resurrect pre-reset state. The cascade itself
+        // is the R7 fail-soft shape verbatim (per-step retry-once,
+        // failures collected into resetPartial, reported on the
+        // final 200 — the shipped client's contract is unchanged).
+        let resetPartial = false;
+        if (isResetSync) {
+          // Pack R7-02 (sweep R7): the cascade is fail-soft PER STEP.
+          // Pre-R7 any store throw mid-cascade (the R5/R6 cap classes)
+          // landed in the dispatch catch as a bare 500 with the reset
+          // HALF-applied — progress/mistakes already overwritten,
+          // survivors un-deleted — and a surviving acquiz:/acfinish:
+          // record could resurrect pre-reset state via a stale Finish.
+          // Now: every list and delete is individually guarded, the
+          // cascade always runs to completion, and any failure is
+          // reported honestly as resetPartial:true on the 200 (the
+          // client can retry the reset; the retry re-runs the
+          // overwrites + the whole cascade). NOTE the acfinish: leg
+          // rides the R7-B1 merged listing + dual delete, so finish
+          // records are cleared from BOTH stores (D1 + legacy KV).
+          // Pack R7-Delta Q3: every cascade step is retried ONCE
+          // before the partial marker is earned — all steps are
+          // idempotent deletes, so a transient store fault (the cap
+          // classes) no longer surfaces as a half-applied reset when
+          // a single retry would have completed it. Only a step that
+          // fails TWICE marks the reset partial.
+          const r7Del = async function (fn) { try { await fn(); } catch (e1) { try { await fn(); } catch (e2) { resetPartial = true; } } };
+          const r7List = async function (prefix) { try { return await listAllKeys(env, prefix); } catch (e1) { try { return await listAllKeys(env, prefix); } catch (e2) { resetPartial = true; return []; } } };
+          await r7Del(() => acadKvDelete(env, 'acready:' + g.ne));
+          // FIX ROUND (QC defect 5): NO 500 cap — listAllKeys with no
+          // cap paginates until each family is exhausted, however
+          // large it is.
+          for (const ak of await r7List('acattempt:' + g.ne + ':')) { await r7Del(() => acadKvDelete(env, ak.name)); }
+          await r7Del(() => acadKvDelete(env, 'tutor:thread:' + g.ne));
+          await r7Del(() => acadKvDelete(env, 'tutor:miscon:' + g.ne));
+          for (const qk of await r7List('acquiz:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, qk.name)); }
+          for (const fk of await r7List('acfinish:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, fk.name)); }
+        }
         if (d.progress !== undefined && d.progress !== null) {
           const prog = d.progress;
           // Pack R3-P1 (R3-C-05): lessons must be a PLAIN object (an
@@ -29943,39 +30120,12 @@ async function handleRequest(request, env, ctx) {
         // otherwise be finished afterwards and resurrect pre-reset
         // state) and any acfinish:* result record (R3-P1 §2's key,
         // same reasoning). Progress + mistakes were overwritten above.
-        let resetPartial = false;
-        if (isResetSync) {
-          // Pack R7-02 (sweep R7): the cascade is fail-soft PER STEP.
-          // Pre-R7 any store throw mid-cascade (the R5/R6 cap classes)
-          // landed in the dispatch catch as a bare 500 with the reset
-          // HALF-applied — progress/mistakes already overwritten,
-          // survivors un-deleted — and a surviving acquiz:/acfinish:
-          // record could resurrect pre-reset state via a stale Finish.
-          // Now: every list and delete is individually guarded, the
-          // cascade always runs to completion, and any failure is
-          // reported honestly as resetPartial:true on the 200 (the
-          // client can retry the reset; the retry re-runs the
-          // overwrites + the whole cascade). NOTE the acfinish: leg
-          // rides the R7-B1 merged listing + dual delete, so finish
-          // records are cleared from BOTH stores (D1 + legacy KV).
-          // Pack R7-Delta Q3: every cascade step is retried ONCE
-          // before the partial marker is earned — all steps are
-          // idempotent deletes, so a transient store fault (the cap
-          // classes) no longer surfaces as a half-applied reset when
-          // a single retry would have completed it. Only a step that
-          // fails TWICE marks the reset partial.
-          const r7Del = async function (fn) { try { await fn(); } catch (e1) { try { await fn(); } catch (e2) { resetPartial = true; } } };
-          const r7List = async function (prefix) { try { return await listAllKeys(env, prefix); } catch (e1) { try { return await listAllKeys(env, prefix); } catch (e2) { resetPartial = true; return []; } } };
-          await r7Del(() => acadKvDelete(env, 'acready:' + g.ne));
-          // FIX ROUND (QC defect 5): NO 500 cap — listAllKeys with no
-          // cap paginates until each family is exhausted, however
-          // large it is.
-          for (const ak of await r7List('acattempt:' + g.ne + ':')) { await r7Del(() => acadKvDelete(env, ak.name)); }
-          await r7Del(() => acadKvDelete(env, 'tutor:thread:' + g.ne));
-          await r7Del(() => acadKvDelete(env, 'tutor:miscon:' + g.ne));
-          for (const qk of await r7List('acquiz:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, qk.name)); }
-          for (const fk of await r7List('acfinish:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, fk.name)); }
-        }
+        // Pack R8-02 (R7-02 remainder): the deletion cascade that
+        // used to run HERE (after the progress/mistakes overwrites)
+        // now runs BEFORE them — see the cascade block directly
+        // after the isResetSync definition above. resetPartial is
+        // declared and computed there; this point only reports it.
+
         return json(resetPartial ? { ok: true, resetPartial: true } : { ok: true }, 200, origin);
       }
       if (path === '/api/academy/progress-snapshot' && request.method === 'POST') {
@@ -30229,7 +30379,7 @@ async function handleRequest(request, env, ctx) {
         const chosen = String(d.chosen || '').trim().toUpperCase();
         if (!/^[A-E]$/.test(chosen)) return json({ ok: false, error: 'validation' }, 400, origin);
         const akey = 'acquiz:' + g.ne + ':' + attemptId;
-        const att = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
+        let att = await acadRawGet(env, akey, { type: 'json' }).catch(() => null); // Pack R8-04: let, not const — the atomic-merge helper returns the post-record attempt doc and the branches below rebind att to it
         if (!att || !Array.isArray(att.servedIds)) return json({ ok: false, error: 'no_active_attempt' }, 409, origin);
         if (att.servedIds.indexOf(qid) === -1) return json({ ok: false, error: 'not_served' }, 400, origin);
         const qq = await tutorBankQuestion(env, att.lang || 'en', qid);
@@ -30244,12 +30394,12 @@ async function handleRequest(request, env, ctx) {
           // re-answer replays the recorded state and records
           // nothing twice, like the lesson path.
           if (att.deadlineAt && Date.now() > att.deadlineAt + 5 * 60000) return json({ ok: false, error: 'mock_time_expired' }, 409, origin);
-          const alreadyM = !!(att.answers && att.answers[qid] !== undefined);
-          if (!alreadyM) {
-            att.answers = att.answers || {}; att.answerAt = att.answerAt || {};
-            att.answers[qid] = chosen; att.answerAt[qid] = Date.now();
-            await acadRawPut(env, akey, JSON.stringify(att), 86400);
-          }
+          // Pack R8-04 (R7-04): record via the per-answer atomic
+          // merge — a concurrent answer to another question of this
+          // attempt can no longer erase (or be erased by) this one.
+          const recM = await acadQuizRecordAnswer(env, akey, att, qid, chosen);
+          const alreadyM = !recM.recorded;
+          att = recM.att;
           const answeredCountM = Object.keys(att.answers || {}).length;
           return json({ ok: true, qid: qid, mock: true, recorded: !alreadyM, answeredCount: answeredCountM, total: att.servedIds.length, allAnswered: answeredCountM === att.servedIds.length }, 200, origin);
         }
@@ -30257,11 +30407,16 @@ async function handleRequest(request, env, ctx) {
         if (att.answers && att.answers[qid] !== undefined) {
           grade = acadGradePayload(qq, att.answers[qid]); // re-answer: replay the recorded feedback, record nothing twice (engine parity)
         } else {
-          grade = acadGradePayload(qq, chosen);
-          att.answers = att.answers || {}; att.answerAt = att.answerAt || {};
-          att.answers[qid] = chosen; att.answerAt[qid] = Date.now();
-          if (!grade.correct) { const mk = await tutorLoadMistakes(env, g.ne); acadQuizMistakeWrite(mk, qq, chosen, Date.now()); await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mk)); }
-          await acadRawPut(env, akey, JSON.stringify(att), 86400);
+          // Pack R8-04 (R7-04): record FIRST via the per-answer
+          // atomic merge; only the recorder harvests the mistake
+          // (pre-R8 the harvest ran before the whole-doc put, so a
+          // race loser harvested a mistake for an answer the record
+          // never kept). A concurrent same-qid winner turns this
+          // call into a replay of the WINNER's recorded answer.
+          const recL = await acadQuizRecordAnswer(env, akey, att, qid, chosen);
+          att = recL.att;
+          grade = acadGradePayload(qq, att.answers[qid] !== undefined ? att.answers[qid] : chosen);
+          if (recL.recorded && !grade.correct) { const mk = await tutorLoadMistakes(env, g.ne); acadQuizMistakeWrite(mk, qq, att.answers[qid], Date.now()); await acadKvPut(env, 'acmistakes:' + g.ne, JSON.stringify(mk)); }
         }
         const answeredCount = Object.keys(att.answers || {}).length;
         return json({ ok: true, qid: qid, correct: grade.correct, answeredCount: answeredCount, total: att.servedIds.length, allAnswered: answeredCount === att.servedIds.length, feedback: Object.assign({ qid: qid, concept: qq.concept, trap: qq.trap || null, chosen: att.answers[qid] }, grade) }, 200, origin);
@@ -34860,7 +35015,7 @@ async function handleRequest(request, env, ctx) {
         // summary audit + content stamp); the projection is
         // checked against the run budget BEFORE the first write
         // and a refused call writes nothing.
-        const tsRunId = seedRunIdOf(d);
+        const tsRunId = seedRunKeyOf(d);
         const tsGuard = await seedRunGuard(env, tsRunId, 3);
         if (!tsGuard.ok) return json({ ok: false, error: 'seed_budget', budget: SEED_PUT_BUDGET, projected: 3, runUsed: tsGuard.used, runId: tsRunId }, 429, origin);
         // Pack Tutor2 parts: corpus v2 (concept chunks + glossary)
@@ -34951,7 +35106,7 @@ async function handleRequest(request, env, ctx) {
         // re-seeding overwrites with the same verified bytes.
         let d = null;
         try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
-        const bkRunId = seedRunIdOf(d);
+        const bkRunId = seedRunKeyOf(d);
         if (Array.isArray(d.items)) {
           // Pack KvWriteDiscipline (2026-11-12): batch seeding —
           // up to 500 booklets in ONE invocation. Every item is
