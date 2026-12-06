@@ -208,8 +208,23 @@ async function acadVidServeGate(env, ip) {
   const nowD = new Date();
   const day = nowD.toISOString().slice(0, 10);
   const hh = ('0' + nowD.getUTCHours()).slice(-2);
+  const vidKey = 'tutor:usage:' + day + ':prov:vid48:' + vidAggKey48(ip) + ':h' + hh;
   let n = 0;
-  try { n = await tutorUsageBump(env, 'tutor:usage:' + day + ':prov:vid48:' + vidAggKey48(ip) + ':h' + hh); } catch (e) { n = 0; }
+  try { n = await tutorUsageBump(env, vidKey); } catch (e) { n = 0; }
+  if (!(n > 0)) {
+    // Pack R22-07 (R21-07): a 0 here is tutorUsageBump's FAULT
+    // value as often as a real count — pre-R22 the gate read it
+    // as no usage and admitted every serve uncounted while the
+    // /48 counter stood AT its cap. Re-read the stored count via
+    // acadCounterGet: at/over cap -> refuse; unreadable (the
+    // read itself faults) -> refuse (fail closed); under cap ->
+    // admit (the faulted bump landed nothing, so the stored
+    // count is the true count).
+    let cur = null;
+    try { cur = await acadCounterGet(env, vidKey); } catch (e) { cur = null; }
+    if (cur === null || cur === undefined) return true;
+    return Number(cur) >= VID_AGG_HOURLY_CAP;
+  }
   return n > VID_AGG_HOURLY_CAP;
 }
 // ---- KV op reduction (free-tier write/list caps are the tight resource) ----
@@ -18359,14 +18374,39 @@ async function acadStripeClaim(env, claimKey, sessId) {
    A racer whose twin's claim stands never deletes it here. */
 async function acadStripeClaimRelease(env, claimKey, claim) {
   if (!claim) return;
+  // Pack R22-01 (R21-01): the release is retried BOUNDED (1 + 8)
+  // and its exhaustion SURFACES — pre-R22 a single faulted DELETE
+  // was swallowed, so on a cap day the claim stranded held while
+  // the enrol leg answered a retryable 503 from the same cap, and
+  // Stripe's retry met duplicate (200, retries stop): a paid
+  // enrolment was never reprocessed. On exhaustion a cap-shaped
+  // fault RETHROWS through the EXISTING acadStoreCapError
+  // classifier (500-class, Stripe retries) and any other fault
+  // throws acad_stripe_release_failed. Ownership shapes are
+  // unchanged: the D1 DELETE stays gated on the row's OWN
+  // claimed_at, and in KV posture the release stays token-gated
+  // and best-effort (the standing claim-verify class shape — no
+  // exactly-one claim is made for the KV leg; guarantees hold
+  // only in D1 posture).
   const db = acadD1(env);
   if (db) {
     const p = acadParseKey(claimKey);
     if (!p || p.fam !== 'stripe') return;
-    try { await db.prepare('DELETE FROM stripe_events WHERE event_id = ? AND claimed_at IS ?').bind(p.id, (claim.claimedAt === undefined ? null : claim.claimedAt)).run(); } catch (e) {}
-    return;
+    let relErr = null;
+    for (let rrR = 0; rrR < 9; rrR++) {
+      if (rrR) await wsafRmwPause(25 + (rrR - 1) * 25);
+      try { await db.prepare('DELETE FROM stripe_events WHERE event_id = ? AND claimed_at IS ?').bind(p.id, (claim.claimedAt === undefined ? null : claim.claimedAt)).run(); return; } catch (e) { relErr = e; }
+    }
+    if (acadStoreCapError(relErr)) throw relErr;
+    throw new Error('acad_stripe_release_failed');
   }
-  try { const cur = await acadKvGet(env, claimKey, { type: 'json' }); if (cur && claim.token && cur.token === claim.token) await acadKvDelete(env, claimKey); } catch (e) {}
+  let relErr = null;
+  for (let rrR = 0; rrR < 9; rrR++) {
+    if (rrR) await wsafRmwPause(25 + (rrR - 1) * 25);
+    try { const cur = await acadKvGet(env, claimKey, { type: 'json' }); if (!cur) return; if (!(claim.token && cur.token === claim.token)) return; await acadKvDelete(env, claimKey); return; } catch (e) { relErr = e; }
+  }
+  if (acadStoreCapError(relErr)) throw relErr;
+  throw new Error('acad_stripe_release_failed');
 }
 async function acadSetpwClaim(env, tkey) {
   const db = acadD1(env);
@@ -19754,10 +19794,25 @@ async function acadRevokeSessions(env, ne, exceptKey) {
   // than deleting the newest login. With no D1 handle the
   // scan below remains the standing KV-posture path
   // (best-effort class shape, unchanged).
+  // Pack R22-06 (R21-06): caller-side count accounting across
+  // retries — in D1 mode the LIVE count for this email is
+  // snapshotted BEFORE the first attempt; if a faulted attempt
+  // (null, its landed chunk deletions discarded with the null)
+  // preceded the successful retry, the reported count is raised
+  // to the snapshot diff so it covers EVERY chunk this
+  // revocation actually deleted (pre-R22: 50 reported of 150
+  // deleted, surfaced by the purge as sessionsRevoked). The
+  // retry's own count remains the floor. acadSessionDeleteForEmail
+  // and its probe span are byte-untouched (N2 unmoved — this is
+  // accounting, not the probe's result-set bound).
+  const rvDb = acadD1(env);
+  let rvPreCount = null;
+  if (rvDb) { try { const rc = await rvDb.prepare('SELECT COUNT(*) AS c FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).first(); if (rc && Number.isFinite(Number(rc.c))) rvPreCount = Number(rc.c); } catch (e) {} }
   let d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey);
   if (d1Removed === null && acadD1(env)) {
     for (let rvR = 0; rvR < 8 && d1Removed === null; rvR++) { await r3Sleep(25 + rvR * 25); d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey); }
     if (d1Removed === null) throw new Error('acad_revoke_d1_failed');
+    if (rvPreCount !== null && rvDb) { try { const pc = await rvDb.prepare('SELECT COUNT(*) AS c FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).first(); if (pc && Number.isFinite(Number(pc.c))) { const rvTot = rvPreCount - Number(pc.c); if (rvTot > d1Removed) d1Removed = rvTot; } } catch (e) {} }
   }
   if (d1Removed !== null) {
     removed += d1Removed;
@@ -19780,15 +19835,46 @@ async function acadRevokeSessions(env, ne, exceptKey) {
   // its TTL. No-op when the binding is absent.
   const sbucket = spillBucket(env);
   if (sbucket && typeof sbucket.delete === 'function') {
+    // Pack R22-05 (R21-05): spill faults SURFACE — pre-R22 the
+    // list fault died in the outer catch, the get fault in
+    // spillEach's skip and the delete fault in the per-object
+    // catch, so the revoke returned a clean D1-only count while
+    // the spilled session survived until its TTL. The sweep now
+    // runs spillEach (byte-untouched) over a shallow env copy
+    // whose bucket WRAPS the real one and records every get
+    // fault before the skip can hide it; list faults propagate
+    // to the catch below (recorded) and delete faults are
+    // recorded in the callback. A non-empty fault list throws
+    // after the sweep (a cap-shaped fault rethrows through the
+    // EXISTING acadStoreCapError classifier; otherwise
+    // acad_revoke_spill_failed with the fault count on the
+    // error), so a spilled session's survival is reported, never
+    // folded into a clean count. Healthy path unchanged.
+    const spillFaults = [];
+    const spillBucketWrap = {
+      list: function (o) { return sbucket.list(o); },
+      get: async function (k) { try { return await sbucket.get(k); } catch (e) { spillFaults.push({ op: 'get', key: k, error: e }); throw e; } },
+      put: function (k, v, o) { return sbucket.put(k, v, o); },
+      delete: function (k) { return sbucket.delete(k); }
+    };
+    if (typeof sbucket.head === 'function') spillBucketWrap.head = function (k) { return sbucket.head(k); };
+    const spillEnv = Object.assign({}, env, { ACADEMY_VIDEO: spillBucketWrap });
     try {
-      await spillEach(env, async function (objKey, ent) {
+      await spillEach(spillEnv, async function (objKey, ent) {
         if (typeof ent.key !== 'string' || ent.key.indexOf('stok:') !== 0) return;
         if (exceptKey && ent.key === exceptKey) return;
         let srec = null;
         try { srec = JSON.parse(ent.value); } catch (e) {}
-        if (srec && normEmail(srec.email || '') === ne) { try { await sbucket.delete(objKey); removed++; } catch (e) {} }
+        if (srec && normEmail(srec.email || '') === ne) { try { await sbucket.delete(objKey); removed++; } catch (e) { spillFaults.push({ op: 'delete', key: objKey, error: e }); } }
       });
-    } catch (e) {}
+    } catch (e) { spillFaults.push({ op: 'list', key: null, error: e }); }
+    if (spillFaults.length) {
+      for (const f of spillFaults) { if (f.error && acadStoreCapError(f.error)) { f.error.spillFaults = spillFaults.length; f.error.spillShortfall = spillFaults.length; throw f.error; } }
+      const spillErr = new Error('acad_revoke_spill_failed');
+      spillErr.spillFaults = spillFaults.length;
+      spillErr.spillShortfall = spillFaults.length;
+      throw spillErr;
+    }
   }
   return removed;
 }
@@ -19829,10 +19915,24 @@ async function acadRevokeSetPwTokens(env, ne) {
   // the mint path still rides it, unchanged.
   const db = acadD1(env);
   if (db) {
-    let lastErr = null;
+    // Pack R22-08 (R21-08): the DELETE is BOUND to the token set
+    // probed ONCE at this revocation's start — pre-R22 every
+    // retry re-ran the unbounded DELETE ... WHERE email = ?, so
+    // a token minted inside the bounded retry window was swept
+    // by the next retry (dead on arrival while the mint reported
+    // success). The probe's own faults ride the same bounded
+    // loop (probed stays null until a probe completes); an empty
+    // probed set is a completed revocation. Exhaustion surfaces
+    // exactly as R21-03 built it (cap class rethrown through the
+    // EXISTING classifier, otherwise acad_revoke_setpw_failed).
+    let lastErr = null, probed = null;
     for (let rpR = 0; rpR < 9; rpR++) {
       if (rpR) await wsafRmwPause(25 + (rpR - 1) * 25);
-      try { await db.prepare('DELETE FROM setpw_tokens WHERE email = ?').bind(ne).run(); return; } catch (e) { lastErr = e; }
+      try {
+        if (probed === null) { const pr = await db.prepare('SELECT token_hash FROM setpw_tokens WHERE email = ?').bind(ne).all(); probed = ((pr && pr.results) || []).map(function (r) { return r.token_hash; }); if (!probed.length) return; }
+        const ph = probed.map(function () { return '?'; }).join(',');
+        await db.prepare('DELETE FROM setpw_tokens WHERE email = ? AND token_hash IN (' + ph + ')').bind(ne, ...probed).run(); return;
+      } catch (e) { lastErr = e; }
     }
     if (acadStoreCapError(lastErr)) throw lastErr;
     throw new Error('acad_revoke_setpw_failed');
@@ -21861,7 +21961,7 @@ async function acadStoreLadderMistake(env, key, qid, nowMs) {
       return 'retry'; // compensation unproven — the caller re-reads the standing doc; the resolution, if it stands, is this call's and a later ladder call still cannot double-count it (the rollup retry above is the only increment path, gated on the resolving statement's own row)
     }
     return 'applied';
-  } catch (e) { return 'gone'; }
+  } catch (e) { if (acadStoreCapError(e)) throw e; return 'gone'; } // Pack R22-04 (R21-04): a CAP-faulted UPDATE is NOT 'gone' — it rethrows through the EXISTING acadStoreCapError classifier so the harvest surfaces it (the merge leg's loud behaviour for the same fault class) instead of reporting success while the ladder step is silently lost; non-cap faults keep the 'gone' return
 }
 function r14MistAbsorbs(fresh, cand) {
   if (!r3MistAbsorbs(fresh, cand)) return false;
@@ -21907,7 +22007,17 @@ async function acadHarvestMistakes(env, ne, baseDoc, nowMs, mutate) {
   }
   let lastDoc = work, lastResult = result;
   for (let round = 0; round < 8; round++) {
-    const fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
+    // Pack R22-03 (R21-03): a FAULTED fresh read fails the round
+    // CLOSED — pre-R22 the catch-to-null made a fault
+    // indistinguishable from an empty bank, the mutation was
+    // re-applied to an empty doc and PUT over the standing one,
+    // deleting both standing items and rewinding totalEver
+    // (fault-as-absence, outside the §8 class wording). A
+    // completed read returning null remains a legitimate empty
+    // doc. In KV posture this leg stays best-effort class shape.
+    let fresh = null, freshReadOk = false;
+    try { fresh = await acadKvGet(env, key, { type: 'json' }); freshReadOk = true; } catch (e) {}
+    if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
     const freshDoc = (fresh && Array.isArray(fresh.items)) ? fresh : { items: [], totalEver: 0, resolvedEver: 0 };
     const cand = clone(freshDoc);
     const res = mutate(cand);
@@ -22362,7 +22472,15 @@ async function tutorLogGap(env, entry) {
   // record (the R14 QC-2 misconception shape) + settle re-verify.
   for (let round = 0; round < 8; round++) {
     let cur = { items: [] };
-    try { const v = await acadRawGet(env, key, { type: 'json' }); if (v && Array.isArray(v.items)) cur = v; } catch (e) {}
+    // Pack R22-03 (R21-03): a FAULTED read fails the round
+    // CLOSED — pre-R22 the catch left the empty base and the
+    // candidate built on it was PUT over the standing record,
+    // deleting pre-existing standing items (fault-as-absence,
+    // outside the §8 class wording). A faulted read now
+    // re-reads on the next round and never authorises a PUT.
+    let curReadOk = false;
+    try { const v = await acadRawGet(env, key, { type: 'json' }); curReadOk = true; if (v && Array.isArray(v.items)) cur = v; } catch (e) {}
+    if (!curReadOk) { await r3Sleep(25 + round * 25); continue; }
     if (cur.items.some(function (x) { return JSON.stringify(x) === itemJson; })) return;
     const next = { items: cur.items.concat([item]).slice(-TUTOR_GAPS_CAP) };
     try { await acadRawPut(env, key, JSON.stringify(next), 45 * 86400); } catch (e) { return; }
@@ -32311,9 +32429,33 @@ async function handleRequest(request, env, ctx) {
         if (!spwRes.ok) {
           let spwRestored = false;
           if (trec && trec.email && Number(trec.exp) > Date.now()) {
+            // Pack R22-02 (R21-02): the restore is GATED — a put
+            // that LANDS is never re-put. Pre-R22 the loop re-put
+            // unconditionally whenever the verify read did not
+            // confirm the record, so a second consume claiming
+            // the token (or a fresh mint retiring it) inside the
+            // put->verify window was resurrected by the next
+            // re-put (one link, two consumes; or two live
+            // tokens). Now only a put that itself THREW retries;
+            // after a landed put the loop verifies with READS
+            // ONLY, and a completed read that does not show this
+            // call's exact record means a competitor touched the
+            // key — the restore stops (spwRestored stays false,
+            // the answer stays truthful) instead of resurrecting
+            // it. In KV posture this remains the standing
+            // best-effort class shape (no CAS); D1 is exact.
             for (let rsR = 0; rsR < 9 && !spwRestored; rsR++) {
               if (rsR) await wsafRmwPause(25 + (rsR - 1) * 25);
-              try { await acadRawPut(env, tkey, JSON.stringify({ email: trec.email, exp: Number(trec.exp) }), Math.max(1, Math.ceil((Number(trec.exp) - Date.now()) / 1000))); const back = await acadRawGet(env, tkey, { type: 'json' }); if (back && normEmail(back.email || '') === normEmail(trec.email) && Number(back.exp) === Number(trec.exp)) spwRestored = true; } catch (e) {}
+              let spwPutLanded = false;
+              try { await acadRawPut(env, tkey, JSON.stringify({ email: trec.email, exp: Number(trec.exp) }), Math.max(1, Math.ceil((Number(trec.exp) - Date.now()) / 1000))); spwPutLanded = true; } catch (e) {}
+              if (!spwPutLanded) continue;
+              for (let rvR = 0; rvR < 3 && !spwRestored; rvR++) {
+                if (rvR) await wsafRmwPause(25);
+                let back = null, readOk = false;
+                try { back = await acadRawGet(env, tkey, { type: 'json' }); readOk = true; } catch (e) {}
+                if (readOk) { if (back && normEmail(back.email || '') === normEmail(trec.email) && Number(back.exp) === Number(trec.exp)) spwRestored = true; break; }
+              }
+              break;
             }
           }
           if (spwRes.error === 'storage_unavailable') return spwRestored ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : json({ ok: false, error: 'storage_unavailable', retryable: false, tokenRestored: false }, 503, origin);
@@ -33651,8 +33793,22 @@ async function handleRequest(request, env, ctx) {
             for (let fdAttempt = 0; fdAttempt < 3; fdAttempt++) {
               if (fdAttempt > 0) await wsafRmwPause(wsafRmwJitter());
               let lst = { items: [] };
-              try { const v = await acadRawGet(env, dkey, { type: 'json' }); if (v && Array.isArray(v.items)) lst = v; } catch (e) {}
-              if (!lst.items.some(function (i) { return tutorDayItemEq(i, fbItem); })) {
+              // Pack R22-03 (R21-03), R32 REBASE re-expression
+              // (R22-FIX-LINE.md): a FAULTED read fails this merge
+              // CLOSED — pre-fix the catch left the empty base
+              // and the whole-record PUT below deleted every
+              // pre-existing standing item (fault-as-absence,
+              // outside the §8 class wording). lstReadOk gates
+              // the leg: a faulted read BREAKS the R8-SW02 loop —
+              // no PUT on a faulted base, and no later attempt in
+              // this call re-reads into a merge either (the pack
+              // leg is single-shot: a faulted read drops the
+              // item; the item drops here too and the standing
+              // record is untouched).
+              let lstReadOk = false;
+              try { const v = await acadRawGet(env, dkey, { type: 'json' }); lstReadOk = true; if (v && Array.isArray(v.items)) lst = v; } catch (e) {}
+              if (!lstReadOk) break;
+              if (lstReadOk && !lst.items.some(function (i) { return tutorDayItemEq(i, fbItem); })) {
                 // Pack R18-05 (R17-05): dedupe guard, the gap
             // fallback's shape — acadFeedbackDownAppend returns
             // false on ANY fault, including a cap-trim DELETE
