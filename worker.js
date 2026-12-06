@@ -20201,20 +20201,87 @@ async function acadSnapshotAppendD1(env, ne, cur) {
     rec.gate = { threshold: 78, sustained: recent.length >= 3 && recent.every(function (h) { return h.score >= 78; }) };
     return rec;
   };
-  let baseRec = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
-  if (!baseRec || typeof baseRec !== 'object') baseRec = null;
+  // Pack R25-02 (R24-02), R32 REBASE re-expression onto the
+  // R8-SW03 leg (R25-FIX-LINE.md): a FAULTED base read fails
+  // CLOSED — pre-fix the catch-to-null made a fault
+  // indistinguishable from an absent record, the candidate
+  // was built on an EMPTY history and PUT over the standing
+  // readiness doc, deleting its standing history entries
+  // with a single read fault (fault-as-absence, the R22-01
+  // shape; proven on cand-r24m by the fix line probe P1/P2).
+  // The base read is retried bounded (8 attempts, the pack
+  // leg’s round count); a completed read returning null
+  // remains a legitimate empty history (first-write
+  // behaviour). If every attempt faults, NO PUT is
+  // authorised: the append returns the SW03 build of an
+  // empty base WITHOUT writing (the pack leg’s exhaustion
+  // shape), the standing doc byte-untouched. This leg is
+  // also the D1-mode error fallthrough, so the same
+  // fail-closed read closes that path too.
+  let baseRec = null, baseRecOk = false;
+  for (let baseTry = 0; baseTry < 8 && !baseRecOk; baseTry++) {
+    try { const br = await acadKvGet(env, key, { type: 'json' }); baseRec = (br && typeof br === 'object') ? br : null; baseRecOk = true; } catch (e) { if (baseTry < 7) await r3Sleep(25 + baseTry * 25); }
+  }
+  if (!baseRecOk) return build(null, 0);
   const origCount = countEntry(baseRec && Array.isArray(baseRec.history) ? baseRec.history : [], entry);
   let merged = build(baseRec, origCount);
+  // Pack R25-01 (R24-01), R32 REBASE re-expression onto the
+  // R8-SW03 leg (R25-FIX-LINE.md): the verifies now carry ok
+  // flags. Pre-fix a FAULTED verify was catch-to-null and
+  // fell into the staleness branch, whose re-read could
+  // settle the append on the pre-put base while a rival’s
+  // stale PUT had in fact overwritten the candidate — the
+  // snapshot lost behind a standing-looking return (fix-line
+  // probe P3); a COMPLETED null verify settled the same way
+  // (probe P4). Now a faulted verify FAILS the round (the
+  // loop re-reads the base and re-merges, bounded by the
+  // SW03 4-put cap); only a completed verify that ABSORBS
+  // the merged history settles, and only after a 350 ms
+  // settle re-verify that also completes and absorbs (the
+  // pack leg’s snapVerify2 discipline, expressed with
+  // SW03’s absorbs/countEntry helpers); a completed null
+  // verify settles ONLY via the pre-put-base equality case
+  // (base itself null — the pack leg’s completed-verify
+  // equality branch); the SW03 staleness branch (a completed
+  // verify equal to the pre-put base earns ONE delayed
+  // re-read, then settles) now fires only on COMPLETED
+  // reads. SW03 helpers, the 4-put bound and the no-CAS
+  // residual are unchanged.
   for (let puts = 1; ; puts++) {
+    if (puts > 1) {
+      let nb = null, nbOk = false;
+      try { nb = await acadKvGet(env, key, { type: 'json' }); nbOk = true; } catch (e) {}
+      if (!nbOk) { if (puts >= 4) return merged; await r3Sleep(25 + puts * 25); continue; }
+      baseRec = (nb && typeof nb === 'object') ? nb : null;
+      if (baseRec && countEntry(Array.isArray(baseRec.history) ? baseRec.history : [], entry) > origCount) return baseRec;
+      merged = build(baseRec, origCount);
+    }
     await acadKvPut(env, key, JSON.stringify(merged));
     await r3Sleep(60);
-    let fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
-    if (fresh && absorbs(fresh.history, merged.history) && countEntry(fresh.history || [], entry) > origCount) return merged;
-    if (fresh === null || r3DeepEq(fresh, baseRec)) {
+    let fresh = null, freshOk = false;
+    try { fresh = await acadKvGet(env, key, { type: 'json' }); freshOk = true; } catch (e) {}
+    if (!freshOk) { if (puts >= 4) return merged; continue; }
+    if (fresh && absorbs(fresh.history, merged.history) && countEntry(fresh.history || [], entry) > origCount) {
+      await r3Sleep(350);
+      let fresh2 = null, fresh2Ok = false;
+      try { fresh2 = await acadKvGet(env, key, { type: 'json' }); fresh2Ok = true; } catch (e) {}
+      if (fresh2Ok && fresh2 && absorbs(fresh2.history, merged.history) && countEntry(fresh2.history || [], entry) > origCount) return fresh2;
+      if (puts >= 4) return merged;
+      continue;
+    }
+    if (fresh === null && baseRec === null) return merged;
+    if (fresh === null) { if (puts >= 4) return merged; continue; }
+    if (r3DeepEq(fresh, baseRec)) {
       await r3Sleep(200);
-      fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
-      if (fresh && absorbs(fresh.history, merged.history) && countEntry(fresh.history || [], entry) > origCount) return merged;
-      if (fresh === null || r3DeepEq(fresh, baseRec)) return merged;
+      let freshR = null, freshROk = false;
+      try { freshR = await acadKvGet(env, key, { type: 'json' }); freshROk = true; } catch (e) {}
+      if (!freshROk) { if (puts >= 4) return merged; continue; }
+      if (freshR && absorbs(freshR.history, merged.history) && countEntry(freshR.history || [], entry) > origCount) return merged;
+      if (freshR === null || r3DeepEq(freshR, baseRec)) return merged;
+      if (puts >= 4) return merged;
+      baseRec = freshR;
+      merged = build(baseRec, origCount);
+      continue;
     }
     if (puts >= 4) return merged;
     baseRec = fresh;
@@ -21380,9 +21447,20 @@ async function tutorRecordMisconception(env, ne, concept, lessonId) {
       const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
       if (verify && Array.isArray(verify.items) && r14MisCovers(verify.items, next.items)) {
         await r3Sleep(350);
-        const verify2 = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
-        if (!verify2) return;
-        if (Array.isArray(verify2.items) && r14MisCovers(verify2.items, next.items)) return;
+        // Pack R25-01 (R24-01): a FAULTED settle verify2 fails
+        // the round — pre-R25 the catch-to-null made a fault
+        // indistinguishable from an absent record and BOTH were
+        // treated as SETTLED, so a rival's stale-base PUT inside
+        // the 350 ms settle window silently dropped this item
+        // behind a normal return (the R23-01 shape, closed in
+        // the finish legs by R24-02). A completed verify2
+        // returning null does not settle either: after a covered
+        // verify, an absent record means the candidate was
+        // deleted inside the window. Only a completed verify2
+        // that COVERS the merged record settles.
+        let verify2 = null, verify2Ok = false;
+        try { verify2 = await acadRawGet(env, key, { type: 'json' }); verify2Ok = true; } catch (e) {}
+        if (verify2Ok && verify2 && Array.isArray(verify2.items) && r14MisCovers(verify2.items, next.items)) return;
       }
       await r3Sleep(25 + round * 25);
     }
@@ -22078,9 +22156,18 @@ async function acadHarvestMistakes(env, ne, baseDoc, nowMs, mutate) {
     const verify = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
     if (verify && Array.isArray(verify.items) && r14MistAbsorbs(verify, cand)) {
       await r3Sleep(350);
-      const verify2 = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
-      if (!verify2) return { doc: cand, result: res };
-      if (Array.isArray(verify2.items) && r14MistAbsorbs(verify2, cand)) return { doc: verify2, result: res };
+      // Pack R25-01 (R24-01): a FAULTED settle verify2 fails the
+      // round and a completed null verify2 does not settle
+      // either — pre-R25 the if (!verify2) return {doc: cand}
+      // settled on both and handed the caller the UNLANDED
+      // candidate as if standing, so a rival's stale-base PUT
+      // inside the settle window silently lost this harvest
+      // behind a standing-looking return (the R23-01 shape).
+      // Only a completed verify2 that ABSORBS the candidate
+      // returns it as standing.
+      let verify2 = null, verify2Ok = false;
+      try { verify2 = await acadKvGet(env, key, { type: 'json' }); verify2Ok = true; } catch (e) {}
+      if (verify2Ok && verify2 && Array.isArray(verify2.items) && r14MistAbsorbs(verify2, cand)) return { doc: verify2, result: res };
       // A competitor landed inside the settle window and its record
       // does not absorb this harvest: re-merge against it next round.
     }
@@ -22518,19 +22605,58 @@ async function tutorVerifyLog(env, outcome) {
   // re-applied to the FRESHEST record each round and the verify
   // requires the stored counters to cover the candidate, followed
   // by a settle re-verify (the file's existing KV merge shape).
+  // Pack R25-Delta (QC-R25-01): prevCand remembers the previous
+  // round's candidate for the landed check inside the loop.
+  let prevCand = null;
   for (let round = 0; round < 8; round++) {
     let cur = { drafts: 0, clean: 0, regenerated: 0, trimmed: 0, inconclusive: 0, skippedBudget: 0 };
-    try { const v = await acadRawGet(env, key, { type: 'json' }); if (v && typeof v === 'object') cur = Object.assign(cur, v); } catch (e) {}
+    // Pack R25-02 (R24-02): a FAULTED fresh read fails the round
+    // CLOSED — pre-R25 the empty catch left the zero base and the
+    // candidate built on it was PUT over the standing day doc,
+    // deleting the day's accumulated verify counters with a
+    // single read fault (fault-as-absence, the R22-01 shape). A
+    // completed read returning null remains a legitimate empty
+    // day doc (first-write behaviour).
+    let curReadOk = false;
+    try { const v = await acadRawGet(env, key, { type: 'json' }); curReadOk = true; if (v && typeof v === 'object') cur = Object.assign(cur, v); } catch (e) {}
+    if (!curReadOk) { await r3Sleep(25 + round * 25); continue; }
+    // Pack R25-Delta (QC-R25-01): LANDED check, mirroring the
+    // snapshot leg's already-landed check (a fresh snapBase whose
+    // history already contains snapItemJson ends the append
+    // without re-appending). If this round's fresh read already
+    // COVERS the previous round's candidate, that candidate's PUT
+    // landed — its settle verify2 faulted after the PUT — so
+    // return WITHOUT re-applying the non-idempotent +1, which
+    // would count one logical increment twice. "Covers" is this
+    // loop's own covers() predicate applied to prevCand: the
+    // fresh doc's drafts >= prevCand.drafts AND (no outcome field
+    // OR the fresh doc's outcome counter >= prevCand's). Those
+    // are the only two counters this loop increments; every other
+    // counter is copied through from the fresh read when the
+    // candidate is built, so a fresh doc covering prevCand on the
+    // incremented counters while carrying a rival's higher other
+    // counters still proves the landing, and returning (no PUT
+    // follows) preserves the rival's values exactly as read.
+    if (prevCand && (Number(cur.drafts) || 0) >= prevCand.drafts && (!field || (Number(cur[field]) || 0) >= prevCand[field])) return;
     const cand = Object.assign({}, cur);
     cand.drafts = (cand.drafts || 0) + 1;
     if (field) cand[field] = (cand[field] || 0) + 1;
     try { await acadRawPut(env, key, JSON.stringify(cand), 45 * 86400); } catch (e) { return; }
+    prevCand = cand;
     const covers = function (doc) { return !!(doc && (Number(doc.drafts) || 0) >= cand.drafts && (!field || (Number(doc[field]) || 0) >= cand[field])); };
     const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
     if (covers(verify)) {
       await r3Sleep(350);
-      const verify2 = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
-      if (!verify2 || covers(verify2)) return;
+      // Pack R25-01 (R24-01): a FAULTED settle verify2 fails the
+      // round and a completed null verify2 does not settle
+      // either — pre-R25 the if (!verify2 || covers) return
+      // settled on both, so a rival's stale PUT inside the
+      // settle window silently lost this increment (the R23-01
+      // shape). Only a completed verify2 that COVERS the
+      // candidate settles.
+      let verify2 = null, verify2Ok = false;
+      try { verify2 = await acadRawGet(env, key, { type: 'json' }); verify2Ok = true; } catch (e) {}
+      if (verify2Ok && verify2 && covers(verify2)) return;
     }
     await r3Sleep(25 + round * 25);
   }
@@ -22599,9 +22725,18 @@ async function tutorLogGap(env, entry) {
     // standing item can no longer pass its own verify.
     if (verify && Array.isArray(verify.items) && r15ItemsCover(verify.items, next.items) && r15ItemsCover(verify.items, cur.items)) {
       await r3Sleep(350);
-      const verify2 = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
-      if (!verify2) return;
-      if (Array.isArray(verify2.items) && r15ItemsCover(verify2.items, next.items) && r15ItemsCover(verify2.items, cur.items)) return;
+      // Pack R25-01 (R24-01): a FAULTED settle verify2 fails the
+      // round and a completed null verify2 does not settle
+      // either — pre-R25 the catch-to-null if (!verify2) return
+      // treated both as SETTLED, so a rival's stale-base PUT
+      // inside the 350 ms settle window silently dropped this
+      // gap item (the R23-01 shape; this leg's fresh reads were
+      // already fail-closed — only the settle verify kept the
+      // old discipline). Only a completed verify2 covering BOTH
+      // the candidate and this round's standing set settles.
+      let verify2 = null, verify2Ok = false;
+      try { verify2 = await acadRawGet(env, key, { type: 'json' }); verify2Ok = true; } catch (e) {}
+      if (verify2Ok && verify2 && Array.isArray(verify2.items) && r15ItemsCover(verify2.items, next.items) && r15ItemsCover(verify2.items, cur.items)) return;
     }
     await r3Sleep(25 + round * 25);
   }
@@ -32568,8 +32703,11 @@ async function handleRequest(request, env, ctx) {
           // (below), aligned with the R16-03/R17-01 discipline
           // whose acadAdminStudentMutate compute rejects blocked
           // students. The answer then stays
-          // tokenRestored:false: no live token is left for a
-          // blocked student by this restore.
+          // tokenRestored:false: when either re-check reads the
+          // fresh record and finds it blocked, no live token is
+          // left for a blocked student by this restore (a
+          // re-check whose own student read faults keeps the
+          // pre-R24 outcome for that check — residual (iii)).
           let spwBlocked = false;
           if (trec && trec.email && Number(trec.exp) > Date.now()) {
             // Pack R22-02 (R21-02): the restore is GATED — a put
