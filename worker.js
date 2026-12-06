@@ -19803,14 +19803,47 @@ async function acadRevokeSessions(env, ne, exceptKey) {
 // mint a session: the exact R6-D1 resurrection through the one
 // unswept credential family. D1 mode retires by email in ONE
 // statement (the acadMintSetPwToken pattern); the KV fallback is the
-// purge loop's scan, factored out. Fail-LOUD by design (callers wrap)
+// purge loop's scan, factored out. Fail-LOUD by design (Pack
+// R21-03: the route call sites no longer swallow its throw)
 // — a silently partial revocation would misstate the posture, the
 // same disposition the R7 sweep recorded for acadRevokeSessions.
 async function acadRevokeSetPwTokens(env, ne) {
-  if (await acadSetpwDeleteForEmail(env, ne)) return;
+  // Pack R21-03 (R20 census flag): the D1 bulk delete is retried
+  // BOUNDED here and its failure is SURFACED, never flattened
+  // into the scan below — pre-R21 acadSetpwDeleteForEmail
+  // flattened every fault to false (the same value it returns
+  // with no D1 handle), so a cap-day fault fell through to the
+  // scan, whose per-token acadRawDelete threw the cap error out
+  // of the helper into route call sites that swallowed it: the
+  // revocation silently did not happen and the link lived out
+  // its 48 h TTL. Now, in D1 mode the DELETE runs inline
+  // (bounded, 1 + 8 attempts); on exhaustion a cap-shaped fault
+  // RETHROWS through the EXISTING acadStoreCapError classifier
+  // (the dispatch maps it to the honest 503) and any other
+  // fault throws acad_revoke_setpw_failed — a revocation that
+  // did not happen is never reported as done. The scan below
+  // runs only with no D1 handle (the standing KV-posture path,
+  // best-effort class shape), and there each per-token delete
+  // is retried bounded and surfaces the same way on exhaustion.
+  // acadSetpwDeleteForEmail is byte-untouched by this pack —
+  // the mint path still rides it, unchanged.
+  const db = acadD1(env);
+  if (db) {
+    let lastErr = null;
+    for (let rpR = 0; rpR < 9; rpR++) {
+      if (rpR) await wsafRmwPause(25 + (rpR - 1) * 25);
+      try { await db.prepare('DELETE FROM setpw_tokens WHERE email = ?').bind(ne).run(); return; } catch (e) { lastErr = e; }
+    }
+    if (acadStoreCapError(lastErr)) throw lastErr;
+    throw new Error('acad_revoke_setpw_failed');
+  }
   for (const k of await listAllKeys(env, 'acsetpw:', 1000)) {
     const rec = await acadRawGet(env, k.name, { type: 'json' }).catch(() => null);
-    if (rec && normEmail(rec.email || '') === ne) await acadRawDelete(env, k.name);
+    if (rec && normEmail(rec.email || '') === ne) {
+      let delErr = null, delOk = false;
+      for (let rdR = 0; rdR < 9 && !delOk; rdR++) { if (rdR) await wsafRmwPause(25 + (rdR - 1) * 25); try { await acadRawDelete(env, k.name); delOk = true; } catch (e) { delErr = e; } }
+      if (!delOk) { if (acadStoreCapError(delErr)) throw delErr; throw new Error('acad_revoke_setpw_failed'); }
+    }
   }
 }
 // 'acsetpw:' + sha256(token) → {email, exp}; 48h TTL, single-use.
@@ -22309,7 +22342,16 @@ async function tutorLogGap(env, entry) {
     if (await acadGapAppend(env, todayVancouver(), item)) return;
     for (let gpR = 0; gpR < 8; gpR++) {
       await r3Sleep(25 + gpR * 25);
-      try { const gv = await acadRawGet(env, 'tutor:gaps:' + todayVancouver(), { type: 'json' }); if (gv && Array.isArray(gv.items) && gv.items.some(function (x) { return x && x.q === item.q && x.at === item.at; })) return; } catch (e) {}
+      // Pack R21-02 (R20-02): the dedupe verify FAILS CLOSED,
+      // the feedback-down discipline (fix 2a) — a faulted verify
+      // read is a failed round (re-checked next round), never an
+      // authorisation to re-append; only a verify read that
+      // COMPLETES and shows the item absent authorises the
+      // append below. Exhaustion drops (never duplicates).
+      let gpVerified = false, gpStanding = false;
+      try { const gv = await acadRawGet(env, 'tutor:gaps:' + todayVancouver(), { type: 'json' }); gpVerified = true; gpStanding = !!(gv && Array.isArray(gv.items) && gv.items.some(function (x) { return x && x.q === item.q && x.at === item.at; })); } catch (e) {}
+      if (gpStanding) return;
+      if (!gpVerified) continue;
       if (await acadGapAppend(env, todayVancouver(), item)) return;
     }
     return;
@@ -32249,7 +32291,34 @@ async function handleRequest(request, env, ctx) {
         // fresh block re-check before the session mint.
         const spwMade = await acadPwMake(d.password);
         const spwRes = await acadAdminStudentMutate(env, rec.email, function (fresh) { return fresh.status === 'blocked' ? { error: 'blocked' } : { fields: { pw: spwMade } }; });
-        if (!spwRes.ok) return spwRes.error === 'storage_unavailable' ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : json({ ok: false, error: spwRes.error === 'blocked' ? 'blocked' : 'setpw_conflict' }, spwRes.error === 'blocked' ? 403 : 409, origin); // Pack R19-05 (R18-05): cap posture
+        // Pack R21-01 (R20-01): the claim above is COMPENSATED on
+        // every post-claim pw-write failure/refusal — pre-R21 the
+        // claim consumed the one-time token before this write's
+        // outcome was known, so a cap fault here (503 retryable)
+        // or a block landing between claim and write (403) burned
+        // the token with the password never written, and a retry
+        // of the same link could only earn 400 invalid_token.
+        // The token record is restored with its ORIGINAL expiry
+        // (the R17-03 restore shape), bounded (1 + 8 attempts)
+        // and verified by re-read; in KV posture the restore is
+        // the standing best-effort class shape (no CAS — a
+        // verified re-read is the strongest ticket KV offers).
+        // Answers are truthful about the restore: the 503 is
+        // retryable only when the restore landed; if the restore
+        // itself fault-exhausts (double-fault) it answers
+        // retryable:false + tokenRestored:false, and recovery is
+        // an admin re-mint; blocked/conflict carry tokenRestored.
+        if (!spwRes.ok) {
+          let spwRestored = false;
+          if (trec && trec.email && Number(trec.exp) > Date.now()) {
+            for (let rsR = 0; rsR < 9 && !spwRestored; rsR++) {
+              if (rsR) await wsafRmwPause(25 + (rsR - 1) * 25);
+              try { await acadRawPut(env, tkey, JSON.stringify({ email: trec.email, exp: Number(trec.exp) }), Math.max(1, Math.ceil((Number(trec.exp) - Date.now()) / 1000))); const back = await acadRawGet(env, tkey, { type: 'json' }); if (back && normEmail(back.email || '') === normEmail(trec.email) && Number(back.exp) === Number(trec.exp)) spwRestored = true; } catch (e) {}
+            }
+          }
+          if (spwRes.error === 'storage_unavailable') return spwRestored ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : json({ ok: false, error: 'storage_unavailable', retryable: false, tokenRestored: false }, 503, origin);
+          return json({ ok: false, error: spwRes.error === 'blocked' ? 'blocked' : 'setpw_conflict', tokenRestored: spwRestored }, spwRes.error === 'blocked' ? 403 : 409, origin);
+        } // Pack R19-05 (R18-05): cap posture (the storage_unavailable mapping itself is unchanged)
         const ne2 = normEmail(rec.email);
         await acadRevokeSessions(env, ne2, null); // every old session dies
         try { await acadRawDelete(env, 'acloginlock:' + ne2); } catch (e) {}
@@ -32284,7 +32353,7 @@ async function handleRequest(request, env, ctx) {
         if (!cpwRes.ok) return cpwRes.error === 'storage_unavailable' ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : json({ ok: false, error: cpwRes.error === 'blocked' ? 'blocked' : 'chpw_conflict' }, cpwRes.error === 'blocked' ? 403 : 409, origin); // Pack R19-05 (R18-05): cap posture
         const ne3 = normEmail(rec.email);
         await acadRevokeSessions(env, ne3, null); // ALL sessions die…
-        try { await acadRevokeSetPwTokens(env, ne3); } catch (e) {} // Pack R11-04 (R10-04): a password CHANGE also retires outstanding set-password tokens — pre-R11 a live 48 h acsetpw: link survived the change and could re-set the password afterwards, knowledge-free (block and plain delete already revoked this family; this handler was the asymmetry)
+        await acadRevokeSetPwTokens(env, ne3); // Pack R11-04 (R10-04): a password CHANGE also retires outstanding set-password tokens — pre-R11 a live 48 h acsetpw: link survived the change and could re-set the password afterwards, knowledge-free (block and plain delete already revoked this family; this handler was the asymmetry). Pack R21-03: NOT wrapped in a swallowing catch — a fault-exhausted revocation throws (cap class -> the dispatch's 503), never a silent ok
         const cpwF = await academyGet(env, rec.email);
         if (!cpwF || cpwF.status === 'blocked') return json({ ok: false, error: 'blocked' }, 403, origin);
         const fresh = await acadIssueSession(env, ne3, !!sess.rec.remember); // …and a fresh one is issued
@@ -33551,7 +33620,19 @@ async function handleRequest(request, env, ctx) {
           if (!fbDownOk && acadD1(env)) {
             for (let fdR = 0; fdR < 8 && !fbDownOk; fdR++) {
               await r3Sleep(25 + fdR * 25);
-              try { const lv = await acadRawGet(env, 'tutor:feedback-down:' + dayF, { type: 'json' }); if (lv && Array.isArray(lv.items) && lv.items.some(function (x) { return x && x.excerpt === fbItem.excerpt && x.lang === fbItem.lang && x.at === fbItem.at; })) { fbDownOk = true; break; } } catch (e) {}
+              // Pack R21-02 (R20-02): the dedupe verify FAILS
+              // CLOSED — a faulted verify read is a failed round
+              // (re-checked next round), never an authorisation
+              // to re-append: pre-R21 the catch fell through to
+              // the append below, so a landed INSERT + faulted
+              // cap-trim + faulted verify stored the excerpt
+              // TWICE for one down-vote. Only a verify read that
+              // COMPLETES and shows the item absent authorises
+              // the append; exhaustion drops (never duplicates).
+              let fbVerified = false, fbStanding = false;
+              try { const lv = await acadRawGet(env, 'tutor:feedback-down:' + dayF, { type: 'json' }); fbVerified = true; fbStanding = !!(lv && Array.isArray(lv.items) && lv.items.some(function (x) { return x && x.excerpt === fbItem.excerpt && x.lang === fbItem.lang && x.at === fbItem.at; })); } catch (e) {}
+              if (fbStanding) { fbDownOk = true; break; }
+              if (!fbVerified) continue;
               fbDownOk = await acadFeedbackDownAppend(env, dayF, fbItem);
             }
           }
@@ -36970,7 +37051,7 @@ async function handleRequest(request, env, ctx) {
           if (purge) { try { const pr = await acadPurgeStudentData(env, ne); purgedKeys = pr.keys.length + pr.sessionsRevoked; purgePartial = !!pr.purgePartial; } catch (e) { purgePartial = true; } } // Pack R10-10 (R9C-10): the purge cascade runs BEFORE the profile delete — pre-R10 this caller deleted the profile first, so a purge abort left the privacy families (acquiz:/acfinish:) behind with the profile already gone, the academy.delete audit line never written and no partial marker anywhere
           await acadKvDelete(env, 'academy:' + ne);
           try { await acadRevokeSessions(env, ne, null); } catch (e) {} // Pack R7-D1 (R6-D1): plain delete revokes sessions too — an old token must not resurrect against a later re-enrolment of the same email (the purge cascade above revokes again as part of its wider sweep; revoking twice is harmless)
-          try { await acadRevokeSetPwTokens(env, ne); } catch (e) {} // Pack R7-Delta Q2: plain delete also revokes acsetpw: tokens — pre-delta they survived and resurrected against a re-enrolment of the same email
+          await acadRevokeSetPwTokens(env, ne); // Pack R7-Delta Q2: plain delete also revokes acsetpw: tokens — pre-delta they survived and resurrected against a re-enrolment of the same email. Pack R21-03: NOT wrapped in a swallowing catch — a fault-exhausted revocation throws (cap class -> the dispatch's 503), never a silent ok
           await academyAudit(env, 'academy.delete', ne, ip, { purgeProgress: purge, keysRemoved: purgedKeys, purgePartial: purgePartial }); // Pack R10-10: the audit line is written even when the purge was partial, and it carries the marker
           if (purge && purgePartial) return json({ ok: false, error: 'purge_partial', deleted: true, keysRemoved: purgedKeys, purgePartial: true }, 500, origin); // Pack R10-10: a partial privacy purge is LOUD, never a clean ok
           return json({ ok: true, deleted: true, keysRemoved: purgedKeys }, 200, origin); // Pack W2 (RA-08)
@@ -37110,7 +37191,7 @@ async function handleRequest(request, env, ctx) {
             if (!blkRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
             const rec = blkRes.rec;
             try { await acadRevokeSessions(env, ne, null); } catch (e) {} // Pack R7-D1 (R6-D1): a block must CUT access — every live student session dies with it (was: sessions survived and renewed through the block)
-            try { await acadRevokeSetPwTokens(env, ne); } catch (e) {} // Pack R7-Delta Q2: a block also revokes acsetpw: tokens (defence in depth — a blocked account must not be re-passworded back to life)
+            await acadRevokeSetPwTokens(env, ne); // Pack R7-Delta Q2: a block also revokes acsetpw: tokens (defence in depth — a blocked account must not be re-passworded back to life). Pack R21-03: NOT wrapped in a swallowing catch — a fault-exhausted revocation throws (cap class -> the dispatch's 503), never a silent ok
             await academyAudit(env, 'academy.block', ne, ip, rec.blockReason ? { reason: rec.blockReason } : {});
             return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
