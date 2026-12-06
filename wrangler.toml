@@ -40,3 +40,19 @@ service = "ai-chat"
 # no backup is taken before 2026-12-01.
 [triggers]
 crons = ["0 9 * * *", "7 * * * *"]
+
+# Pack MARKET-STATS-DO (2026-12-02): the single Durable Object that
+# owns the market:stats dataset (class MarketStatsDO in worker.js).
+# One named instance ('market-stats-v1') serialises every market-stats
+# write; after each committed write it republishes the document to the
+# LEADS KV key 'market:stats', so every read path is unchanged. The
+# migration tag must ship in the SAME deploy as the class; the cutover
+# itself is a KV flag flip at deploy time (see DEPLOY-PLAN.md), so
+# landing this config changes no behaviour until the flag flips.
+[[durable_objects.bindings]]
+name = "MARKET_STATS_DO"
+class_name = "MarketStatsDO"
+
+[[migrations]]
+tag = "v1-market-stats-do"
+new_sqlite_classes = ["MarketStatsDO"]

@@ -317,6 +317,7 @@ const GEN_BUMP_EXEMPT = [
   ['POST', '/api/internal/academy/kv-drain'],
   ['POST', '/api/internal/site/kv-spill'],
   ['POST', '/api/internal/site/diag-lead'], // Pack R7-A1: machine bridge write into the leads pipeline — exempt like its kv-spill sibling
+  ['POST', '/api/internal/market-stats/migrate'], // Pack MARKET-STATS-DO: machine migration/cutover control — writes only the cfg:marketstats flag + the DO dataset, exempt like its internal siblings
   ['POST', '/api/internal/site/kv-drain'],
   // Pack Tutor2 (2026-11-11): practice/quiz/debrief/feedback/voice
   // writes land only on tutor:/ac* keys of the caller's own record.
@@ -27762,6 +27763,688 @@ async function mpBackupStats(env, ds) {
   try { await env.LEADS.put('market:stats:bak:' + (ds.rev || 0) + ':' + Date.now(), JSON.stringify(ds), { expirationTtl: 7776000 }); return true; } catch (e) { return false; }
 }
 
+/* ================= Pack MARKET-STATS-DO (2026-12-02; round 2 2026-12-03) =================
+   Owner decision 2026-12-02 (Admin-Portal Audit Round 4, R4-W-01):
+   the market:stats dataset moves behind ONE Durable Object instance
+   (Option 1, the root cure). A Durable Object is single-threaded:
+   requests to the one instance execute serially (this class
+   additionally chains every operation onto an in-instance promise
+   queue), which makes read -> rev/gate check -> commit atomic by
+   construction. There is no retry loop, no verify read and no
+   re-base rule in this path, so the GW-02 findings that lived in
+   that machinery (M1 wrong-attempt reporting, M2 DELETE false 409,
+   Low :283 exact-rev verify) have no code left to live in.
+   ROUND 2 (Claude verdict MSDO-01): the DO owns the routing mode in
+   its own storage (handlers always call it; mode 'kv' answers
+   use_kv and the verbatim old path runs — no KV flag, no
+   propagation window, no check-then-flip race); the KV mirror is
+   dirty-tracked (mirrorRev), coalesced to one put/second with
+   alarm-driven retry; backups are lazy (gates first); storage is
+   per-month keys + meta with a fail-closed size guard; every KV
+   call inside the DO is timeout-wrapped. READS DO NOT CHANGE:
+   readers keep reading the KV mirror through mpReadStats /
+   mpReadStatsSafe, byte-for-byte. */
+// MSDO-BEGIN (the local test harness extracts this block verbatim)
+/* Round 2 (MSDO-01 verdict fixes H1-H3, M4-M10):
+   - Routing mode is owned by the DO itself (storage key 'meta',
+     field mode:'kv'|'do'). Handlers ALWAYS call the DO; when the
+     stored mode is 'kv' the DO answers internal.use_kv WITHOUT
+     touching data and the handler runs the verbatim old path.
+     There is no KV routing flag read anywhere in the write path
+     (cfg:marketstats survives only as an informational reflection
+     the migrate route writes AFTER a DO-side flip).
+   - Mirror: meta.mirrorRev is the rev last successfully published
+     to KV 'market:stats'; mirrorRev !== rev means DIRTY. Publishes
+     are coalesced to at most one KV put per >=1000 ms (the
+     documented Workers KV same-key write limit; more -> 429),
+     always of the LATEST committed state; failures and coalesced
+     skips schedule state.storage.setAlarm for the remainder, and
+     EVERY op republishes first when dirty. A committed write
+     returns 200 with the round-1 body shape byte-for-byte; mirror
+     state is exposed via internal.mirrorOk and the status op
+     (decision: client bodies stay byte-compatible, no 'mirror'
+     key is added to PUT/DELETE success bodies).
+   - Storage layout v2 (SQLite-backed DO): 'meta' key
+     {version, rev, updatedAt, mode, mirrorRev,
+     lastMirrorAttemptAt, mirrorFailCount, mirrorDirtySince,
+     mirrorAlerted, extra} + one key per month 'm:<month>'
+     holding the month entry object (an ARRAY of entries when a
+     month legitimately has duplicate entries, PI-03 M6). A stored
+     v1 'dataset' key, if present, is read once and converted.
+     Per-entry KV-API limit for SQLite-backed DOs is 2 MB combined
+     key+value; the size guard below fails closed at 1.5 MB per
+     month entry and 8 MB total dataset (alert at 75% = 6 MB).
+   - Client contract: 5xx = outcome UNKNOWN; take the authoritative
+     rev from the 409 body / the status op; never trust the cached
+     public GET for the rev.
+   Round 3 (MSDO-02 verdict fixes H-A, M-A, M-B, M-C, L-1..L-5):
+   - H-A: the DO writes the KV mirror ONLY while its stored mode
+     is 'do' (see _tryMirror); every kv-mode import marks the
+     mirror current; republish refuses in kv mode.
+   - M-A: cutover reads KV itself at flip time (no caller-supplied
+     document is trusted); the migrate route takes the marketstats
+     guard lock around the flip; the old path re-asks the DO after
+     each commit and raises the straddle alarm (see handlers).
+   - M-B: failed mirror publishes back off exponentially (cap
+     60 s); a mirror dirty past the threshold surfaces
+     internal.alert='mirror_stale' and mirrorOk:false.
+   - L-1: the op queue chains on _handle settlement, not on the
+     caller-visible timeout race (no zombie ops).
+   - L-2: put/delete/route answer use_kv from the meta record
+     alone pre-cutover — no KV seed read on the write path.
+   - L-3: the DO re-validates entries itself (import + put).
+   - L-4: status/get/import/put return the full dataset only when
+     the caller passes wantDs / wantCanonical.
+   Round 4 (MSDO-03 verdict fixes M-1, M-2(a) text, L-a, L-c;
+   L-b documented):
+   - M-1: the stale-mirror alert is raised by the DO ITSELF on
+     the publish-failure paths (see _raiseMirrorStaleAlert) — the
+     mirrorAlerted latch is now read, so a mirror that goes stale
+     between the dataset's ~monthly writes still alerts exactly
+     once per episode instead of waiting for the next caller.
+   - L-c: status/put/delete internals carry a separate
+     internal.mirrorStale flag; a simultaneous size_warning can
+     no longer mask a stale mirror on the same response.
+   - L-a: msDoCall's wait is bounded end-to-end
+     (MSDO_CALL_TIMEOUT_MS) — round 3 had no timeout there at all.
+   - L-b: mirrorFailCount counts failed publish ATTEMPTS from any
+     path (documented semantics in _tryMirror; pinned by T27). */
+const MSDO_DO_NAME = 'market-stats-v1';
+const MSDO_FLAG_KEY = 'cfg:marketstats'; /* informational reflection only — never read for routing (H2) */
+const MSDO_MIRROR_MIN_MS = 1000;
+const MSDO_ENTRY_MAX_BYTES = 1572864; /* 1.5 MB, below the 2 MB SQLite-DO per-entry cap */
+const MSDO_TOTAL_MAX_BYTES = 8388608; /* 8 MB total dataset guard */
+const MSDO_TOTAL_WARN_BYTES = 6291456; /* 75% of the total guard */
+const MSDO_MIRROR_BACKOFF_MAX_MS = 60000; /* M-B: failed-publish retry backoff cap */
+const MSDO_MIRROR_ALERT_FAILS = 5; /* M-B: consecutive failed publishes before the mirror is reported stale */
+const MSDO_MIRROR_ALERT_DIRTY_MS = 300000; /* M-B: 5 minutes continuously dirty also reports stale */
+const MSDO_CALL_TIMEOUT_MS = 120000; /* L-a: msDoCall end-to-end wait bound (queue wait + op + body read) */
+function msTimeout(p, ms) {
+  return Promise.race([p, new Promise(function (_, rej) { setTimeout(function () { rej(new Error('ms_timeout')); }, ms); })]);
+}
+function msByteLen(s) { return new TextEncoder().encode(s).length; }
+/* Canonical JSON (recursively sorted keys) — the equality proof for
+   migration and for mirror checks. */
+function msCanonical(v) {
+  if (v === null || typeof v !== 'object') return JSON.stringify(v === undefined ? null : v);
+  if (Array.isArray(v)) return '[' + v.map(function (x) { return msCanonical(x); }).join(',') + ']';
+  const ks = Object.keys(v).sort();
+  return '{' + ks.map(function (k) { return JSON.stringify(k) + ':' + msCanonical(v[k]); }).join(',') + '}';
+}
+function msClone(o) { return JSON.parse(JSON.stringify(o)); }
+function msNormaliseDoc(doc) {
+  const ds = msClone(doc || {});
+  if (!Array.isArray(ds.months)) ds.months = [];
+  if (!(Number.isInteger(ds.rev) && ds.rev >= 0)) ds.rev = 0;
+  if (ds.version === undefined) ds.version = 1;
+  if (ds.updatedAt === undefined) ds.updatedAt = null;
+  return ds;
+}
+function msPurgeMonths(ds) {
+  let purged = 0;
+  const seenM = {};
+  ds.months = ds.months.filter(function (mm) {
+    if (!(mm && typeof mm === 'object' && typeof mm.month === 'string' && MP_MONTH_RE.test(mm.month))) { purged++; return false; }
+    if (seenM[mm.month]) { purged++; return false; }
+    seenM[mm.month] = 1;
+    return true;
+  });
+  return purged;
+}
+function msRevGate(ds, revRaw) {
+  const curRev = ds.rev || 0;
+  if (revRaw === null || revRaw === undefined) return { status: 428, body: { ok: false, error: 'rev_required', rev: curRev } };
+  if (!/^\d+$/.test(String(revRaw))) return { status: 409, body: { ok: false, error: 'conflict', rev: curRev } };
+  if (Number(revRaw) !== curRev) return { status: 409, body: { ok: false, error: 'conflict', rev: curRev } };
+  return null;
+}
+/* Phase-1 gates for PUT (M4 lazy backup): rev gate + jump/Pct gate
+   ONLY — no backup is taken when this returns an error. */
+function msGatePut(ds, d, opts) {
+  const gate = msRevGate(ds, opts.revRaw);
+  if (gate) return gate;
+  if (!opts.confirmAllowed) {
+    const jumps = mpJumpDetails(ds, d).concat(mpPctGate(d));
+    if (jumps.length) return { status: 409, body: { ok: false, error: 'confirm_jump', details: jumps } };
+  }
+  return null;
+}
+/* Phase-1 gates for DELETE: rev gate + not_found ONLY. */
+function msGateDelete(ds, month, opts) {
+  const gate = msRevGate(ds, opts.revRaw);
+  if (gate) return gate;
+  const matches = ds.months.filter(function (mm) { return mm && mm.month === month; }).length;
+  if (!matches) return { status: 404, body: { ok: false, error: 'not_found', month: month } };
+  return null;
+}
+function msApplyPut(dsIn, dIn, opts) {
+  const ds = msNormaliseDoc(dsIn);
+  const d = msClone(dIn);
+  const gate = msRevGate(ds, opts.revRaw);
+  if (gate) return gate;
+  const curRev = ds.rev || 0;
+  if (!opts.confirmAllowed) {
+    const jumps = mpJumpDetails(ds, d).concat(mpPctGate(d));
+    if (jumps.length) return { status: 409, body: { ok: false, error: 'confirm_jump', details: jumps } };
+  }
+  const purged = msPurgeMonths(ds);
+  const ix = ds.months.findIndex(function (mm) { return mm.month === d.month; });
+  const prevStoredJson = ix >= 0 ? JSON.stringify(ds.months[ix]) : null;
+  if (ix >= 0 && !opts.backupOk && !opts.force) return { status: 409, body: { ok: false, error: 'backup_failed', rev: curRev } };
+  for (const b of MP_BLOCK_NAMES) if (d[b] && typeof d[b].source === 'string') d[b].source = d[b].source.trim();
+  for (const b of MP_BLOCK_NAMES) if (d[b] && typeof d[b].sourceUrl === 'string') { try { d[b].sourceUrl = new URL(d[b].sourceUrl).href; } catch (e) {} }
+  const written = MP_BLOCK_NAMES.filter(function (b) { return d[b] !== undefined; });
+  let dropped = [], merged = false, droppedFields = [];
+  if (ix >= 0) {
+    if (opts.replace) {
+      dropped = MP_BLOCK_NAMES.filter(function (b) { return ds.months[ix][b] !== undefined && d[b] === undefined; });
+      ds.months[ix] = d;
+    } else {
+      const mrg = Object.assign({}, ds.months[ix]);
+      for (const b of written) {
+        const old = ds.months[ix][b] || {};
+        for (const f of Object.keys(old)) if (d[b][f] === undefined && f !== 'source' && f !== 'sourceDate' && f !== 'types') droppedFields.push(b + '.' + f);
+        if (old.types && !d[b].types) droppedFields.push(b + '.types');
+        if (old.types && d[b].types) for (const t of Object.keys(old.types)) if (d[b].types[t] === undefined) droppedFields.push(b + '.types.' + t);
+        mrg[b] = d[b];
+      }
+      ds.months[ix] = mrg; merged = true;
+    }
+  } else ds.months.push(d);
+  ds.months.sort(function (a, b) { return String(b.month).localeCompare(String(a.month)); });
+  ds.rev = curRev + 1;
+  ds.version = ds.version || 1;
+  ds.updatedAt = new Date().toISOString();
+  const ixNow = ds.months.findIndex(function (mm) { return mm.month === d.month; });
+  const monthChanged = ix < 0 || JSON.stringify(ds.months[ixNow]) !== prevStoredJson;
+  const isLatest = !!(ds.months[0] && ds.months[0].month === d.month);
+  return { status: 200, body: { ok: true, month: d.month, months: ds.months.length, rev: ds.rev, merged: merged, dropped: dropped, written: written, droppedFields: droppedFields, purged: purged, backup: !!opts.backupOk }, internal: { ds: ds, monthChanged: monthChanged, isLatest: isLatest } };
+}
+function msApplyDelete(dsIn, month, opts) {
+  const ds = msNormaliseDoc(dsIn);
+  const gate = msRevGate(ds, opts.revRaw);
+  if (gate) return gate;
+  const curRev = ds.rev || 0;
+  const matches = ds.months.filter(function (mm) { return mm && mm.month === month; }).length;
+  if (!matches) return { status: 404, body: { ok: false, error: 'not_found', month: month } };
+  if (!opts.backupOk && !opts.force) return { status: 409, body: { ok: false, error: 'backup_failed', rev: curRev } };
+  ds.months = ds.months.filter(function (mm) { return !(mm && mm.month === month); });
+  ds.rev = curRev + 1;
+  ds.version = ds.version || 1;
+  ds.updatedAt = new Date().toISOString();
+  return { status: 200, body: { ok: true, month: month, months: ds.months.length, rev: ds.rev, removed: matches, backup: !!opts.backupOk, warning: 'derived content (auto briefs, cached pages) may still reference this month' }, internal: { ds: ds } };
+}
+function msGroupMonths(months) {
+  const g = new Map();
+  for (const mm of (months || [])) { if (!mm || typeof mm.month !== 'string') continue; if (!g.has(mm.month)) g.set(mm.month, []); g.get(mm.month).push(mm); }
+  return g;
+}
+export class MarketStatsDO {
+  constructor(state, env) { this.state = state; this.env = env; this._q = null; this._testNow = null; this._kvTimeoutMs = 10000; this._opTimeoutMs = 30000; this._mirrorSuppressed = 0; }
+  _now() {
+    if (typeof this._testNow === 'number') return this._testNow;
+    try { if (this.env && this.env.LEADS && typeof this.env.LEADS.now === 'function') return this.env.LEADS.now(); } catch (e) {}
+    return Date.now();
+  }
+  _kt(p) { return msTimeout(p, this._kvTimeoutMs || 10000); }
+  async fetch(request) {
+    let payload = null;
+    try { payload = await request.json(); } catch (e) {}
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return new Response(JSON.stringify({ status: 400, body: { ok: false, error: 'bad_request' } }), { headers: { 'Content-Type': 'application/json' } });
+    const self = this;
+    /* Round 3 (L-1): the queue chains on the SETTLEMENT of _handle
+       itself, not on the caller-visible timeout race. Round 2 raced
+       _handle against the 30 s op timeout and advanced the queue
+       when the RACE settled, so a timed-out op kept running as a
+       zombie beside the next op — a late KV put from it could land
+       after (and overwrite) a newer mirror. The caller still gets
+       503 store_unavailable at _opTimeoutMs, and the timeout still
+       starts when the op STARTS (not while it waits in the queue,
+       as in round 2); the next op simply does not begin until the
+       timed-out op has actually finished. Inner timeouts
+       (_kvTimeoutMs per KV call, backup included) bound every
+       _handle, so the queue cannot wedge forever. */
+    const prev = this._q || Promise.resolve();
+    const job = prev.then(function () { return self._handle(payload); }, function () { return self._handle(payload); });
+    this._q = job.then(function () {}, function () {});
+    const visible = prev.then(function () {
+      return msTimeout(job, self._opTimeoutMs || 30000).catch(function (e) {
+        if (e && e.message === 'ms_timeout') return { status: 503, body: { ok: false, error: 'store_unavailable' } };
+        throw e;
+      });
+    });
+    try { const r = await visible; return new Response(JSON.stringify(r), { headers: { 'Content-Type': 'application/json' } }); }
+    catch (e) { return new Response(JSON.stringify({ status: 500, body: { ok: false, error: 'do_error' } }), { headers: { 'Content-Type': 'application/json' } }); }
+  }
+  /* Alarm handler (H1): fires when a coalesced/failed mirror publish
+     is due; republishes the latest committed state when dirty. */
+  async alarm() {
+    const self = this;
+    const run = function () { return self._handle({ op: 'republish' }).catch(function () { return null; }); };
+    const p = (this._q || Promise.resolve()).then(run, run);
+    this._q = p.then(function () {}, function () {});
+    try { await p; } catch (e) {}
+  }
+  async _scheduleAlarm(at) { try { if (this.state.storage.setAlarm) await this.state.storage.setAlarm(at); } catch (e) {} }
+  async _audit(entry) {
+    try {
+      const log = (await this.state.storage.get('auditLog')) || [];
+      log.push(Object.assign({ at: new Date().toISOString() }, entry));
+      while (log.length > 50) log.shift();
+      await this.state.storage.put('auditLog', log);
+    } catch (e) {}
+  }
+  _metaFor(ds, prev) {
+    const extra = {};
+    for (const k of Object.keys(ds || {})) if (k !== 'months' && k !== 'rev' && k !== 'version' && k !== 'updatedAt') extra[k] = ds[k];
+    return { version: (ds && ds.version) || 1, rev: (ds && ds.rev) || 0, updatedAt: (ds && ds.updatedAt) || null, mode: (prev && prev.mode) || 'kv', mirrorRev: prev && typeof prev.mirrorRev === 'number' ? prev.mirrorRev : ((ds && ds.rev) || 0), lastMirrorAttemptAt: (prev && prev.lastMirrorAttemptAt) || 0, mirrorFailCount: prev && typeof prev.mirrorFailCount === 'number' ? prev.mirrorFailCount : 0, mirrorDirtySince: prev && typeof prev.mirrorDirtySince === 'number' ? prev.mirrorDirtySince : null, mirrorAlerted: !!(prev && prev.mirrorAlerted), extra: extra };
+  }
+  _dsFromMeta(meta, months) {
+    const ds = Object.assign({}, meta.extra || {});
+    ds.version = meta.version || 1; ds.months = months; ds.rev = meta.rev || 0; ds.updatedAt = meta.updatedAt || null;
+    return ds;
+  }
+  /* Load committed state. Returns {ds, meta, source} where source is
+     'storage' when a v2 meta key (or a converted v1 dataset) exists,
+     'kv-seed' when falling back to the KV seed read (never persisted
+     by a read). Malformed KV seed throws, like mpReadStats. */
+  async _load() {
+    const meta = await this.state.storage.get('meta');
+    if (meta && typeof meta === 'object') {
+      const listed = await this.state.storage.list({ prefix: 'm:' });
+      const months = [];
+      const keys = Array.from(listed.keys()).sort().reverse();
+      for (const k of keys) { const v = listed.get(k); if (Array.isArray(v)) { for (const e of v) months.push(e); } else if (v && typeof v === 'object') months.push(v); }
+      return { ds: this._dsFromMeta(meta, months), meta: meta, source: 'storage' };
+    }
+    const legacy = await this.state.storage.get('dataset');
+    if (legacy && typeof legacy === 'object' && Array.isArray(legacy.months)) {
+      const ds = msNormaliseDoc(legacy);
+      const m2 = this._metaFor(ds, null);
+      await this._persistAll(ds, m2);
+      return { ds: ds, meta: m2, source: 'storage' };
+    }
+    const raw = await this._kt(this.env.LEADS.get('market:stats'));
+    if (raw === null || raw === undefined) { const empty = { version: 1, months: [], rev: 0, updatedAt: null }; return { ds: empty, meta: this._metaFor(empty, null), source: 'kv-seed' }; }
+    let ds = null;
+    try { ds = JSON.parse(raw); } catch (e) { throw new Error('market:stats is not valid JSON'); }
+    if (!ds || typeof ds !== 'object' || Array.isArray(ds) || !Array.isArray(ds.months)) throw new Error('market:stats document is malformed');
+    if (ds.rev !== undefined && !(Number.isInteger(ds.rev) && ds.rev >= 0)) throw new Error('market:stats revision is malformed');
+    const nds = msNormaliseDoc(ds);
+    return { ds: nds, meta: this._metaFor(nds, null), source: 'kv-seed' };
+  }
+  async _persistAll(ds, meta) {
+    const groups = msGroupMonths(ds.months);
+    const listed = await this.state.storage.list({ prefix: 'm:' });
+    for (const k of Array.from(listed.keys())) if (!groups.has(k.slice(2))) await this.state.storage.delete(k);
+    for (const ent of groups) { const arr = ent[1]; await this.state.storage.put('m:' + ent[0], arr.length === 1 ? arr[0] : arr); }
+    const m2 = this._metaFor(ds, meta); m2.mode = meta.mode || 'kv'; m2.mirrorRev = meta.mirrorRev; m2.lastMirrorAttemptAt = meta.lastMirrorAttemptAt || 0; m2.mirrorFailCount = meta.mirrorFailCount || 0; m2.mirrorDirtySince = typeof meta.mirrorDirtySince === 'number' ? meta.mirrorDirtySince : null; m2.mirrorAlerted = !!meta.mirrorAlerted;
+    await this.state.storage.put('meta', m2);
+    try { await this.state.storage.delete('dataset'); } catch (e) {}
+    return m2;
+  }
+  async _persistDelta(oldDs, newDs, meta) {
+    const og = msGroupMonths(oldDs.months), ng = msGroupMonths(newDs.months);
+    for (const ent of og) if (!ng.has(ent[0])) await this.state.storage.delete('m:' + ent[0]);
+    for (const ent of ng) {
+      const nv = ent[1].length === 1 ? ent[1][0] : ent[1];
+      const ov0 = og.get(ent[0]); const ov = ov0 ? (ov0.length === 1 ? ov0[0] : ov0) : undefined;
+      if (JSON.stringify(ov) !== JSON.stringify(nv)) await this.state.storage.put('m:' + ent[0], nv);
+    }
+    const m2 = this._metaFor(newDs, meta);
+    await this.state.storage.put('meta', m2);
+    return m2;
+  }
+  /* Coalesced mirror publish (H1), round-3 hardened. Returns true
+     when the mirror is current on return; false = pending.
+     - H-A: while the stored mode is 'kv' the DO is NOT the
+       authority and must NEVER write the mirror — the old path
+       owns KV then, and a stale DO snapshot landing on top of a
+       newer old-path write silently loses committed data
+       (MSDO-02 probe A). Returns true (nothing to publish)
+       without touching KV and without scheduling an alarm.
+     - M-B: a FAILED publish retries with exponential backoff
+       (2 s, 4 s, 8 s … capped at 60 s) instead of a fixed 1 s
+       forever; consecutive failures and the dirty-since time are
+       persisted in meta, and past the dirty threshold the ops
+       surface internal.alert='mirror_stale' (see _mirrorStale) so
+       the handlers raise the attention item + push and the portal
+       sees mirrorOk === false.
+     Coalescing is unchanged (at most one KV put per >=1000 ms —
+     the documented Workers KV same-key write limit) and applies
+     to attempts: a suppressed attempt is not a failure and does
+     not advance the backoff.
+     Round 4 (L-b, documented semantics): mirrorFailCount counts
+     failed publish ATTEMPTS from any path. A status/put call
+     arriving after the 1 s coalescing window retries immediately
+     rather than waiting out the alarm's backoff, so under
+     polling the count can reach the alert threshold faster than
+     the alarm schedule alone would. That is accepted: five
+     failed attempts mean the mirror really is failing, whichever
+     path observed them (pinned by T27). */
+  async _tryMirror(ds, meta, force) {
+    if (!meta) return true;
+    if ((meta.mode || 'kv') !== 'do') return true;
+    if ((meta.mirrorRev || 0) === (ds.rev || 0)) {
+      if ((meta.mirrorFailCount || 0) > 0 || meta.mirrorDirtySince) {
+        meta.mirrorFailCount = 0; meta.mirrorDirtySince = null; meta.mirrorAlerted = false;
+        try { await this.state.storage.put('meta', meta); } catch (e) {}
+      }
+      return true;
+    }
+    const now = this._now();
+    const last = meta.lastMirrorAttemptAt || 0;
+    if (now - last < MSDO_MIRROR_MIN_MS) { this._mirrorSuppressed++; await this._scheduleAlarm(last + MSDO_MIRROR_MIN_MS); return false; }
+    meta.lastMirrorAttemptAt = now;
+    try { await this.state.storage.put('meta', meta); } catch (e) {}
+    let ok = false;
+    try { await this._kt(this.env.LEADS.put('market:stats', JSON.stringify(ds))); ok = true; } catch (e) { ok = false; }
+    if (ok) {
+      meta.mirrorRev = ds.rev || 0;
+      meta.mirrorFailCount = 0; meta.mirrorDirtySince = null; meta.mirrorAlerted = false;
+      try { await this.state.storage.put('meta', meta); } catch (e) {}
+      return true;
+    }
+    meta.mirrorFailCount = (meta.mirrorFailCount || 0) + 1;
+    if (!meta.mirrorDirtySince) meta.mirrorDirtySince = now;
+    try { await this.state.storage.put('meta', meta); } catch (e) {}
+    const backoff = Math.min(MSDO_MIRROR_MIN_MS * Math.pow(2, Math.min(meta.mirrorFailCount, 6)), MSDO_MIRROR_BACKOFF_MAX_MS);
+    await this._scheduleAlarm(now + backoff);
+    return false;
+  }
+  /* M-B: the dirty threshold — MSDO_MIRROR_ALERT_FAILS consecutive
+     failed publishes, or MSDO_MIRROR_ALERT_DIRTY_MS continuously
+     dirty, means the mirror is reported stale until it heals. */
+  _mirrorStale(meta) {
+    if (!meta || (meta.mode || 'kv') !== 'do') return false;
+    if ((meta.mirrorFailCount || 0) >= MSDO_MIRROR_ALERT_FAILS) return true;
+    if (meta.mirrorDirtySince && (this._now() - meta.mirrorDirtySince) >= MSDO_MIRROR_ALERT_DIRTY_MS) return true;
+    return false;
+  }
+  /* Round 4 (M-1): the stale alert is raised HERE, by the DO
+     itself, on the publish-failure paths — not only as a flag on
+     status/put/delete responses for some later caller to act on.
+     Round 3 evaluated _mirrorStale only inside those responses,
+     and this dataset is written about once a month: between
+     writes nobody calls the DO, the alarm kept retrying in
+     silence, the public site served the stale mirror, and the
+     persisted mirrorAlerted latch was written but never read
+     (MSDO-03 M-1 / QC O-3). Now, when a publish attempt has
+     failed and the mirror is past the stale threshold and this
+     episode has not alerted yet, the DO raises the SAME
+     attention item + push the handlers raise (same kind, ref and
+     text, so the paths dedupe against each other: the handlers
+     pre-check the attention list before pushing, and
+     puAttentionAdd itself dedupes exact repeats) and sets the
+     latch BEFORE notifying, so repeated alarm retries raise
+     exactly once per episode. The latch resets when the mirror
+     heals (see _tryMirror's success paths). */
+  async _raiseMirrorStaleAlert(meta) {
+    if (!meta || meta.mirrorAlerted) return false;
+    if (!this._mirrorStale(meta)) return false;
+    meta.mirrorAlerted = true;
+    try { await this.state.storage.put('meta', meta); } catch (e) {}
+    try { await puAttentionAdd(this.env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror'); } catch (e) {}
+    try { await puNotifyPush(this.env, { title: 'Market Pulse — mirror stale', body: 'The market-stats DO mirror has not published for a while; KV readers are behind the DO state.', url: '/portal-9f3k7x2q.html' }); } catch (e) {}
+    return true;
+  }
+  async _backup(ds) {
+    if (!((ds.rev || 0) > 0 || ds.months.length > 0 || !!ds.updatedAt)) return true;
+    return await this._kt(mpBackupStats(this.env, ds));
+  }
+  async _handle(payload) {
+    const op = payload.op;
+    /* Round 3 (L-2): put/delete/route in 'kv' mode answer from the
+       DO's own meta record ONLY — no _load(), and in particular no
+       KV seed read of the full dataset. Round 2 ran the full
+       _load() for every op, so a pre-import write paid a
+       full-dataset KV read (and a malformed or unavailable KV
+       document could 503 a write the DO was only going to bounce
+       to the old path). The full load still runs for status/get/
+       import/cutover/rollback/republish, for put/delete once the
+       mode is 'do', and for the one-time legacy 'dataset'
+       conversion. */
+    if (op === 'put' || op === 'delete' || op === 'route') {
+      let metaOnly = null, legacyOnly = false;
+      try {
+        metaOnly = await this.state.storage.get('meta');
+        if (!metaOnly || typeof metaOnly !== 'object') { const lg = await this.state.storage.get('dataset'); legacyOnly = !!(lg && typeof lg === 'object'); metaOnly = null; }
+      } catch (e) { metaOnly = null; legacyOnly = true; }
+      if (!legacyOnly) {
+        const m0 = metaOnly ? (metaOnly.mode || 'kv') : 'kv';
+        if (m0 !== 'do') {
+          const src0 = metaOnly ? 'storage' : 'kv-seed';
+          if (op === 'route') return { status: 200, body: { ok: true, mode: 'kv' }, internal: { mode: 'kv', use_kv: true, source: src0 } };
+          return { status: 0, body: { ok: false, error: 'use_kv', mode: 'kv' }, internal: { use_kv: true, mode: 'kv', source: src0 } };
+        }
+      }
+    }
+    let st = null;
+    try { st = await this._load(); } catch (e) { return { status: 503, body: { ok: false, error: 'store_unavailable' } }; }
+    const ds = st.ds, meta = st.meta;
+    const mirrorState = function () { return { mirrorOk: st.source !== 'storage' ? true : (meta.mirrorRev || 0) === (ds.rev || 0), mirrorRev: st.source === 'storage' ? (meta.mirrorRev || 0) : (ds.rev || 0) }; };
+    if (op === 'status' || op === 'get') {
+      if (st.source === 'storage') await this._tryMirror(ds, meta, false);
+      const ms = mirrorState();
+      /* Round 3 (L-4): the full dataset / canonical copy ride the
+         response ONLY when the caller asks (wantDs / wantCanonical)
+         — round 2 attached up to ~8 MB to every status response.
+         M-B: the mirror failure counters always ride status so the
+         portal can surface a stale mirror. */
+      const sInt = { source: st.source, mode: meta.mode || 'kv', mirrorOk: ms.mirrorOk, mirrorRev: ms.mirrorRev, mirrorFailCount: meta.mirrorFailCount || 0, mirrorDirtySince: meta.mirrorDirtySince || null };
+      if (payload.wantDs === true) sInt.ds = ds;
+      if (payload.wantCanonical === true) sInt.canonical = msCanonical(ds);
+      if (st.source === 'storage' && this._mirrorStale(meta)) { sInt.alert = 'mirror_stale'; sInt.mirrorStale = true; }
+      return { status: 200, body: { ok: true, rev: ds.rev || 0, months: ds.months.length, updatedAt: ds.updatedAt || null }, internal: sInt };
+    }
+    if (op === 'route') {
+      const mode = meta.mode || 'kv';
+      return { status: 200, body: { ok: true, mode: mode }, internal: { mode: mode, use_kv: mode !== 'do', source: st.source } };
+    }
+    if (op === 'republish') {
+      if (st.source !== 'storage') return { status: 200, body: { ok: true, rev: ds.rev || 0, months: ds.months.length, mirror: true } };
+      /* Round 3 (H-A): republish IS a mirror write — refused while
+         the mode is 'kv', where the old path owns KV. The alarm
+         path calls this op too; in kv mode no alarm is ever
+         scheduled (see _tryMirror), and a stray one lands here
+         harmlessly. */
+      if ((meta.mode || 'kv') !== 'do') return { status: 409, body: { ok: false, error: 'republish_refused_mode_kv', rev: ds.rev || 0 }, internal: { mode: 'kv', mirrorOk: true } };
+      const ok = await this._tryMirror(ds, meta, !!payload.force);
+      if (!ok) await this._raiseMirrorStaleAlert(meta);
+      return { status: ok ? 200 : 500, body: { ok: ok, rev: ds.rev || 0, months: ds.months.length, mirror: ok } };
+    }
+    if (op === 'import') {
+      const doc = payload.doc;
+      if (!doc || typeof doc !== 'object' || Array.isArray(doc) || !Array.isArray(doc.months)) return { status: 400, body: { ok: false, error: 'validation', details: ['doc must be a market:stats document'] } };
+      const incoming = msNormaliseDoc(doc);
+      const storedRev = st.source === 'storage' ? (ds.rev || 0) : -1;
+      const refuse = (meta.mode || 'kv') === 'do' ? 'mode_do' : (storedRev > (incoming.rev || 0) && payload.allowRegress !== true ? 'regress' : null);
+      if (refuse) {
+        await this._audit({ action: 'import', result: 'refused_' + refuse, fromRev: storedRev, toRev: incoming.rev || 0, allowRegress: payload.allowRegress === true, callerKind: payload.callerKind || null });
+        return { status: 409, body: { ok: false, error: refuse === 'mode_do' ? 'import_refused_mode' : 'import_regress', rev: Math.max(storedRev, 0) }, internal: { source: st.source, mode: meta.mode || 'kv' } };
+      }
+      /* Round 3 (L-3): the DO re-validates every entry itself —
+         a caller is never trusted for entry shape. An entry the
+         storage layout would silently drop (no valid month) must
+         not bump the rev or ride the mirror, and junk-month
+         imports could otherwise make cutover report not_equal
+         forever. Nothing is persisted on a validation refusal. */
+      const valErrs = [];
+      for (let vi = 0; vi < incoming.months.length && valErrs.length < 8; vi++) {
+        const ve = mpValidateMonth(incoming.months[vi]);
+        for (let vei = 0; vei < ve.length; vei++) valErrs.push('months[' + vi + ']: ' + ve[vei]);
+      }
+      if (valErrs.length) {
+        await this._audit({ action: 'import', result: 'refused_validation', fromRev: storedRev, toRev: incoming.rev || 0, callerKind: payload.callerKind || null });
+        return { status: 400, body: { ok: false, error: 'validation', details: valErrs.slice(0, 8) }, internal: { source: st.source, mode: meta.mode || 'kv' } };
+      }
+      const mIn = this._metaFor(incoming, meta);
+      /* Round 3 (H-A): in 'kv' mode EVERY import marks the mirror
+         current — the DO is not the authority, KV already holds
+         this document (it is where the import came from), and the
+         DO must never republish over it. Round 2 only did this
+         when storage was empty; a re-import kept the old
+         mirrorRev, left the DO dirty, and a later alarm overwrote
+         newer old-path writes with the stale snapshot (probe A). */
+      if ((mIn.mode || 'kv') !== 'do') mIn.mirrorRev = incoming.rev || 0;
+      const savedMeta = await this._persistAll(incoming, mIn);
+      await this._audit({ action: 'import', result: 'ok', fromRev: storedRev, toRev: incoming.rev || 0, allowRegress: payload.allowRegress === true, callerKind: payload.callerKind || null });
+      const mirrorOk = await this._tryMirror(incoming, savedMeta, false);
+      const impInt = { source: 'storage', mode: savedMeta.mode || 'kv', mirrorOk: mirrorOk };
+      if (payload.wantDs === true) impInt.ds = incoming;
+      if (payload.wantCanonical === true) impInt.canonical = msCanonical(incoming);
+      return { status: 200, body: { ok: true, rev: incoming.rev, months: incoming.months.length, mirror: mirrorOk }, internal: impInt };
+    }
+    if (op === 'cutover') {
+      if (st.source !== 'storage') return { status: 409, body: { ok: false, error: 'not_imported' }, internal: { source: st.source } };
+      /* Round 3 (M-A): the DO reads KV ITSELF at flip time and
+         compares against that read — never against a
+         caller-supplied document. Round 2 compared against the
+         migrate route's earlier read, so an old-path write landing
+         between that read and this op flipped the mode over a
+         diverged KV (probe B: KV rev 6 vs DO rev 5, cutover 200).
+         payload.doc is still accepted for wire compatibility and
+         is IGNORED. Honest limit: KV reads are eventually
+         consistent (up to ~60 s), so this narrows the straddle
+         but cannot mathematically close it — the binding controls
+         are the DEPLOY-PLAN quiescence gate (no market writers
+         for >=60 s before cutover), the guard lock the route
+         takes around the flip, and the old path's post-put
+         re-ask alarm in the handlers. */
+      let kvDocC = null;
+      try { const rawC = await this._kt(this.env.LEADS.get('market:stats')); kvDocC = rawC ? msNormaliseDoc(JSON.parse(rawC)) : { version: 1, months: [], rev: 0, updatedAt: null }; } catch (e) { return { status: 503, body: { ok: false, error: 'store_unavailable' }, internal: { source: st.source } }; }
+      if (msCanonical(ds) !== msCanonical(kvDocC)) return { status: 409, body: { ok: false, error: 'not_equal', rev: ds.rev || 0 }, internal: { source: st.source } };
+      const prevMode = meta.mode || 'kv';
+      meta.mode = 'do';
+      await this.state.storage.put('meta', meta);
+      await this._audit({ action: 'cutover', result: 'ok', prevMode: prevMode, mode: 'do', callerKind: payload.callerKind || null });
+      return { status: 200, body: { ok: true, store: 'do', prevMode: prevMode, equal: true, rev: ds.rev || 0, months: ds.months.length }, internal: { prevMode: prevMode, mode: 'do', source: st.source } };
+    }
+    if (op === 'rollback') {
+      if (st.source === 'storage') await this._tryMirror(ds, meta, true);
+      let kvDoc = null;
+      try { const raw = await this._kt(this.env.LEADS.get('market:stats')); kvDoc = raw ? msNormaliseDoc(JSON.parse(raw)) : { version: 1, months: [], rev: 0, updatedAt: null }; } catch (e) { return { status: 503, body: { ok: false, error: 'store_unavailable' } }; }
+      /* Round 3 (H-A consequence): the mirror_stale guard protects
+         the do -> kv flip (the mirror must carry the DO's state
+         before KV becomes authoritative again). Already in 'kv'
+         mode there is nothing to flip and the DO snapshot may
+         legitimately lag KV — refusing would strand the operator,
+         so the no-op flip succeeds. */
+      if (st.source === 'storage' && (meta.mode || 'kv') === 'do' && msCanonical(kvDoc) !== msCanonical(ds)) {
+        await this._audit({ action: 'rollback', result: 'refused_mirror_stale', prevMode: meta.mode || 'kv', callerKind: payload.callerKind || null });
+        return { status: 409, body: { ok: false, error: 'mirror_stale', rev: ds.rev || 0 }, internal: { mirrorOk: false, mode: meta.mode || 'kv' } };
+      }
+      const prevMode = meta.mode || 'kv';
+      meta.mode = 'kv';
+      if (st.source === 'storage') await this.state.storage.put('meta', meta);
+      await this._audit({ action: 'rollback', result: 'ok', prevMode: prevMode, mode: 'kv', callerKind: payload.callerKind || null });
+      return { status: 200, body: { ok: true, store: 'kv', prevMode: prevMode }, internal: { prevMode: prevMode, mode: 'kv', mirrorOk: true } };
+    }
+    if (op === 'put' || op === 'delete') {
+      const mode = meta.mode || 'kv';
+      if (mode !== 'do') return { status: 0, body: { ok: false, error: 'use_kv', mode: 'kv' }, internal: { use_kv: true, mode: 'kv', source: st.source } };
+      if (st.source === 'storage') await this._tryMirror(ds, meta, false);
+      /* M5 size guard on the incoming entry (fail closed). */
+      if (op === 'put') {
+        const entryBytes = msByteLen(JSON.stringify(payload.entry || {}));
+        if (entryBytes > MSDO_ENTRY_MAX_BYTES) return { status: 503, body: { ok: false, error: 'dataset_too_large' }, internal: { alert: 'size_guard', committed: false } };
+      }
+      /* Round 3 (L-3): the DO re-validates the entry itself
+         (defence in depth behind the handler's own validation,
+         which runs first in production). Round 2 trusted the
+         caller: an entry with no valid month was stored, bumped
+         the rev and rode the mirror while the storage layout
+         silently dropped it on read-back. Runs AFTER the size
+         guard above, so an oversize entry still fails closed
+         with dataset_too_large, and BEFORE the gates, so an
+         invalid entry performs zero backup writes like any other
+         rejection. */
+      if (op === 'put') {
+        const veP = mpValidateMonth(payload.entry || {});
+        if (veP.length) return { status: 400, body: { ok: false, error: 'validation', details: veP.slice(0, 8) }, internal: { committed: false } };
+      }
+      if (op === 'delete' && !MP_MONTH_RE.test(String(payload.month || ''))) {
+        return { status: 400, body: { ok: false, error: 'validation', details: ['month must be YYYY-MM'] }, internal: { committed: false } };
+      }
+      /* M4 phase 1: gates only — a rejected op performs ZERO backup writes. */
+      const gate = op === 'put'
+        ? msGatePut(ds, payload.entry || {}, { revRaw: payload.revRaw === undefined ? null : payload.revRaw, confirmAllowed: !!payload.confirmAllowed })
+        : msGateDelete(ds, String(payload.month || ''), { revRaw: payload.revRaw === undefined ? null : payload.revRaw });
+      if (gate) return gate;
+      /* M4 phase 2: backup only after every gate passed. A backup
+         TIMEOUT is a 503 store_unavailable (M7), never a silent
+         backupOk=false. */
+      let backupOk = false;
+      try { backupOk = await this._backup(ds); } catch (e) { return { status: 503, body: { ok: false, error: 'store_unavailable' }, internal: { committed: false } }; }
+      const res = op === 'put'
+        ? msApplyPut(ds, payload.entry || {}, { revRaw: payload.revRaw === undefined ? null : payload.revRaw, confirmAllowed: !!payload.confirmAllowed, replace: !!payload.replace, force: !!payload.force, backupOk: backupOk })
+        : msApplyDelete(ds, String(payload.month || ''), { revRaw: payload.revRaw === undefined ? null : payload.revRaw, force: !!payload.force, backupOk: backupOk });
+      if (res.status !== 200) return res;
+      const totalBytes = msByteLen(JSON.stringify(res.internal.ds));
+      if (totalBytes > MSDO_TOTAL_MAX_BYTES) return { status: 503, body: { ok: false, error: 'dataset_too_large' }, internal: { alert: 'size_guard', committed: false } };
+      const savedMeta = await this._persistDelta(ds, res.internal.ds, meta);
+      const mirrorOk = await this._tryMirror(res.internal.ds, savedMeta, false);
+      if (!mirrorOk) await this._raiseMirrorStaleAlert(savedMeta);
+      res.internal.committed = true;
+      res.internal.mirrorOk = mirrorOk;
+      res.internal.mode = 'do';
+      res.internal.source = 'storage';
+      if (!backupOk && !!payload.force) res.internal.forceUsed = true;
+      if (totalBytes >= MSDO_TOTAL_WARN_BYTES) res.internal.alert = 'size_warning';
+      /* Round 4 (L-c): mirror staleness rides its OWN flag — round
+         3 set only internal.alert, so a simultaneous size_warning
+         masked mirror_stale on the same response (MSDO-03 O-2).
+         The alert value keeps its round-3 precedence; the flag is
+         always present when the mirror is stale. */
+      if (this._mirrorStale(savedMeta)) res.internal.mirrorStale = true;
+      if (this._mirrorStale(savedMeta) && !res.internal.alert) res.internal.alert = 'mirror_stale';
+      await this._audit({ action: op, result: 'ok', rev: res.internal.ds.rev, callerKind: payload.callerKind || null, forceUsed: !!res.internal.forceUsed });
+      /* Round 3 (L-4): the full dataset rides the response only
+         when the caller asked for it (the PUT handler passes
+         wantDs for the market brief). */
+      if (payload.wantDs !== true) delete res.internal.ds;
+      return res;
+    }
+    return { status: 400, body: { ok: false, error: 'validation', details: ['unknown op'] } };
+  }
+}
+/* Worker-side DO plumbing. There is NO routing-flag read: handlers
+   always call the DO and obey internal.use_kv (H2). The KV key
+   cfg:marketstats, when the migrate route writes it after a
+   DO-side flip, is INFORMATIONAL ONLY (operator observability) and
+   must never route traffic. */
+async function msDoCall(env, payload, timeoutMs) {
+  if (!env || !env.MARKET_STATS_DO || typeof env.MARKET_STATS_DO.get !== 'function') throw new Error('do_unavailable');
+  const stub = env.MARKET_STATS_DO.get(env.MARKET_STATS_DO.idFromName(MSDO_DO_NAME));
+  /* Round 4 (L-a): the wait is bounded END-TO-END. Round 3 had
+     no timeout here at all: the DO's caller-visible race answers
+     at _opTimeoutMs, but only once the op STARTS — a caller
+     queued behind a wedged op (an op whose _handle never
+     settles, e.g. on a hung state.storage call, which the _kt
+     KV timeouts do not bound) waited forever, and its handler
+     hung with it. The whole call (queue wait + op + body read)
+     is now raced against MSDO_CALL_TIMEOUT_MS (an explicit
+     timeoutMs may be passed by tests); on expiry the fetch is
+     aborted and this throws ms_timeout, which every caller
+     already maps to 503 store_unavailable. The wedged op itself
+     is NOT cancelled — a DO queue cannot be preempted from
+     outside — the bound makes the failure visible and retryable
+     instead of silent. */
+  const limit = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : MSDO_CALL_TIMEOUT_MS;
+  const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const call = (async function () {
+    const resp = await stub.fetch('https://market-stats-do/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctl ? ctl.signal : undefined });
+    return await resp.json();
+  })();
+  let out = null;
+  try { out = await msTimeout(call, limit); }
+  catch (e) { if (ctl) { try { ctl.abort(); } catch (e2) {} } throw e; }
+  if (!out || typeof out.status !== 'number' || !out.body) throw new Error('do_bad_response');
+  return out;
+}
+// MSDO-END
+
+
 async function handleRequest(request, env, ctx) {
     const origin = request.headers.get('Origin');
     const url = new URL(request.url);
@@ -27850,6 +28533,93 @@ async function handleRequest(request, env, ctx) {
       await env.LEADS.put('lead:' + recDL.id, JSON.stringify(recDL));
       await idxAdd(env, 'leads', recDL.id);
       return json({ ok: true, stored: true }, 200, origin);
+    }
+    /* Pack MARKET-STATS-DO (round 2): migration + cutover control
+       for the market-stats Durable Object. The DO owns the routing
+       mode; this route only ASKS the DO (status / import / verify /
+       cutover / rollback / republish) — cutover and rollback flip
+       the DO's stored mode atomically inside its serial queue, and
+       the cfg:marketstats KV key written afterwards is an
+       INFORMATIONAL reflection for operators only; it never routes
+       traffic. Admission (M9): the dedicated secret in
+       cfg:marketstats-migrate {secret} when that key carries one,
+       falling back to cfg:internal only when the dedicated key is
+       absent (deploy compatibility); status reports which admission
+       is in force, never the value. Closed-by-default (round 3,
+       M-C): if cfg:marketstats-migrate is ABSENT, every action
+       except status answers 410 route_closed (round 2 left the
+       route fully open on the shared cfg:internal secret in that
+       state, cutover and allowRegress import included); when the
+       key exists, mutating actions require open === true. The key
+       CANNOT be created through /api/admin/config — CFG_KEYS does
+       not list 'marketstats-migrate' (verified in the base) — so
+       the operator sets it by direct KV put. Mode changes are
+       audited inside the DO (auditLog, with prevMode). */
+    if (path === '/api/internal/market-stats/migrate' && request.method === 'POST') {
+      let bdMS = null;
+      try { bdMS = await request.json(); } catch (e) {}
+      const actMS = bdMS && typeof bdMS.action === 'string' ? bdMS.action : '';
+      const migCfgMS = await env.LEADS.get('cfg:marketstats-migrate', { type: 'json' }).catch(() => null);
+      const dedicatedMS = !!(migCfgMS && migCfgMS.secret);
+      let secCfgMS = dedicatedMS ? migCfgMS : null;
+      if (!secCfgMS) secCfgMS = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
+      if (!secCfgMS || !secCfgMS.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
+      const isecMS = request.headers.get('X-Internal-Secret') || '';
+      if (!isecMS || !timingSafeEqual(isecMS, String(secCfgMS.secret))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+      /* Round 3 (M-C): an absent cfg:marketstats-migrate key means
+         CLOSED for everything except status. */
+      if ((!migCfgMS || migCfgMS.open !== true) && actMS !== 'status') return json({ ok: false, error: 'route_closed' }, 410, origin);
+      const reflectMS = async function (store, rev) { try { await env.LEADS.put(MSDO_FLAG_KEY, JSON.stringify({ store: store, at: new Date().toISOString(), via: 'migrate-route', informational: true, rev: rev || 0 })); } catch (e) {} };
+      if (actMS === 'republish') {
+        let repMS = null;
+        try { repMS = await msDoCall(env, { op: 'republish', force: true, callerKind: 'migrate' }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+        return json(repMS.body, repMS.status, origin);
+      }
+      if (actMS === 'status' || actMS === 'verify' || actMS === 'import' || actMS === 'cutover' || actMS === 'rollback') {
+        let kvMS = null;
+        try { kvMS = msNormaliseDoc(await mpReadStats(env)); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+        kvMS.months.sort(function (a, b) { return String(b.month).localeCompare(String(a.month)); });
+        if (actMS === 'import') {
+          let impMS = null;
+          try { impMS = await msDoCall(env, { op: 'import', doc: kvMS, allowRegress: !!(bdMS && bdMS.allowRegress === true), callerKind: 'migrate' }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+          if (impMS.status !== 200) return json(impMS.body, impMS.status, origin);
+        }
+        if (actMS === 'cutover') {
+          /* Round 3 (M-A): the flip runs under the marketstats
+             guard lock, and the DO reads KV itself at flip time —
+             kvMS above is display data, NOT the equality proof, and
+             is no longer passed. The lock is a KV check-then-put
+             token lock: it narrows the straddle window but is NOT
+             atomic (the base's own R3-W1b note records it failing
+             to serialise truly-parallel isolates on staging, and it
+             fails open on KV errors). The binding control is the
+             DEPLOY-PLAN quiescence gate: no market writers for
+             >=60 s before this call. */
+          const cutLockMS = await wsafGuardAcquire(env, 'marketstats', 30);
+          if (!cutLockMS) return json({ ok: false, error: 'in_flight' }, 409, origin);
+          try {
+            let cutMS = null;
+            try { cutMS = await msDoCall(env, { op: 'cutover', callerKind: 'migrate' }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+            if (cutMS.status !== 200) return json(cutMS.body, cutMS.status, origin);
+            await reflectMS('do', cutMS.body.rev || 0);
+            return json({ ok: true, store: 'do', prevMode: cutMS.internal.prevMode, equal: true, rev: cutMS.body.rev || 0, months: cutMS.body.months }, 200, origin);
+          } finally { await wsafGuardRelease(env, 'marketstats', cutLockMS); }
+        }
+        if (actMS === 'rollback') {
+          let rbMS = null;
+          try { rbMS = await msDoCall(env, { op: 'rollback', callerKind: 'migrate' }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+          if (rbMS.status !== 200) return json(rbMS.body, rbMS.status, origin);
+          await reflectMS('kv', kvMS.rev || 0);
+          return json({ ok: true, store: 'kv', prevMode: rbMS.internal.prevMode }, 200, origin);
+        }
+        let getMS = null, storeMS = 'unknown';
+        try { getMS = await msDoCall(env, { op: 'status', wantCanonical: true }); if (getMS.internal && getMS.internal.mode) storeMS = getMS.internal.mode === 'do' ? 'do' : 'kv'; } catch (e) { getMS = null; }
+        if (!getMS) return json({ ok: true, action: actMS, store: 'unknown', dedicatedSecret: dedicatedMS }, 200, origin);
+        if (getMS.status !== 200) return json(getMS.body, getMS.status, origin);
+        const eqMS = !!(getMS.internal && getMS.internal.canonical === msCanonical(kvMS));
+        return json({ ok: true, action: actMS, store: storeMS, equal: eqMS, rev: kvMS.rev || 0, months: kvMS.months.length, doRev: getMS.body.rev, doMonths: getMS.body.months, source: (getMS.internal && getMS.internal.source) || null, mirrorOk: getMS.internal ? !!getMS.internal.mirrorOk : null, mirrorRev: getMS.internal ? getMS.internal.mirrorRev : null, mirrorFailCount: getMS.internal ? (getMS.internal.mirrorFailCount || 0) : null, mirrorDirtySince: getMS.internal ? (getMS.internal.mirrorDirtySince || null) : null, routeOpen: !!(migCfgMS && migCfgMS.open === true), dedicatedSecret: dedicatedMS }, 200, origin);
+      }
+      return json({ ok: false, error: 'validation', details: ['action must be status|import|verify|cutover|rollback|republish'] }, 400, origin);
     }
     if (path === '/api/internal/session-check' && request.method === 'POST') {
       const icfgS = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
@@ -39814,6 +40584,69 @@ async function handleRequest(request, env, ctx) {
            read -> rev/jump check -> write sequence below, acquired
            BEFORE the dataset read and released in the finally at the
            end of this handler (the settings/config pattern). */
+        /* Pack MARKET-STATS-DO (round 2, H2): the handler ALWAYS
+           calls the single MarketStatsDO instance first. The DO owns
+           the routing mode in its own storage: mode 'kv' answers
+           internal.use_kv (no data touched) and the verbatim old
+           path below runs; mode 'do' applies the write inside the
+           DO (serial by construction — no guard lock, no retry loop,
+           no verify read). The DO returns the exact response body
+           the old path would have produced; the brief decision rides
+           its committed state (GW-02 M1 cannot recur), and a
+           confirm_jump refused to a SERVICE caller raises the portal
+           attention alert + Web Push the monthly job needs (GW-02
+           M5). A DO failure is a fail-closed 503, never a silent
+           fall-back to the racy path. M10: ?force=1 is honoured in
+           the DO path for SESSION callers only — a service caller's
+           force is dropped to false before the DO call (the old kv
+           path below is untouched); whenever force is actually used
+           an attention entry is written (internal.forceUsed).
+           M8 contract: 5xx = outcome unknown; take the authoritative
+           rev from the 409 body / status op, never the cached
+           public GET. The brief fires off internal.committed &&
+           monthChanged && isLatest, regardless of HTTP status. */
+        let msRes = null;
+        try { msRes = await msDoCall(env, { op: 'put', entry: d, wantDs: true, revRaw: url.searchParams.get('rev'), confirmAllowed: !!(msSession && url.searchParams.get('confirm') === '1'), replace: url.searchParams.get('replace') === '1', force: !!(msSession && url.searchParams.get('force') === '1'), callerKind: msSession ? 'session' : 'service' }); }
+        catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+        if (!(msRes.internal && msRes.internal.use_kv)) {
+          if (msRes.body && msRes.body.error === 'confirm_jump' && !msSession) {
+            /* Round 3 (L-5): puAttentionAdd dedupes the item but
+               puNotifyPush does not — a refused service PUT retried
+               by the monthly job pushed on EVERY refusal. The push
+               now fires only when this refusal actually creates the
+               attention item (same kind+ref not already listed). */
+            try {
+              const attCJ = await puAttentionList(env);
+              const hasCJ = (attCJ || []).some(function (a) { return a && a.kind === 'market-stats' && a.ref === 'msconfirm:' + d.month; });
+              if (!hasCJ) {
+                ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: a service-token PUT for ' + d.month + ' was refused by the jump gate (confirm_jump) — a human must confirm it with an admin session; service tokens cannot confirm. ' + ((msRes.body.details || []).join('; ')).slice(0, 200), 'msconfirm:' + d.month));
+                ctx.waitUntil(puNotifyPush(env, { title: 'Market Pulse — human confirm needed', body: ('A service-token PUT for ' + d.month + ' was refused by the jump gate (confirm_jump); a human must confirm it with an admin session.').slice(0, 300), url: '/portal-9f3k7x2q.html' }));
+              }
+            } catch (e) {}
+          }
+          if (msRes.internal && msRes.internal.alert === 'mirror_stale') {
+            /* Round 3 (M-B): the mirror has been dirty past the
+               alert threshold — raise the attention item + push
+               (push only when the item is newly created, as L-5). */
+            try {
+              const attMir = await puAttentionList(env);
+              const hasMir = (attMir || []).some(function (a) { return a && a.kind === 'market-stats' && a.ref === 'msmirror'; });
+              if (!hasMir) {
+                ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror'));
+                ctx.waitUntil(puNotifyPush(env, { title: 'Market Pulse — mirror stale', body: 'The market-stats DO mirror has not published for a while; KV readers are behind the DO state.', url: '/portal-9f3k7x2q.html' }));
+              }
+            } catch (e) {}
+          } else if (msRes.internal && msRes.internal.alert) {
+            try { ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: dataset size guard — ' + msRes.internal.alert + ' on PUT for ' + d.month + '; see the MARKET-STATS-DO size thresholds.', 'mssize:' + d.month)); } catch (e) {}
+          }
+          if (msRes.internal && msRes.internal.forceUsed) {
+            try { ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: ?force=1 was used on PUT for ' + d.month + ' (backup unavailable; overwrite proceeded on force).', 'msforce:' + d.month)); } catch (e) {}
+          }
+          if (msRes.internal && msRes.internal.committed && msRes.internal.monthChanged && msRes.internal.isLatest) {
+            try { ctx.waitUntil(brainMarketBrief(env, { auto: true, ds: msRes.internal.ds, month: d.month })); } catch (e) {}
+          }
+          return json(msRes.body, msRes.status, origin);
+        }
         const msLock = await wsafGuardAcquire(env, 'marketstats', 15);
         if (!msLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
@@ -39978,6 +40811,29 @@ async function handleRequest(request, env, ctx) {
         if (ds.months[0] && ds.months[0].month === d.month && monthChanged) {
           try { ctx.waitUntil(brainMarketBrief(env, { auto: true, ds: ds, month: d.month })); } catch (e) {}
         }
+        /* Pack MARKET-STATS-DO round 3 (M-A): straddle re-ask.
+           This write committed on the old path under the guard
+           lock — but the lock is not atomic across isolates and KV
+           is eventually consistent, so a cutover could have flipped
+           the DO's mode while this write was in flight; the DO
+           would then be missing this rev and its mirror could
+           later overwrite it. Re-ask the DO: if the mode is now
+           'do', this commit straddled the flip — raise the alarm
+           so the operator reconciles (re-import/verify) before the
+           mirror can clobber it. Best-effort by design (a failed
+           re-ask never fails a committed write); the binding
+           control remains the DEPLOY-PLAN quiescence gate. */
+        try {
+          const rtMS = await msDoCall(env, { op: 'route' });
+          if (rtMS.internal && rtMS.internal.mode === 'do') {
+            const attSt = await puAttentionList(env);
+            const hasSt = (attSt || []).some(function (a) { return a && a.kind === 'market-stats' && a.ref === 'msstraddle:' + d.month; });
+            if (!hasSt) {
+              ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: STRADDLE — a KV-path PUT for ' + d.month + ' (rev ' + ds.rev + ') landed while the DO mode was flipping to do; the DO may be missing it. Save the current KV market:stats doc, then re-apply via the normal DO PUT path. Do not import (refused in do mode), roll back or force-republish.', 'msstraddle:' + d.month));
+              ctx.waitUntil(puNotifyPush(env, { title: 'Market Pulse — cutover straddle', body: ('A KV-path PUT for ' + d.month + ' committed across the DO cutover; reconcile via the migrate route.').slice(0, 300), url: '/portal-9f3k7x2q.html' }));
+            }
+          }
+        } catch (e) {}
         return json({ ok: true, month: d.month, months: ds.months.length, rev: ds.rev, merged: msDone.merged, dropped: msDone.dropped, written: written, droppedFields: msDone.droppedFields, purged: msDone.purged, backup: msDone.backupOk }, 200, origin);
         } finally { await wsafGuardRelease(env, 'marketstats', msLock); }
       }
@@ -39991,6 +40847,28 @@ async function handleRequest(request, env, ctx) {
         /* Pack R3-W1 (R3-W-01): same 'marketstats' guard lock as the
            PUT — acquired BEFORE the dataset read, released in the
            finally at the end of this handler. */
+        /* Pack MARKET-STATS-DO (round 2, H2): same DO-first
+           delegation as the PUT above — the DO owns the mode; mode
+           'kv' answers use_kv and the verbatim old path below runs.
+           The DO's delete is one serial transition, so the response
+           is the committed outcome — GW-02 M2's false 409 has no
+           retry loop left to occur in. Session-only admission above
+           is unchanged (DELETE never accepted the scoped service
+           token, and still does not), so ?force=1 here is already
+           session-only; a used force raises the same attention entry
+           as the PUT path (M10). */
+        let msResD = null;
+        try { msResD = await msDoCall(env, { op: 'delete', month: month, revRaw: url.searchParams.get('rev'), force: url.searchParams.get('force') === '1', callerKind: 'session' }); }
+        catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+        if (!(msResD.internal && msResD.internal.use_kv)) {
+          if (msResD.internal && msResD.internal.forceUsed) {
+            try { ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: ?force=1 was used on DELETE for ' + month + ' (backup unavailable; delete proceeded on force).', 'msforce:' + month)); } catch (e) {}
+          }
+          if (msResD.internal && msResD.internal.alert === 'mirror_stale') {
+            try { ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror')); } catch (e) {}
+          }
+          return json(msResD.body, msResD.status, origin);
+        }
         const msDelLock = await wsafGuardAcquire(env, 'marketstats', 15);
         if (!msDelLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
@@ -40063,6 +40941,21 @@ async function handleRequest(request, env, ctx) {
           if (vds && (vds.rev || 0) === ds.rev && !vds.months.some(function (mm) { return mm && mm.month === month; })) msDelDone = msDelLast;
         }
         if (!msDelDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        /* Pack MARKET-STATS-DO round 3 (M-A): straddle re-ask —
+           same reasoning as the PUT above: if the DO's mode has
+           flipped to 'do' while this delete committed on the old
+           path, raise the alarm so the operator reconciles. */
+        try {
+          const rtMSD = await msDoCall(env, { op: 'route' });
+          if (rtMSD.internal && rtMSD.internal.mode === 'do') {
+            const attStD = await puAttentionList(env);
+            const hasStD = (attStD || []).some(function (a) { return a && a.kind === 'market-stats' && a.ref === 'msstraddle:' + month; });
+            if (!hasStD) {
+              ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: STRADDLE — a KV-path DELETE for ' + month + ' (rev ' + msDelDone.ds.rev + ') landed while the DO mode was flipping to do; the DO may still carry this month. Save the current KV market:stats doc, then re-apply via the normal DO DELETE path. Do not import (refused in do mode), roll back or force-republish.', 'msstraddle:' + month));
+              ctx.waitUntil(puNotifyPush(env, { title: 'Market Pulse — cutover straddle', body: ('A KV-path DELETE for ' + month + ' committed across the DO cutover; reconcile via the migrate route.').slice(0, 300), url: '/portal-9f3k7x2q.html' }));
+            }
+          }
+        } catch (e) {}
         return json({ ok: true, month: month, months: msDelDone.ds.months.length, rev: msDelDone.ds.rev, removed: msDelDone.matches, backup: msDelDone.backupOk, warning: 'derived content (auto briefs, cached pages) may still reference this month' }, 200, origin);
         } finally { await wsafGuardRelease(env, 'marketstats', msDelLock); }
       }
