@@ -19799,20 +19799,35 @@ async function acadRevokeSessions(env, ne, exceptKey) {
   // snapshotted BEFORE the first attempt; if a faulted attempt
   // (null, its landed chunk deletions discarded with the null)
   // preceded the successful retry, the reported count is raised
-  // to the snapshot diff so it covers EVERY chunk this
-  // revocation actually deleted (pre-R22: 50 reported of 150
-  // deleted, surfaced by the purge as sessionsRevoked). The
-  // retry's own count remains the floor. acadSessionDeleteForEmail
+  // to the snapshot diff so it covers every chunk this revocation
+  // actually deleted in the no-concurrent-mint shape; under a
+  // concurrent mint during the faulted revoke the diff shrinks by
+  // the minted count and the retry's own count remains the floor,
+  // so the reported count can understate the deleted rows by up
+  // to the minted count (disclosed shape, BUILD-REPORT residual
+  // (f)) (pre-R22: 50 reported of 150 deleted, surfaced by the
+  // purge as sessionsRevoked). acadSessionDeleteForEmail
   // and its probe span are byte-untouched (N2 unmoved — this is
   // accounting, not the probe's result-set bound).
   const rvDb = acadD1(env);
   let rvPreCount = null;
   if (rvDb) { try { const rc = await rvDb.prepare('SELECT COUNT(*) AS c FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).first(); if (rc && Number.isFinite(Number(rc.c))) rvPreCount = Number(rc.c); } catch (e) {} }
+  // Pack R23-05 (R22-05): the snapshot is also taken by ROW
+  // IDENTITY — the live token_hash set before the first attempt
+  // (same live filter, minus the excepted session). A live-count
+  // diff credits a session that merely EXPIRES inside the retry
+  // window to the revocation; the identity diff below cannot (an
+  // expired row still stands in the table, so it is present, not
+  // deleted). Null when the identity snapshot could not be taken
+  // — the count diff above then remains the fallback.
+  let rvPreHashes = null;
+  if (rvDb) { try { const rh = await rvDb.prepare('SELECT token_hash FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).all(); const rhRows = (rh && rh.results) || []; const rvEp = exceptKey ? acadParseKey(exceptKey) : null; const rvExceptHash = (rvEp && rvEp.fam === 'session') ? rvEp.hash : null; rvPreHashes = rhRows.map(function (r) { return r.token_hash; }).filter(function (h) { return h !== rvExceptHash; }); } catch (e) { rvPreHashes = null; } }
   let d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey);
   if (d1Removed === null && acadD1(env)) {
     for (let rvR = 0; rvR < 8 && d1Removed === null; rvR++) { await r3Sleep(25 + rvR * 25); d1Removed = await acadSessionDeleteForEmail(env, ne, exceptKey); }
     if (d1Removed === null) throw new Error('acad_revoke_d1_failed');
-    if (rvPreCount !== null && rvDb) { try { const pc = await rvDb.prepare('SELECT COUNT(*) AS c FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).first(); if (pc && Number.isFinite(Number(pc.c))) { const rvTot = rvPreCount - Number(pc.c); if (rvTot > d1Removed) d1Removed = rvTot; } } catch (e) {} }
+    if (rvPreHashes !== null && rvDb) { try { let rvStill = 0; for (let rvCi = 0; rvCi < rvPreHashes.length; rvCi += 100) { const rvChunk = rvPreHashes.slice(rvCi, rvCi + 100); const rvPh = rvChunk.map(function () { return '?'; }).join(','); const rvPr = await rvDb.prepare('SELECT token_hash FROM student_sessions WHERE email = ? AND token_hash IN (' + rvPh + ')').bind(ne, ...rvChunk).all(); rvStill += ((rvPr && rvPr.results) || []).length; } const rvTotId = rvPreHashes.length - rvStill; if (rvTotId > d1Removed) d1Removed = rvTotId; } catch (e) {} }
+    else if (rvPreCount !== null && rvDb) { try { const pc = await rvDb.prepare('SELECT COUNT(*) AS c FROM student_sessions WHERE email = ? AND (expires_at IS NULL OR expires_at > ?)').bind(ne, Date.now()).first(); if (pc && Number.isFinite(Number(pc.c))) { const rvTot = rvPreCount - Number(pc.c); if (rvTot > d1Removed) d1Removed = rvTot; } } catch (e) {} }
   }
   if (d1Removed !== null) {
     removed += d1Removed;
@@ -19925,11 +19940,32 @@ async function acadRevokeSetPwTokens(env, ne) {
     // probed set is a completed revocation. Exhaustion surfaces
     // exactly as R21-03 built it (cap class rethrown through the
     // EXISTING classifier, otherwise acad_revoke_setpw_failed).
-    let lastErr = null, probed = null;
+    // Pack R23-02 (R22-02): the probed set is anchored at this
+    // revocation's START. rpAnchorMs is captured BEFORE the first probe attempt and the
+    // probe is bounded by the tokens' own mint bound (exp_ms = mint
+    // instant + ACAD_SETPW_TTL_MS, set in the mint's own insert) and by
+    // a rowid anchor (rpAnchorRid: MAX(rowid) read inside the bounded
+    // loop before the first probe completes). A mint completing at
+    // least 1 ms after the anchor capture is excluded by the exp bound
+    // alone, whatever its rowid; a mint inserted after the anchor read
+    // whose row has not reused an existing rowid is also excluded by
+    // the rowid bound inside the same millisecond. A mint completing
+    // INSIDE the anchor's own millisecond is separable by neither bound
+    // — its exp_ms EQUALS the bound (the probe's <= admits it) and,
+    // because the mint's own retire-old delete can free the anchor
+    // rowid first, its rowid can be reused at or below the anchor — so
+    // such a mint can still be probed-in and swept (disclosed residual
+    // shape; the window is the single millisecond of the anchor
+    // capture, and no wider window exists).
+    // Pre-R23 the set was taken at the first SUCCESSFUL probe
+    // and such a mint was swept.
+    const rpAnchorMs = Date.now();
+    let lastErr = null, probed = null, rpAnchorRid = null;
     for (let rpR = 0; rpR < 9; rpR++) {
       if (rpR) await wsafRmwPause(25 + (rpR - 1) * 25);
       try {
-        if (probed === null) { const pr = await db.prepare('SELECT token_hash FROM setpw_tokens WHERE email = ?').bind(ne).all(); probed = ((pr && pr.results) || []).map(function (r) { return r.token_hash; }); if (!probed.length) return; }
+        if (rpAnchorRid === null) { const am = await db.prepare('SELECT COALESCE(MAX(rowid), 0) AS m FROM setpw_tokens').bind().first(); rpAnchorRid = Number(am && am.m) || 0; }
+        if (probed === null) { const pr = await db.prepare('SELECT token_hash FROM setpw_tokens WHERE email = ? AND exp_ms <= ? AND rowid <= ?').bind(ne, rpAnchorMs + ACAD_SETPW_TTL_MS, rpAnchorRid).all(); probed = ((pr && pr.results) || []).map(function (r) { return r.token_hash; }); if (!probed.length) return; }
         const ph = probed.map(function () { return '?'; }).join(',');
         await db.prepare('DELETE FROM setpw_tokens WHERE email = ? AND token_hash IN (' + ph + ')').bind(ne, ...probed).run(); return;
       } catch (e) { lastErr = e; }
@@ -19937,9 +19973,22 @@ async function acadRevokeSetPwTokens(env, ne) {
     if (acadStoreCapError(lastErr)) throw lastErr;
     throw new Error('acad_revoke_setpw_failed');
   }
+  // Pack R23-03 (R22-03): the scan's DELETE is bound to this
+  // revocation's start anchor — listAllKeys accumulates the key
+  // list over paginated list calls (it is not taken once), so a
+  // mint inserting mid-pagination would otherwise be read,
+  // matched and deleted. Each candidate record's own exp (mint
+  // instant + ACAD_SETPW_TTL_MS, carried in the record) must not
+  // exceed the anchor bound; a record minted at least 1 ms after
+  // the anchor is skipped whenever its key was listed. A record
+  // minted inside the anchor's own millisecond carries exp EQUAL
+  // to the bound and is deleted if listed (disclosed residual,
+  // BUILD-REPORT §3). In KV posture this leg remains the
+  // standing best-effort class shape.
+  const rpKvAnchorExp = Date.now() + ACAD_SETPW_TTL_MS;
   for (const k of await listAllKeys(env, 'acsetpw:', 1000)) {
     const rec = await acadRawGet(env, k.name, { type: 'json' }).catch(() => null);
-    if (rec && normEmail(rec.email || '') === ne) {
+    if (rec && normEmail(rec.email || '') === ne && !(Number(rec.exp) > rpKvAnchorExp)) {
       let delErr = null, delOk = false;
       for (let rdR = 0; rdR < 9 && !delOk; rdR++) { if (rdR) await wsafRmwPause(25 + (rdR - 1) * 25); try { await acadRawDelete(env, k.name); delOk = true; } catch (e) { delErr = e; } }
       if (!delOk) { if (acadStoreCapError(delErr)) throw delErr; throw new Error('acad_revoke_setpw_failed'); }
@@ -22311,7 +22360,19 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
     }
   } else {
     for (let round = 0; round < 8 && !attemptDone; round++) {
-      const fresh = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
+      // Pack R23-01 (R22-01): a FAULTED fresh read fails the round
+      // CLOSED — pre-R23 the catch-to-null made a fault
+      // indistinguishable from an empty record, the candidate was
+      // built from that empty base and whole-record PUT over the
+      // standing one, deleting a previously counted attempt (the
+      // count rewound 2 -> 1) while the leg's own cover-verify
+      // passed trivially against itself (fault-as-absence, the
+      // R21-03 shape). A completed read returning null remains a
+      // legitimate empty record. In KV posture this leg stays the
+      // standing best-effort class shape.
+      let fresh = null, freshReadOk = false;
+      try { fresh = await acadKvGet(env, arecKey, { type: 'json' }); freshReadOk = true; } catch (e) {}
+      if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
       if (hasEntry(fresh)) { alreadyCounted = true; attemptDone = true; break; }
       const cand = buildArec(fresh);
       await acadKvPut(env, arecKey, JSON.stringify(cand)); // a thrown put propagates, as the pre-R15 whole-doc put did
@@ -22362,7 +22423,17 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
   }
   if (!progDone) {
     for (let round = 0; round < 8 && !progDone; round++) {
-      const fresh = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
+      // Pack R23-01 (R22-01): same fail-closed rule on the
+      // progress leg — pre-R23 a faulted fresh read was treated
+      // as an empty progress doc and the candidate built from it
+      // was whole-record PUT, erasing another lesson's standing
+      // progress (fault-as-absence). A faulted read is now a
+      // failed round (re-read next round); a completed null read
+      // keeps first-write behaviour. In KV posture this leg stays
+      // the standing best-effort class shape.
+      let fresh = null, freshReadOk = false;
+      try { fresh = await acadKvGet(env, progKey, { type: 'json' }); freshReadOk = true; } catch (e) {}
+      if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
       const cand = buildProg(fresh);
       if (!cand) { progApplied = true; progDone = true; break; }
       await acadKvPut(env, progKey, JSON.stringify(cand)); // a thrown put propagates, as the pre-R15 whole-doc put did
@@ -32428,6 +32499,17 @@ async function handleRequest(request, env, ctx) {
         // an admin re-mint; blocked/conflict carry tokenRestored.
         if (!spwRes.ok) {
           let spwRestored = false;
+          // Pack R23-04 (R22-04): spwUnverified marks the
+          // landed-but-unverified sub-case — a restore put LANDED
+          // but every verify read faulted, so no completed read
+          // ever confirmed or contradicted it. The answer then
+          // carries the third, honest state
+          // tokenRestored:'unverified' (and retryable:true for
+          // the storage_unavailable answer) instead of the false
+          // tokenRestored:false. Distinct from residual (d),
+          // whose puts all throw: there spwUnverified stays false
+          // and the answer is unchanged.
+          let spwUnverified = false;
           if (trec && trec.email && Number(trec.exp) > Date.now()) {
             // Pack R22-02 (R21-02): the restore is GATED — a put
             // that LANDS is never re-put. Pre-R22 the loop re-put
@@ -32449,17 +32531,19 @@ async function handleRequest(request, env, ctx) {
               let spwPutLanded = false;
               try { await acadRawPut(env, tkey, JSON.stringify({ email: trec.email, exp: Number(trec.exp) }), Math.max(1, Math.ceil((Number(trec.exp) - Date.now()) / 1000))); spwPutLanded = true; } catch (e) {}
               if (!spwPutLanded) continue;
+              let spwVerifyReadOk = false;
               for (let rvR = 0; rvR < 3 && !spwRestored; rvR++) {
                 if (rvR) await wsafRmwPause(25);
                 let back = null, readOk = false;
                 try { back = await acadRawGet(env, tkey, { type: 'json' }); readOk = true; } catch (e) {}
-                if (readOk) { if (back && normEmail(back.email || '') === normEmail(trec.email) && Number(back.exp) === Number(trec.exp)) spwRestored = true; break; }
+                if (readOk) { spwVerifyReadOk = true; if (back && normEmail(back.email || '') === normEmail(trec.email) && Number(back.exp) === Number(trec.exp)) spwRestored = true; break; }
               }
+              if (!spwRestored && !spwVerifyReadOk) spwUnverified = true;
               break;
             }
           }
-          if (spwRes.error === 'storage_unavailable') return spwRestored ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : json({ ok: false, error: 'storage_unavailable', retryable: false, tokenRestored: false }, 503, origin);
-          return json({ ok: false, error: spwRes.error === 'blocked' ? 'blocked' : 'setpw_conflict', tokenRestored: spwRestored }, spwRes.error === 'blocked' ? 403 : 409, origin);
+          if (spwRes.error === 'storage_unavailable') return spwRestored ? json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin) : spwUnverified ? json({ ok: false, error: 'storage_unavailable', retryable: true, tokenRestored: 'unverified' }, 503, origin) : json({ ok: false, error: 'storage_unavailable', retryable: false, tokenRestored: false }, 503, origin);
+          return json({ ok: false, error: spwRes.error === 'blocked' ? 'blocked' : 'setpw_conflict', tokenRestored: spwRestored ? true : (spwUnverified ? 'unverified' : false) }, spwRes.error === 'blocked' ? 403 : 409, origin);
         } // Pack R19-05 (R18-05): cap posture (the storage_unavailable mapping itself is unchanged)
         const ne2 = normEmail(rec.email);
         await acadRevokeSessions(env, ne2, null); // every old session dies
