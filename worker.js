@@ -22433,7 +22433,18 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
   const pA = dbA ? acadParseKey(arecKey) : null;
   if (dbA && pA && pA.fam === 'attempt') {
     for (let round = 0; round < 40 && !attemptDone; round++) {
-      const curStr = await acadKvGet(env, arecKey).catch(() => null);
+      // Pack R26-02 (R25-02): a FAULTED attempt-leg read sets the
+      // R23-04 fault tracker (fcFaulted/fcLastErr — pre-R26 this
+      // leg's catch-to-null never set it, so the exhaustion throw
+      // could not reach this leg) and fails the round CLOSED: no
+      // conditional write is issued on a faulted read (pre-R26
+      // the null-base candidate's INSERT...DO NOTHING no-oped
+      // against the standing row for all 40 rounds and the leg
+      // exhausted silently). A completed read returning null
+      // remains a legitimate absent record (first-write INSERT).
+      let curStr = null, curReadOk = false;
+      try { curStr = await acadKvGet(env, arecKey); curReadOk = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
+      if (!curReadOk) { await r3Sleep(Math.min(25 + round * 25, 200)); continue; }
       const curDoc = (typeof curStr === 'string') ? acadJParse(curStr) : null;
       if (hasEntry(curDoc)) { alreadyCounted = true; attemptDone = true; break; }
       const newDoc = buildArec(curDoc);
@@ -22566,7 +22577,26 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
   // cap-shaped fault rethrows through the EXISTING classifier
   // posture and any other fault throws
   // acad_finish_counters_exhausted — never a silent success.
-  if ((!attemptDone || !progDone) && fcFaulted) {
+  // Pack R26-01 (R25-01): exhaustion of ANY class surfaces —
+  // pre-R26 this throw required fcFaulted, so exhaustion by pure
+  // CONTENTION (KV: every read completed, the candidate never
+  // covered across all 8 rounds; D1: every CAS UPDATE completed
+  // with changes=0 across all 40 windows) returned NORMALLY with
+  // the counters unapplied, and the winner route then sealed the
+  // stored result final:true — foreclosing the R5-W2-01 repair
+  // path, which triggers only on final===false, and making the
+  // loss permanent. Now a leg that ends unapplied after its
+  // bounded loop throws regardless of class: a cap-shaped last
+  // fault still rethrows through the EXISTING classifier above
+  // (the route's 503 discipline), and every other exhaustion —
+  // faulted or contention-only — throws
+  // acad_finish_counters_exhausted. The winner route already
+  // treats a counters throw as non-final, so this throw is what
+  // keeps the repair path reachable; no exactly-once claim is
+  // made for the KV posture (the standing §8 class) — the claim
+  // is only that exhaustion is never again silent behind a
+  // sealed success.
+  if (!attemptDone || !progDone) {
     if (fcLastErr && acadStoreCapError(fcLastErr)) throw fcLastErr;
     throw new Error('acad_finish_counters_exhausted');
   }
@@ -22624,8 +22654,15 @@ async function tutorVerifyLog(env, outcome) {
     // snapshot leg's already-landed check (a fresh snapBase whose
     // history already contains snapItemJson ends the append
     // without re-appending). If this round's fresh read already
-    // COVERS the previous round's candidate, that candidate's PUT
-    // landed — its settle verify2 faulted after the PUT — so
+    // COVERS the previous round's candidate, a doc covering that
+    // candidate stands — in the normal case because its PUT
+    // landed and its settle verify2 faulted after the PUT;
+    // strictly, coverage is this loop's counter predicate, not
+    // identity: a rival's byte-identical increment covering the
+    // same counters is indistinguishable from this loop's own
+    // landing and is treated as the landing (the R25 delta's
+    // disclosed collapse — the two increments coincide in the
+    // standing values rather than summing) — so
     // return WITHOUT re-applying the non-idempotent +1, which
     // would count one logical increment twice. "Covers" is this
     // loop's own covers() predicate applied to prevCand: the
@@ -22641,8 +22678,21 @@ async function tutorVerifyLog(env, outcome) {
     const cand = Object.assign({}, cur);
     cand.drafts = (cand.drafts || 0) + 1;
     if (field) cand[field] = (cand[field] || 0) + 1;
-    try { await acadRawPut(env, key, JSON.stringify(cand), 45 * 86400); } catch (e) { return; }
+    // Pack R26-03 (REQC-N1, verdict (a) FIX): prevCand is
+    // remembered BEFORE the PUT and a THROWING PUT fails the
+    // round instead of returning — pre-R26 the catch { return; }
+    // fired before prevCand was ever assigned, so one PUT fault
+    // dropped the increment silently (neither applied nor
+    // signalled) and a landed-and-threw PUT could never be
+    // recognised. Failing the round lets the next round's landed
+    // check decide: a fresh read covering prevCand means the PUT
+    // landed despite the throw (return, no re-apply); a fresh
+    // read not covering it means the PUT never landed (re-apply
+    // exactly once). Persistent PUT throws exhaust the bounded
+    // loop and return in the loop's pre-existing silent idiom
+    // (watch item (j) family) — after 8 attempts, not 1.
     prevCand = cand;
+    try { await acadRawPut(env, key, JSON.stringify(cand), 45 * 86400); } catch (e) { await r3Sleep(25 + round * 25); continue; }
     const covers = function (doc) { return !!(doc && (Number(doc.drafts) || 0) >= cand.drafts && (!field || (Number(doc[field]) || 0) >= cand[field])); };
     const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
     if (covers(verify)) {
