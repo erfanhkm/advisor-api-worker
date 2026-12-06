@@ -21972,6 +21972,12 @@ async function tutorBankQuestionsBatch(env, lang, qids, firstIndex) {
   }
   return out;
 }
+// GV-FIX-5b (GVFIX-05 Low 3): ONE shared matcher for corpus
+// lesson-section tags (‘m4-l1:trap’, ‘m4-l1:example’), used by both
+// the chat-offer resolution and the practice route. (Not
+// ACADEMY_VIDEO_LESSON_RE — that is a generic lesson-slug shape.)
+const TUTOR_LESSON_TAG_RE = /^m([0-8])-l(\d+)(?::|$)/;
+function tutorLessonTagMatch(tag) { return TUTOR_LESSON_TAG_RE.exec(tag); }
 function tutorTagTokens(tag) { return String(tag || '').toLowerCase().split(/[^a-z0-9]+/).filter(Boolean); }
 async function tutorBankByConcept(env, lang, concept) {
   // Lesson concept tags and question concepts use the same words in
@@ -32492,7 +32498,35 @@ async function handleRequest(request, env, ctx) {
         if (concept && !refusalOutcome) await tutorRecordMisconception(env, ne, concept, lessonId || citations[0] || null);
         const chatResp = { ok: true, reply: reply, citations: citations, remainingToday: Math.max(0, caps.perStudent - usedS), voiceEnabled: tutorVoiceCfg(cfg).enabled, verify: verifyOutcome };
         if (refusalOutcome) chatResp.notCovered = true;
-        if (practiceConcept && !refusalOutcome) chatResp.practiceOffer = { concept: practiceConcept };
+        if (practiceConcept && !refusalOutcome) {
+          // GV-FIX-5 (GW-03 M4): only offer a concept the practice
+          // route can fulfil. Corpus concept tags are language-
+          // neutral ASCII slugs in both corpora (census: 0 non-ASCII
+          // in 164 FA tags / 680 EN tags / 659 EN bank concepts),
+          // but a share name lesson sections or meta topics with no
+          // bank questions (71 of 164 FA tags, 344 of 680 EN tags
+          // resolve to nothing) — offering one verbatim sent the
+          // student to no_questions_for_concept. Resolve through
+          // the practice route’s own chain: concept pool first,
+          // then the tag’s lesson pool; offer the served concept,
+          // else no offer.
+          let offerConcept = null;
+          try {
+            const pcLow = String(practiceConcept).toLowerCase();
+            if ((await tutorBankByConcept(env, 'en', pcLow)).length) offerConcept = practiceConcept;
+            else {
+              const tlM = tutorLessonTagMatch(pcLow);
+              if (tlM) {
+                const bixO = await tutorBankIndex(env, 'en');
+                if (bixO && bixO.qmeta) {
+                  const lq = Object.keys(bixO.qmeta).filter(function (x) { return bixO.qmeta[x] && bixO.qmeta[x].l === ('m' + tlM[1] + '-l' + tlM[2]); }).sort();
+                  if (lq.length) offerConcept = bixO.qmeta[lq[0]].c || null;
+                }
+              }
+            }
+          } catch (e) { console.error(JSON.stringify({ event: 'tutor_practice_offer_resolve_failed', error: (e && e.name) || 'Error', reason: 'offer_resolve_failed' })); }
+          if (offerConcept) chatResp.practiceOffer = { concept: offerConcept };
+        }
         return json(chatResp, 200, origin);
       }
       if (path === '/api/academy/tutor/history' && request.method === 'GET') {
@@ -33791,6 +33825,21 @@ async function handleRequest(request, env, ctx) {
         let concept = d.concept ? String(d.concept).trim().toLowerCase().slice(0, 80) : '';
         let pool = [];
         if (concept) pool = await tutorBankByConcept(env, 'en', concept);
+        if (!pool.length && concept) {
+          // GV-FIX-5 (GW-03 M4): a corpus lesson-section tag
+          // (‘m4-l1:trap’, ‘m4-l1:example’) names a lesson, not a bank
+          // concept — token-set matching against question concepts
+          // can never resolve it (34 of 164 FA corpus tags, 166 of
+          // 680 EN tags). Serve the tag’s own lesson instead of
+          // falling through to no_questions_for_concept for a
+          // concept the tutor itself offered.
+          const tlM = tutorLessonTagMatch(concept);
+          if (tlM) {
+            const tlid = 'm' + tlM[1] + '-l' + tlM[2];
+            pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x] && bix.qmeta[x].l === tlid; }).sort();
+            if (pool.length) concept = bix.qmeta[pool[0]].c || concept;
+          }
+        }
         if (!pool.length && d.lessonId && ACADEMY_VIDEO_LESSON_RE.test(String(d.lessonId))) {
           const lid = String(d.lessonId).toLowerCase();
           pool = Object.keys(bix.qmeta).filter(function (x) { return bix.qmeta[x] && bix.qmeta[x].l === lid; }).sort();
