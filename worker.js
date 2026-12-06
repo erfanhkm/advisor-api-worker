@@ -22334,6 +22334,13 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
   const already0 = hasEntry(arec0);
   if (!already0 && onFirstCount) await onFirstCount();
   let alreadyCounted = already0, attemptDone = already0;
+  // Pack R24-02/R24-04 (R23-01/R23-04): faulted-read tracking for
+  // the KV legs below — a faulted read fails its round (R23-01)
+  // and, if a leg exhausts with its increment unapplied after
+  // faulted reads, the exhaustion surfaces instead of returning
+  // silently (R23-04). fcLastErr keeps the most recent fault so a
+  // cap-shaped one can rethrow through the existing classifier.
+  let fcFaulted = false, fcLastErr = null;
   // ---- attempt record: per-attempt conditional append ----
   const dbA = acadD1(env);
   const pA = dbA ? acadParseKey(arecKey) : null;
@@ -22371,7 +22378,7 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
       // legitimate empty record. In KV posture this leg stays the
       // standing best-effort class shape.
       let fresh = null, freshReadOk = false;
-      try { fresh = await acadKvGet(env, arecKey, { type: 'json' }); freshReadOk = true; } catch (e) {}
+      try { fresh = await acadKvGet(env, arecKey, { type: 'json' }); freshReadOk = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
       if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
       if (hasEntry(fresh)) { alreadyCounted = true; attemptDone = true; break; }
       const cand = buildArec(fresh);
@@ -22379,9 +22386,19 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
       const verify = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
       if (verify && r15HistoryCovers(verify, cand)) {
         await r3Sleep(350);
-        const verify2 = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
-        if (!verify2) { attemptDone = true; break; }
-        if (r15HistoryCovers(verify2, cand)) { attemptDone = true; break; }
+        // Pack R24-02 (R23-01): a FAULTED verify2 read fails the
+        // round — pre-R24 the catch-to-null made a fault
+        // indistinguishable from an absent record and BOTH were
+        // treated as SETTLED, so a rival's stale-base PUT inside
+        // the 350 ms settle window silently dropped this
+        // attempt's increment behind a successful finish. A
+        // completed verify2 returning null does not settle
+        // either: after a covered verify, an absent record means
+        // the candidate was deleted inside the window. Only a
+        // completed verify2 that COVERS the candidate settles.
+        let verify2 = null, verify2Ok = false;
+        try { verify2 = await acadKvGet(env, arecKey, { type: 'json' }); verify2Ok = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
+        if (verify2Ok && verify2 && r15HistoryCovers(verify2, cand)) { attemptDone = true; break; }
       }
       await r3Sleep(25 + round * 25);
     }
@@ -22432,7 +22449,7 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
       // keeps first-write behaviour. In KV posture this leg stays
       // the standing best-effort class shape.
       let fresh = null, freshReadOk = false;
-      try { fresh = await acadKvGet(env, progKey, { type: 'json' }); freshReadOk = true; } catch (e) {}
+      try { fresh = await acadKvGet(env, progKey, { type: 'json' }); freshReadOk = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
       if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
       const cand = buildProg(fresh);
       if (!cand) { progApplied = true; progDone = true; break; }
@@ -22440,12 +22457,31 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
       const verify = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
       if (verify && r15ProgCovers(verify, cand, lessonId, attemptId)) {
         await r3Sleep(350);
-        const verify2 = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
-        if (!verify2) { progApplied = true; progDone = true; break; }
-        if (r15ProgCovers(verify2, cand, lessonId, attemptId)) { progApplied = true; progDone = true; break; }
+        // Pack R24-02 (R23-01): same verify2 discipline on the
+        // progress leg — a faulted verify2 fails the round and a
+        // completed null verify2 does not settle; only a
+        // completed verify2 covering the candidate settles, so a
+        // rival PUT inside the settle window can no longer drop
+        // this increment behind a progApplied:true success.
+        let verify2 = null, verify2Ok = false;
+        try { verify2 = await acadKvGet(env, progKey, { type: 'json' }); verify2Ok = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
+        if (verify2Ok && verify2 && r15ProgCovers(verify2, cand, lessonId, attemptId)) { progApplied = true; progDone = true; break; }
       }
       await r3Sleep(25 + round * 25);
     }
+  }
+  // Pack R24-04 (R23-04): exhaustion under faulted reads
+  // SURFACES — pre-R24 the R22-01 fail-closed rounds protected
+  // the standing records but the legs then ended silently:
+  // acadFinishCounters returned normally with the counters
+  // never applied and the finish answered 200. Now, when a leg
+  // ends unapplied after faulted reads in this call, the last
+  // cap-shaped fault rethrows through the EXISTING classifier
+  // posture and any other fault throws
+  // acad_finish_counters_exhausted — never a silent success.
+  if ((!attemptDone || !progDone) && fcFaulted) {
+    if (fcLastErr && acadStoreCapError(fcLastErr)) throw fcLastErr;
+    throw new Error('acad_finish_counters_exhausted');
   }
   const arecFin = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
   const progFin = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
@@ -22876,14 +22912,30 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
   const stripeClaim = await acadStripeClaim(env, claimKey, sess.id || null);
   if (stripeClaim.result === 'duplicate') return { status: 200, body: { ok: true, duplicate: true } };
   if (stripeClaim.result !== 'claimed') return { status: 500, body: { ok: false, error: 'claim_failed' } }; // no proven claim, no enrolment — Stripe retries
-  try {
-    const out = await academyStripeEnrol(env, sess, evt.id, evt.created, ip);
-    if (out.status >= 400) await acadStripeClaimRelease(env, claimKey, stripeClaim); // refuse cleanly: release OUR claim so the retry can succeed
-    return out;
-  } catch (e) {
-    await acadStripeClaimRelease(env, claimKey, stripeClaim);
-    return { status: 500, body: { ok: false, error: 'processing_failed' } };
+  // Pack R24-01 (R23-02): the release is composed ONCE. Pre-R24
+  // the route called acadStripeClaimRelease in both the >=400
+  // branch and the catch, neither guarded — on release
+  // exhaustion the first throw fell into the catch, the release
+  // ran a SECOND time (18 DELETE attempts), and the second
+  // throw replaced the enrol's answer while the claim stayed
+  // standing, so a redelivery met duplicate (200) and the event
+  // was never reprocessed. Now the enrol outcome is captured
+  // first and the release is invoked exactly once, guarded: on
+  // exhaustion a cap-shaped fault rethrows (the EXISTING
+  // acadStoreCapError classifier posture — the dispatch answers
+  // 503 storage_unavailable) and any other fault answers 500
+  // processing_failed / retryable:true, so Stripe retries the
+  // ORIGINAL event instead of accepting this delivery's answer.
+  let whOut = null, whErr = null;
+  try { whOut = await academyStripeEnrol(env, sess, evt.id, evt.created, ip); } catch (e) { whErr = e; }
+  if (whErr || (whOut && whOut.status >= 400)) {
+    try { await acadStripeClaimRelease(env, claimKey, stripeClaim); } catch (relErr) {
+      if (acadStoreCapError(relErr)) throw relErr;
+      return { status: 500, body: { ok: false, error: 'processing_failed', retryable: true } };
+    }
+    if (whErr) return { status: 500, body: { ok: false, error: 'processing_failed' } };
   }
+  return whOut;
 }
 
 async function buildContacts(env) {
@@ -32510,6 +32562,15 @@ async function handleRequest(request, env, ctx) {
           // whose puts all throw: there spwUnverified stays false
           // and the answer is unchanged.
           let spwUnverified = false;
+          // Pack R24-03 (R23-03): spwBlocked marks the restore
+          // refused/undone because the student's FRESH record is
+          // blocked — the restore re-checks standing status
+          // (below), aligned with the R16-03/R17-01 discipline
+          // whose acadAdminStudentMutate compute rejects blocked
+          // students. The answer then stays
+          // tokenRestored:false: no live token is left for a
+          // blocked student by this restore.
+          let spwBlocked = false;
           if (trec && trec.email && Number(trec.exp) > Date.now()) {
             // Pack R22-02 (R21-02): the restore is GATED — a put
             // that LANDS is never re-put. Pre-R22 the loop re-put
@@ -32528,6 +32589,14 @@ async function handleRequest(request, env, ctx) {
             // best-effort class shape (no CAS); D1 is exact.
             for (let rsR = 0; rsR < 9 && !spwRestored; rsR++) {
               if (rsR) await wsafRmwPause(25 + (rsR - 1) * 25);
+              // Pack R24-03 (R23-03): no restore put for a
+              // student whose fresh record is blocked — a block
+              // that completed before this put (its revoke ran
+              // while the token was already claimed and found
+              // nothing) must not be defeated by the restore.
+              let spwStuPre = null, spwStuPreOk = false;
+              try { spwStuPre = await academyGet(env, trec.email); spwStuPreOk = true; } catch (e) {}
+              if (spwStuPreOk && spwStuPre && spwStuPre.status === 'blocked') { spwBlocked = true; break; }
               let spwPutLanded = false;
               try { await acadRawPut(env, tkey, JSON.stringify({ email: trec.email, exp: Number(trec.exp) }), Math.max(1, Math.ceil((Number(trec.exp) - Date.now()) / 1000))); spwPutLanded = true; } catch (e) {}
               if (!spwPutLanded) continue;
@@ -32538,7 +32607,19 @@ async function handleRequest(request, env, ctx) {
                 try { back = await acadRawGet(env, tkey, { type: 'json' }); readOk = true; } catch (e) {}
                 if (readOk) { spwVerifyReadOk = true; if (back && normEmail(back.email || '') === normEmail(trec.email) && Number(back.exp) === Number(trec.exp)) spwRestored = true; break; }
               }
-              if (!spwRestored && !spwVerifyReadOk) spwUnverified = true;
+              // Pack R24-03 (R23-03): the verify re-checks the
+              // student's standing status, not only the token's
+              // presence — if the fresh record is blocked, the
+              // landed put is REMOVED and the restore does not
+              // stand (a block landing inside the put->verify
+              // window, or completing just before the put, can
+              // no longer leave a live token for a blocked
+              // student). An unreadable student record keeps the
+              // pre-R24 verify outcome exactly.
+              let spwStuPost = null, spwStuPostOk = false;
+              try { spwStuPost = await academyGet(env, trec.email); spwStuPostOk = true; } catch (e) {}
+              if (spwStuPostOk && spwStuPost && spwStuPost.status === 'blocked') { spwBlocked = true; spwRestored = false; spwUnverified = false; try { await acadRawDelete(env, tkey); } catch (e) {} }
+              else if (!spwRestored && !spwVerifyReadOk) spwUnverified = true;
               break;
             }
           }
