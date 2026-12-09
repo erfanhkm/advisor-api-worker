@@ -32680,6 +32680,28 @@ async function handleRequest(request, env, ctx) {
         // Pack MyViewingsFix: no emailVerified gate here either (see
         // the GET route above) — userAuth + the rec.email ownership
         // check immediately below are the access control.
+        /* Pack R10-S1 (VIEW-RACE): per-record guard — the SAME
+           'viewing:' lock the admin PATCH route takes — around the
+           whole read -> mutate -> put below (the lead-PATCH
+           discipline, R3-W1; released in the finally at this branch's
+           end). Gate fold M1: existence/ownership are pre-checked on
+           an unlocked read BEFORE the guard is taken (zero guard
+           writes on a 404) and the record is re-read inside the
+           lock; the two routes are serialised by a best-effort guard
+           (KV eventual consistency — see wsafGuardAcquire).
+           The ownership / state / past checks and every
+           side-effect decision (slot claim/release, calendar delete /
+           patch, reschedule mail) are computed INSIDE the lock from
+           the record state this request's own write lands on: a
+           reschedule that loses to a cancel never claims the new
+           slot, and a cancel that loses to a confirm never releases
+           one. Contention is an honest retryable 409 ('in_flight'),
+           never a silent success. */
+        const recPre = await env.LEADS.get('viewing:' + uvm[1], { type: 'json' });
+        if (!recPre || recPre.email !== email) return json({ ok: false, error: 'not_found' }, 404, origin);
+        const vwLock = await wsafGuardAcquire(env, 'viewing:' + uvm[1], 15);
+        if (!vwLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         const rec = await env.LEADS.get('viewing:' + uvm[1], { type: 'json' });
         if (!rec || rec.email !== email) return json({ ok: false, error: 'not_found' }, 404, origin);
         let d = null;
@@ -32724,6 +32746,7 @@ async function handleRequest(request, env, ctx) {
         const home2 = rec.listingId ? catalogByMls(rec.listingId) : null;
         await queueMail(env, { kind: 'viewing', to: email, lang: rec.lang || 'en', name: rec.name, ref: rec.id, date: ndate, time: ntime, listing: home2 ? { mls: home2.mls, street: home2.street, city: home2.city } : null });
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'viewing:' + uvm[1], vwLock); }
       }
 
       // ---- viewings (public booking) ----
@@ -38512,8 +38535,34 @@ async function handleRequest(request, env, ctx) {
       }
       const vwm = path.match(/^\/api\/admin\/viewings\/([A-Za-z0-9_-]+)$/);
       if (vwm && request.method === 'PATCH') {
-        let d = null;
-        try { d = await request.json(); } catch (e) {}
+        /* Pack R10-S1 (VIEW-RACE): per-record guard around the whole
+           read -> mutate -> put below — the lead-PATCH discipline
+           (R3-W1, wsafGuardAcquire on 'viewing:'+id, released in the
+           finally at this branch's end). Gate fold M1: existence,
+           record-parse and d.status validation run on an unlocked
+           read BEFORE the guard is taken (zero guard writes on a
+           404/500/400) and the record is re-read inside the lock.
+           The visitor cancel/reschedule
+           route takes the SAME lock, so an admin status change and a
+           visitor change are serialised by a best-effort guard rather
+           than interleaving on stale snapshots and silently
+           overwriting each other while their slot /
+           calendar / confirm-mail side effects fire from the losing
+           snapshot. Contention is an honest retryable 409
+           ('in_flight', the lead-PATCH shape), never a silent success. */
+        let dPre = null;
+        try { dPre = await request.json(); } catch (e) {}
+        const rawPre = await env.LEADS.get('viewing:' + vwm[1]);
+        if (!rawPre) return json({ ok: false, error: 'not_found' }, 404, origin);
+        let recPre = null;
+        try { recPre = JSON.parse(rawPre); } catch (e) {}
+        if (!recPre) return json({ ok: false, error: 'corrupt' }, 500, origin);
+        const stPre = String((dPre || {}).status || '').toLowerCase();
+        if (!['new', 'confirmed', 'done', 'cancelled'].includes(stPre)) return json({ ok: false, error: 'validation' }, 400, origin);
+        const vwLock = await wsafGuardAcquire(env, 'viewing:' + vwm[1], 15);
+        if (!vwLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        let d = dPre;
         const raw = await env.LEADS.get('viewing:' + vwm[1]);
         if (!raw) return json({ ok: false, error: 'not_found' }, 404, origin);
         let rec = null;
@@ -38546,6 +38595,7 @@ async function handleRequest(request, env, ctx) {
         }
         if (cancelEv && ctx && ctx.waitUntil) ctx.waitUntil(Promise.resolve(gcalDeleteEvent(env, cancelEv)).catch(function () {}));
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'viewing:' + vwm[1], vwLock); }
       }
 
       // ---- admin: registered visitors (summary) + delete / ban by email ----
