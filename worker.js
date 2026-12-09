@@ -41445,9 +41445,20 @@ async function handleRequest(request, env, ctx) {
            still missing the POST aborts 503 backup_incomplete
            BEFORE the backup, the authoritative write and the part
            deletes, so a part is never deleted against a backup
-           that does not contain it. */
+           that does not contain it.
+           R10-S2 (V1): the part probes no longer swallow a throw
+           into null — a faulted probe is not evidence of absence.
+           The probes run un-caught inside this block and the
+           block's catch now aborts the POST 503
+           backup_probe_failed BEFORE the backup, the authoritative
+           write and the part deletes; only a null returned by a
+           SUCCESSFUL probe counts as "no part" (a lagged successful
+           read stays the platform's best-effort posture). The
+           merged-read legs keep their catches: a faulted merged
+           read still surfaces as a missing part field and aborts
+           503 backup_incomplete via cfgBkPartMissing above. */
         let cfgBkRaw = cfgPrevS;
-        if (key === 'r2' || key === 'b2') { try { const cfgPkBk = await env.LEADS.get('cfg:' + key + ':keyId').catch(function () { return null; }); const cfgPaBk = await env.LEADS.get('cfg:' + key + ':appKey').catch(function () { return null; }); if (cfgPkBk || cfgPaBk) { const cfgBkPartMissing = function (m) { return !m || (cfgPkBk && !m.keyId) || (cfgPaBk && !m.appKey); }; let cfgMergedBk = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgBkPartMissing(cfgMergedBk)) cfgMergedBk = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgBkPartMissing(cfgMergedBk)) return json({ ok: false, error: 'backup_incomplete' }, 503, origin); if (Object.keys(cfgMergedBk).length > 0) cfgBkRaw = JSON.stringify(cfgMergedBk); } } catch (e) {} }
+        if (key === 'r2' || key === 'b2') { try { const cfgPkBk = await env.LEADS.get('cfg:' + key + ':keyId'); const cfgPaBk = await env.LEADS.get('cfg:' + key + ':appKey'); if (cfgPkBk || cfgPaBk) { const cfgBkPartMissing = function (m) { return !m || (cfgPkBk && !m.keyId) || (cfgPaBk && !m.appKey); }; let cfgMergedBk = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgBkPartMissing(cfgMergedBk)) cfgMergedBk = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgBkPartMissing(cfgMergedBk)) return json({ ok: false, error: 'backup_incomplete' }, 503, origin); if (Object.keys(cfgMergedBk).length > 0) cfgBkRaw = JSON.stringify(cfgMergedBk); } } catch (e) { return json({ ok: false, error: 'backup_probe_failed' }, 503, origin); } }
         const cfgBk = await wsafCfgBackup(env, 'cfg:' + key, cfgBkRaw, 'config_set'); // Pack W-SAFETY (C-01): backup-before-write (cfgbackup:cfg:<key>:<ts>, newest 5, 90-day TTL)
         await siteKvPut(env, 'cfg:' + key, JSON.stringify(cfgWriteVal), { baseHash: cfgPrevS ? await sha256hex(cfgPrevS) : null }); // Pack SiteKvSpillway: only allow-listed non-secret cfg (cfg:platform) actually spills; secret-bearing keys degrade to the raw put inside siteKvPut
         /* Pack R8-U13FIX2: for r2/b2 the POST is an authoritative
