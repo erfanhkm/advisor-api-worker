@@ -2252,10 +2252,6 @@ async function prFetchJsonT(u, headers) {
     return { ok: true, data: await r.json() };
   } catch (e) { return { ok: false, data: null }; }
 }
-async function prFetchJson(u, headers) {
-  const t = await prFetchJsonT(u, headers);
-  return t.ok ? t.data : null;
-}
 function prCleanEcho(s) {
   // visitor/upstream strings echoed into a response (PR-01 L1): strip
   // control characters and angle brackets; renderers escape regardless.
@@ -8047,10 +8043,6 @@ async function eb7AllRecordsC(env, opts) {
   }
   return { rows: out, complete: cov.complete, incompleteStores: cov.incompleteStores };
 }
-async function eb7AllRecords(env) {
-  const r = await eb7AllRecordsC(env);
-  return r.rows;
-}
 /* ---------- Write-time identity index (Pack EB-7-FIX-P0) ----------
    ident:<normKey> -> {key, refs[], at}. The verdict's structural
    fix for the capped-scan identity problem: a person's records are
@@ -9100,10 +9092,6 @@ async function eb7PrivacyGatherC(env, normKey, opts) {
   const userEmails = [];
   for (const row of got.rows) if (row.ref.indexOf('user:') === 0 && row.rec.email) userEmails.push(String(row.rec.email).trim().toLowerCase());
   return { identity: { key: normKey, canonical: (got.alias && got.alias.canonical) || normKey, refs: Object.keys(records) }, records: records, rows: got.rows, allKeys: Array.from(allKeys), leadIds: leadIds, userEmails: Array.from(new Set(userEmails)), radarAnon: radarAnon, complete: cov.complete, incompleteStores: cov.incompleteStores, ambiguous: !!got.ambiguous, neighbours: got.neighbours || [] };
-}
-async function eb7PrivacyGather(env, normKey) {
-  const g = await eb7PrivacyGatherC(env, normKey);
-  return { identity: g.identity, records: g.records, rows: g.rows };
 }
 /* Classification shared by preview and execute: every gathered ref
    gets exactly one disposition. SHARED-RECORD RULE (Pack
@@ -23250,12 +23238,6 @@ async function tutorCallElevenLabs(vc, text, lang) {
    Stripe retries rather than risking a double enrolment. */
 const STRIPE_SIG_TOLERANCE_SEC = 300;
 async function stripeCfg(env) { try { return await env.LEADS.get('cfg:stripe', { type: 'json' }); } catch (e) { return null; } }
-function stripeB64ToBytes(b64) {
-  const bin = atob(String(b64 || ''));
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
 async function stripeHmacSha256Hex(secret, payload) {
   const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
   const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
@@ -23642,20 +23624,6 @@ function vanNowParts() {
 function addDaysYmd(ymd, days) {
   const p = String(ymd || '').split('-');
   const t = Date.UTC(+p[0] || 1970, ((+p[1] || 1) - 1), +p[2] || 1) + (days || 0) * 86400000;
-  return new Date(t).toISOString().slice(0, 10);
-}
-/* Pack PM8b (#41 minor): the STRICT sibling — addDaysYmd's silent
-   fallbacks (+p[1]||1 etc.) turn malformed input into a plausible
-   WRONG date instead of an error. In-repo callers that already hold
-   a validated YMD use this: invalid input returns null so the caller
-   decides, never a fabricated date. addDaysYmd itself is unchanged
-   (its callers pass todayVancouver()/stored YMDs and rely on the
-   total function). */
-function addDaysYmdStrict(ymd, days) {
-  const s = String(ymd || '');
-  if (!brainValidYmd(s)) return null;
-  const p = s.split('-');
-  const t = Date.UTC(+p[0], (+p[1] - 1), +p[2]) + (days || 0) * 86400000;
   return new Date(t).toISOString().slice(0, 10);
 }
 /* The platform's shared secret for ai-chat's internal endpoints.
