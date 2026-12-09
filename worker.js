@@ -16315,20 +16315,32 @@ function noteKvWrite(key, isDelete) {
   const fam = kvWriteFamilyOf(key);
   kvWriteState.families[fam] = (kvWriteState.families[fam] || 0) + 1;
 }
+function kvWriteSnapMergeBack(snap) {
+  // R10-S4 (S4b/V5): flushPerf discipline (flush failure merges the
+  // delta back into the live buffer for the next flush) — a faulted
+  // flush must neither lose the snapshot nor overwrite the day doc.
+  kvWriteState.pending += snap.pending; kvWriteState.puts += snap.puts; kvWriteState.deletes += snap.deletes;
+  for (const f of Object.keys(snap.families)) kvWriteState.families[f] = (kvWriteState.families[f] || 0) + snap.families[f];
+}
 async function flushKvWriteCounter(rawEnv) {
   if (!rawEnv || !rawEnv.LEADS || kvWriteState.pending === 0) return;
   const day = kvWriteState.day || utcDay();
   const snap = { pending: kvWriteState.pending, puts: kvWriteState.puts, deletes: kvWriteState.deletes, families: kvWriteState.families };
   kvWriteState.pending = 0; kvWriteState.puts = 0; kvWriteState.deletes = 0; kvWriteState.families = {};
-  try {
-    const cur = await rawEnv.LEADS.get('usage:writes:' + day, { type: 'json' }).catch(function () { return null; });
-    const doc = (cur && typeof cur === 'object' && !Array.isArray(cur)) ? cur : { count: 0, puts: 0, deletes: 0, families: {} };
-    doc.count = (doc.count || 0) + snap.pending; doc.puts = (doc.puts || 0) + snap.puts; doc.deletes = (doc.deletes || 0) + snap.deletes;
-    doc.families = (doc.families && typeof doc.families === 'object') ? doc.families : {};
-    for (const f of Object.keys(snap.families)) doc.families[f] = (doc.families[f] || 0) + snap.families[f];
-    doc.at = new Date().toISOString();
-    await rawEnv.LEADS.put('usage:writes:' + day, JSON.stringify(doc), { expirationTtl: 7 * 86400 });
-  } catch (e) {}
+  let cur = null;
+  try { cur = await rawEnv.LEADS.get('usage:writes:' + day, { type: 'json' }); }
+  catch (e) { kvWriteSnapMergeBack(snap); return; } // R10-S4 (S4b/V5): a faulted read is NOT an empty doc — never let it become a fresh-doc overwrite of the cumulative day doc
+  const doc = (cur && typeof cur === 'object' && !Array.isArray(cur)) ? cur : { count: 0, puts: 0, deletes: 0, families: {} };
+  doc.count = (doc.count || 0) + snap.pending; doc.puts = (doc.puts || 0) + snap.puts; doc.deletes = (doc.deletes || 0) + snap.deletes;
+  doc.families = (doc.families && typeof doc.families === 'object') ? doc.families : {};
+  for (const f of Object.keys(snap.families)) doc.families[f] = (doc.families[f] || 0) + snap.families[f];
+  doc.at = new Date().toISOString();
+  // R10-S4 gate L2: at-least-once is the accepted trade on this merge-back — a put that
+  // throws may still have landed (response lost after commit), so the retry can double-count
+  // that snapshot; the base lost the delta on this path, and for a usage counter an
+  // occasional overcount beats silent loss.
+  try { await rawEnv.LEADS.put('usage:writes:' + day, JSON.stringify(doc), { expirationTtl: 7 * 86400 }); }
+  catch (e) { kvWriteSnapMergeBack(snap); } // R10-S4 (S4b/V5): a faulted put must not lose the zeroed snapshot — it rides the next flush
 }
 function countedKvEnv(env) {
   if (!env || !env.LEADS || typeof env.LEADS.put !== 'function') return env;
@@ -16350,7 +16362,7 @@ function countedKvEnv(env) {
 async function kvWriteUsage(env) {
   const day = utcDay();
   let doc = null;
-  try { doc = await env.LEADS.get('usage:writes:' + day, { type: 'json' }); } catch (e) {}
+  try { doc = await env.LEADS.get('usage:writes:' + day, { type: 'json' }); } catch (e) { return null; } // R10-S4 (S4a/H3): a THROWING read is unreadable, not zero — the caller (buildUsageSplit) already maps null to used:null + state:'unreadable'; a MISSING doc (null) stays a legitimate zero below
   const out = { count: 0, puts: 0, deletes: 0, families: {} };
   if (doc && typeof doc === 'object' && !Array.isArray(doc)) { out.count = doc.count || 0; out.puts = doc.puts || 0; out.deletes = doc.deletes || 0; out.families = Object.assign({}, doc.families || {}); }
   if (kvWriteState.day === day && kvWriteState.pending > 0) { out.count += kvWriteState.pending; out.puts += kvWriteState.puts; out.deletes += kvWriteState.deletes; for (const f of Object.keys(kvWriteState.families)) out.families[f] = (out.families[f] || 0) + kvWriteState.families[f]; }
@@ -39630,11 +39642,13 @@ async function handleRequest(request, env, ctx) {
       // so portal surfaces degrade to a paused state, never a crash.
       if (path === '/api/admin/brain/status' && request.method === 'GET') {
         const cfg = await brainCfg(env);
-        const used = await brainUsage(env);
+        const usedD = await brainUsageDetailed(env); // R10-S4 (S3b/H2): honest variant (W-TRUTH D-18) — the lossy brainUsage() fabricated used/left here
+        const used = usedD.unreadable ? null : usedD.used;
         let log = [];
         try { log = await brainLogRead(env); } catch (e) {} // Pack AdvisorKvFix (B1): merged read (stored + log deltas + own buffer)
         let predCheck = null;
         try { predCheck = await env.LEADS.get('brain:predcheck', { type: 'json' }); } catch (e) {}
+        if (usedD.unreadable) return json({ ok: false, error: 'usage_unreadable', configured: !!cfg.secret, cap: cfg.dailyCap, used: null, left: null, unreadable: true, stale: true, bufferOnly: usedD.bufferOnly || 0, binding: !!(env.AICHAT && typeof env.AICHAT.fetch === 'function'), providers: { claude: !!(cfg.providers && cfg.providers.claude), grok: !!(cfg.providers && cfg.providers.grok), perplexity: !!(cfg.providers && cfg.providers.perplexity) }, predictionAccuracy: predCheck, log: log.slice(0, 10) }, 200, origin); // R10-S4 (S3b/H2): no fabricated used, no full-headroom left; ok:false is this route's established failure shape (see header above) and the portal consumer's first branch renders it as "status unavailable"
         return json({ ok: true, configured: !!cfg.secret, cap: cfg.dailyCap, used: used, left: Math.max(0, cfg.dailyCap - used), binding: !!(env.AICHAT && typeof env.AICHAT.fetch === 'function'), providers: { claude: !!(cfg.providers && cfg.providers.claude), grok: !!(cfg.providers && cfg.providers.grok), perplexity: !!(cfg.providers && cfg.providers.perplexity) }, predictionAccuracy: predCheck, log: log.slice(0, 10) }, 200, origin);
       }
       if (path === '/api/admin/academy/video-provision' && request.method === 'POST') {
