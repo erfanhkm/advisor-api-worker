@@ -3501,7 +3501,7 @@ function ebCollector(env, opts) {
    discipline is unchanged); only reads were liberalised, and no
    production caller reads the ledger under a counted env today
    (caller census in BUILD-REPORT, v2 section). */
-async function ebReconciledDayIds(env, day) {
+async function ebReconciledDayIds(env, day, state) { /* R10-S3 (H1): optional state out-param — state.threw is set when ANY underlying leg faulted, so a caller (ebBoard) can tell a failed read from a genuinely empty day; callers without one keep the old fail-soft behaviour. */
   /* PACK-D: in 'do' mode the day's id set lives in the DO (one
      request; the DO returns it sorted — this function's only
      consumers are ebReadDayEvents, which re-sorts by (ts, id),
@@ -3512,7 +3512,7 @@ async function ebReconciledDayIds(env, day) {
   try { useDoRI = await ebLedgerUseDo(env); } catch (e) { return []; }
   if (useDoRI) { try { const r = await ebDoCall(env, { op: 'dayIds', day: day }); if (r && r.body && Array.isArray(r.body.ids)) return r.body.ids; } catch (e) {} return []; }
   let ids = null;
-  try { ids = await env.LEADS.get('eb:idx:' + day, { type: 'json' }); } catch (e) {}
+  try { ids = await env.LEADS.get('eb:idx:' + day, { type: 'json' }); } catch (e) { if (state) state.threw = true; }
   if (!Array.isArray(ids)) ids = [];
   const seen = {}; const out = [];
   for (const id of ids) { const s = String(id); if (!seen[s]) { seen[s] = 1; out.push(s); } }
@@ -3528,16 +3528,16 @@ async function ebReconciledDayIds(env, day) {
       const names = dkeys.map(function (k) { return String((k && k.name) || k); }).filter(function (n) { return n.indexOf('eb:d:' + day + ':') === 0; }).sort();
       for (const nm of names) {
         let arr = null;
-        try { arr = await env.LEADS.get(nm, { type: 'json' }); } catch (e) {}
+        try { arr = await env.LEADS.get(nm, { type: 'json' }); } catch (e) { if (state) state.threw = true; }
         if (Array.isArray(arr)) for (const id of arr) { const s = String(id); if (!seen[s]) { seen[s] = 1; out.push(s); } }
       }
     }
-  } catch (e) {}
+  } catch (e) { if (state) state.threw = true; }
   let scanned = null;
   try {
     if (typeof listAllKeysC === 'function') { const r = await listAllKeysC(env, 'eb:e:' + day + ':', 5000); scanned = (r && Array.isArray(r.keys)) ? r.keys : null; }
     if (!scanned && typeof listAllKeys === 'function') scanned = await listAllKeys(env, 'eb:e:' + day + ':', 5000);
-  } catch (e) { scanned = null; }
+  } catch (e) { if (state) state.threw = true; scanned = null; }
   if (Array.isArray(scanned)) {
     const extra = [];
     for (const k of scanned) {
@@ -3551,7 +3551,7 @@ async function ebReconciledDayIds(env, day) {
   }
   return out;
 }
-async function ebReadDayEvents(env, day) {
+async function ebReadDayEvents(env, day, state) {
   /* PACK-D: in 'do' mode the day's records come from the DO in ONE
      request and pass through the identical (ts, id) sort the KV
      path applies below, so every caller's output is byte-identical.
@@ -3567,12 +3567,12 @@ async function ebReadDayEvents(env, day) {
     recsRD.sort(ebRecordCmp);
     return recsRD;
   }
-  const ids = await ebReconciledDayIds(env, day);
+  const ids = await ebReconciledDayIds(env, day, state);
   const out = [];
   for (let i = 0; i < ids.length; i += 20) {
     const batch = await Promise.all(ids.slice(i, i + 20).map(function (id) {
       const seq = String(id).split(':')[1];
-      return env.LEADS.get('eb:e:' + day + ':' + seq, { type: 'json' }).catch(function () { return null; });
+      return env.LEADS.get('eb:e:' + day + ':' + seq, { type: 'json' }).catch(function () { if (state) state.threw = true; return null; });
     }));
     for (const r of batch) if (r) out.push(r);
   }
@@ -3823,7 +3823,7 @@ const EB_NIGHTLY_CRON = '0 9 * * *';
 const EB_TICK_KEY = 'eb:tick';
 const EB_HOURLY_STALE_MS = (2 * 60 + 15) * 60000; // 2h15m
 const EB_NIGHTLY_STALE_MS = 26 * 3600000; // 26h
-async function ebReadTick(env) { try { return await env.LEADS.get(EB_TICK_KEY, { type: 'json' }); } catch (e) { return null; } }
+async function ebReadTick(env, state) { try { return await env.LEADS.get(EB_TICK_KEY, { type: 'json' }); } catch (e) { if (state) state.threw = true; return null; } } /* R10-S3 (H1): optional state out-param — a caller that passes one can distinguish "read threw" from "tick absent"; callers without one keep the old catch->null behaviour. */
 async function ebTickWrite(env, cronStr, opts) {
   try {
     const now = opts && opts.now ? new Date(opts.now) : new Date();
@@ -3871,10 +3871,16 @@ function ebUsageBand(pct) { if (typeof pct !== 'number' || !isFinite(pct)) retur
 async function ebBoard(env, opts) {
   opts = opts || {};
   const now = opts.now ? new Date(opts.now) : new Date();
-  const tick = await ebReadTick(env);
-  const hourlyAgeMin = tick && tick.hourly && tick.hourly.ts ? Math.round((now.getTime() - new Date(tick.hourly.ts).getTime()) / 60000) : null;
-  const nightlyAgeMin = tick && tick.nightly && tick.nightly.ts ? Math.round((now.getTime() - new Date(tick.nightly.ts).getTime()) / 60000) : null;
+  const tickState = {};
+  const tick = await ebReadTick(env, tickState);
+  const tickReadFailed = !!tickState.threw;
+  const tickAbsent = !tickReadFailed && tick === null;
+  let hourlyAgeMin = tick && tick.hourly && tick.hourly.ts ? Math.round((now.getTime() - new Date(tick.hourly.ts).getTime()) / 60000) : null;
+  let nightlyAgeMin = tick && tick.nightly && tick.nightly.ts ? Math.round((now.getTime() - new Date(tick.nightly.ts).getTime()) / 60000) : null;
+  if (!isFinite(hourlyAgeMin)) hourlyAgeMin = null; /* R10-S3 gate L2 (verdict, QC-FIXPASS F3): a malformed slot ts yields a NaN age — normalise non-finite ages to null so they can never read as fresh (null is untouched: isFinite(null) is true). */
+  if (!isFinite(nightlyAgeMin)) nightlyAgeMin = null; /* R10-S3 gate L2 */
   const tickStale = (hourlyAgeMin !== null && hourlyAgeMin * 60000 > EB_HOURLY_STALE_MS) || (nightlyAgeMin !== null && nightlyAgeMin * 60000 > EB_NIGHTLY_STALE_MS);
+  const tickUnknown = tickReadFailed || tickAbsent || (hourlyAgeMin === null && nightlyAgeMin === null); /* R10-S3 (H1) + fix-pass (QC F1): a thrown tick read, a genuinely absent tick — and a present-but-slotless tick record ({} / {last}-only, which yields both ages null, i.e. no heartbeat evidence) — must never render as green/fresh. A record carrying either slot keeps the pre-existing stale/amber/green logic. */
   let snap = opts.metrics ? { at: now.toISOString(), metrics: opts.metrics } : null;
   if (!snap) { try { snap = await env.LEADS.get('usagealert:lastmetrics', { type: 'json' }); } catch (e) {} }
   const metrics = (snap && Array.isArray(snap.metrics)) ? snap.metrics : [];
@@ -3897,7 +3903,10 @@ async function ebBoard(env, opts) {
   /* Today's ledger: counts + incidents (raw records are the truth for
      the current day; rollups cover the previous 14 days). */
   const today = ebDayKey(now);
-  const todayEvents = await ebReadDayEvents(env, today).catch(function () { return []; });
+  const ledgerState = {};
+  let todayEvents = [];
+  let ledgerReadFailed = false;
+  try { todayEvents = await ebReadDayEvents(env, today, ledgerState); ledgerReadFailed = !!ledgerState.threw; } catch (e) { ledgerReadFailed = true; todayEvents = []; } /* R10-S3 (H1): a failed ledger read must never render as "no degraded signals". */
   const todayCounts = {};
   for (const ev of todayEvents) todayCounts[ev.type] = (todayCounts[ev.type] || 0) + 1;
   const callsToday = todayCounts['call.landed'] || 0;
@@ -3932,27 +3941,32 @@ async function ebBoard(env, opts) {
     if (card.dormant) { status = 'dormant'; note = 'Dormant by design — fail-closed until its activation decision.'; }
     else if (card.id === 'executive-brain') {
       signals = { tickAgeMin: hourlyAgeMin, lastHourlyAt: tick && tick.hourly ? tick.hourly.ts : null, lastNightlyAt: tick && tick.nightly ? tick.nightly.ts : null, eventsToday: todayEvents.length };
-      status = tickStale ? 'red' : (hourlyAgeMin !== null && hourlyAgeMin > 75 ? 'amber' : 'green');
-      note = tickStale ? 'A cron heartbeat is STALE — see the held eb-alert mail.' : 'Heartbeats fresh. In-platform cross-check only — not an external monitor.';
+      if (tickUnknown) { status = 'unknown'; note = tickReadFailed ? 'Heartbeat tick could not be read — heartbeat state unknown. In-platform cross-check only — not an external monitor.' : 'No heartbeat tick recorded yet — heartbeat state unknown. In-platform cross-check only — not an external monitor.'; }
+      else { status = tickStale ? 'red' : (hourlyAgeMin !== null && hourlyAgeMin > 75 ? 'amber' : 'green'); note = tickStale ? 'A cron heartbeat is STALE — see the held eb-alert mail.' : 'Heartbeats fresh. In-platform cross-check only — not an external monitor.'; }
     } else if (card.id === 'usage-watchdog') {
       signals = { worstPct: worstPct, lastCheckAt: lastCheckAt, metricsAt: snap ? snap.at : null };
       for (const m of metrics) if (typeof m.pct === 'number') signals[m.key] = m.pct;
       status = worstBand;
       note = worstPct === null ? 'No watchdog snapshot yet.' : 'Worst metric at ' + worstPct + '% of its cap (bands: <80 green, 80–94 amber, ≥95 red).';
     } else if (card.id === 'receptionist') {
-      signals = { callsToday: callsToday };
-      note = 'External system — observed only via CRM-bridge landings. No landings may simply mean no calls.';
+      signals = { callsToday: ledgerReadFailed ? null : callsToday }; /* R10-S3 fix-pass (QC F2): on a failed ledger read the landing count is unknown, not 0 — null renders as "—" in the portal; the success value is unchanged. */
+      if (ledgerReadFailed) { status = 'unknown'; note = 'Today\'s ledger could not be read — call landings unknown.'; }
+      else note = 'External system — observed only via CRM-bridge landings. No landings may simply mean no calls.';
     } else if (card.id === 'calls-bridge') {
-      signals = { callsToday: callsToday, leadsToday: todayCounts['lead.created'] || 0 };
-      note = callsToday ? 'Bridge landings recorded today.' : 'No call landings recorded today yet.';
+      signals = { callsToday: ledgerReadFailed ? null : callsToday, leadsToday: ledgerReadFailed ? null : (todayCounts['lead.created'] || 0) }; /* R10-S3 gate L1 (verdict): calls-bridge parity with the receptionist card — on a failed ledger read the counts are unknown, not 0 (null renders as "—" in the portal); success values unchanged. */
+      if (ledgerReadFailed) { status = 'unknown'; note = 'Today\'s ledger could not be read — call landings unknown.'; }
+      else note = callsToday ? 'Bridge landings recorded today.' : 'No call landings recorded today yet.';
     } else {
-      signals = { incidentsToday: todayEvents.filter(function (ev) { return ebIsIncident(ev) && ev.data && ev.data.system === card.id; }).length, mailUnsentSampled: mailUnsent };
-      if (todayIncidentSystems[card.id]) { status = 'amber'; note = 'A degraded incident was recorded for this system today — see Incidents.'; }
+      signals = { incidentsToday: ledgerReadFailed ? null : todayEvents.filter(function (ev) { return ebIsIncident(ev) && ev.data && ev.data.system === card.id; }).length, mailUnsentSampled: mailUnsent }; /* R10-S3 gate L1: under the ledger-failure unknown status the incident count is unknown, not 0. */
+      if (ledgerReadFailed) { status = 'unknown'; note = 'Today\'s ledger could not be read — degraded signals unknown.'; }
+      else if (todayIncidentSystems[card.id]) { status = 'amber'; note = 'A degraded incident was recorded for this system today — see Incidents.'; }
       else note = 'No degraded signals in today\'s ledger.';
     }
     return { id: card.id, name: card.name, status: status, signals: signals, note: note };
   });
-  return { ok: true, generatedAt: now.toISOString(), tick: { lastHourlyAt: tick && tick.hourly ? tick.hourly.ts : null, lastNightlyAt: tick && tick.nightly ? tick.nightly.ts : null, hourlyAgeMin: hourlyAgeMin, nightlyAgeMin: nightlyAgeMin, stale: !!tickStale }, mailUnsentSampled: mailUnsent, countsToday: todayCounts, systems: systems, incidents: incidents };
+  const boardPayload = { ok: true, generatedAt: now.toISOString(), tick: { lastHourlyAt: tick && tick.hourly ? tick.hourly.ts : null, lastNightlyAt: tick && tick.nightly ? tick.nightly.ts : null, hourlyAgeMin: hourlyAgeMin, nightlyAgeMin: nightlyAgeMin, stale: !!tickStale }, mailUnsentSampled: mailUnsent, countsToday: todayCounts, systems: systems, incidents: incidents };
+  if (tickReadFailed || tickAbsent || ledgerReadFailed) boardPayload.degraded = { tickReadFailed: tickReadFailed, tickAbsent: tickAbsent, ledgerReadFailed: ledgerReadFailed }; /* R10-S3 (H1) */
+  return boardPayload;
 }
 
 /* ================= Pack EB-6B: Receptionist Manifest ingest +
