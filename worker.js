@@ -15629,16 +15629,121 @@ function tsGuardianThresholds(cfg) {
   function clamp(v, dflt) { const n = parseInt(v, 10); return (isFinite(n) && n >= 1 && n <= 1000) ? n : dflt; }
   return { sigfail: clamp(cfg && cfg.guardianSigMax, 10), err: clamp(cfg && cfg.guardianErrMax, 5) };
 }
-async function tsGuardianRead(env) {
-  const day = vancouverDay();
+/// U37-FIX (Admin Portal Audit R10): the guardian day state is
+// no longer one whole-doc RMW. A bump lands as a collision-proof
+// per-event key, the live incident ("episode") for a kind:family
+// lives in a per-incident key that only bumps write, and an
+// acknowledgement is a marker key that only acks write — so a
+// bump can never overwrite an ack (the R9 U-37 resurrection), an
+// ack can never overwrite a count, and parallel bumps cannot
+// lose each other. The pre-fix whole-day record stays as a
+// read-only seed: tsGuardianRead reassembles the exact legacy
+// doc shape from seed + per-key records, so every consumer
+// (guardian GET route, calls banner) sees identical shapes, and
+// deploy does not reset the day's counters or incidents.
+// Everything stays best-effort, as this pack has always been.
+const GUARDIAN_TTL = 8 * 86400;
+const GUARDIAN_SCAN_CAP = 10000; // reader day-scan bound (names only)
+const GUARDIAN_BUMP_SCAN_CAP = 1200; // per-ikey bump scan bound (>= max threshold 1000)
+function tsGuardianTs13(ms) { return String(Math.floor(ms)).padStart(13, '0'); }
+async function tsGuardianLegacy(env, day) {
   let g = null;
   try { g = await env.LEADS.get('guardian:' + day, { type: 'json' }); } catch (e) {}
-  if (!g || typeof g !== 'object') g = { day: day, counts: { sigfail: {}, err: {} }, incidents: {} };
-  if (!g.counts) g.counts = { sigfail: {}, err: {} };
-  if (!g.incidents) g.incidents = {};
-  g.day = day;
-  return g;
+  return (g && typeof g === 'object') ? g : null;
 }
+/// Bounded prefix scan over env.LEADS.list (names only, paged).
+// Returns the names seen (at most cap); never throws.
+async function tsGuardianListNames(env, prefix, cap, failFlag) {
+  const names = [];
+  let cursor;
+  try {
+    do {
+      const page = await env.LEADS.list({ prefix: prefix, limit: 1000, cursor: cursor });
+      const ks = (page && page.keys) || [];
+      for (let i = 0; i < ks.length; i++) { names.push(ks[i].name); if (names.length >= cap) return names; }
+      if (!page || page.list_complete) return names;
+      cursor = page.cursor;
+    } while (cursor);
+  } catch (e) { if (failFlag) failFlag.failed = true; console.error('tsGuardianListNames: list failed for prefix ' + prefix + ': ' + (e && e.message || e)); } // U37-FIX3 (review-U37-02 C1b): a caller-supplied flag records the failure so the READ path can surface `degraded` — no new writes; the bump passes no flag and is unchanged // U37-FIX2 (review L4): house style logs comparable faults (cf. idx_add_fail) — a failed list otherwise silently reads as a zero count
+  return names;
+}
+/// The live episode for one ikey: the per-incident record wins
+// over the legacy record; acked is decided by the ack marker
+// two ways, both by stored identity/causality, never by read
+// timing: (1) the marker binds the exact episode it
+// acknowledged (the episode id for per-incident records, the
+// trippedAt for legacy ones); (2) coverage — an episode opened
+// by a bump that STARTED at or before the ack was written
+// (openedByTs <= marker.at) belongs to the storm the owner
+// acknowledged, however long that bump's own write chain took
+// to land, so an in-flight racer can neither resurrect the ack
+// nor be re-alerted as a new trip. Returns null when no
+// episode exists. (The internal epId / openedByTs / ackAt
+// fields are stripped by tsGuardianAssemble.)
+async function tsGuardianEpisode(env, day, ikey, legacy) {
+  let ep = null;
+  try {
+    const rec = await env.LEADS.get('guardian:' + day + ':inc:' + ikey, { type: 'json' });
+    if (rec && typeof rec === 'object') ep = { kind: rec.kind, family: rec.family, count: rec.count || 0, trippedAt: rec.trippedAt || '', pushed: !!rec.pushed, acked: false, epId: rec.ep ? String(rec.ep) : '', openedByTs: (typeof rec.openedByTs === 'number' ? rec.openedByTs : 0), ackAt: 0 };
+  } catch (e) {}
+  if (!ep && legacy && legacy.incidents && legacy.incidents[ikey]) {
+    const inc = legacy.incidents[ikey];
+    if (inc && typeof inc === 'object') ep = { kind: inc.kind, family: inc.family, count: inc.count || 0, trippedAt: inc.trippedAt || '', pushed: !!inc.pushed, acked: !!inc.acked, epId: '', openedByTs: 0, ackAt: 0 };
+  }
+  if (ep && !ep.acked) {
+    try {
+      const mk = await env.LEADS.get('guardian:' + day + ':ack:' + ikey, { type: 'json' });
+      if (mk && typeof mk === 'object') {
+        if (typeof mk.at === 'number') ep.ackAt = mk.at;
+        if (ep.epId) { if (mk.ep && String(mk.ep) === ep.epId) ep.acked = true; }
+        else if (mk.trip && String(mk.trip) === String(ep.trippedAt)) ep.acked = true;
+        if (!ep.acked && ep.openedByTs && typeof mk.at === 'number' && ep.openedByTs <= mk.at) ep.acked = true;
+      }
+    } catch (e) {}
+  }
+  return ep;
+}
+/// Reassemble the guardian day state in the legacy doc's shapes:
+/// counts = legacy seed + per-event tally; incidents = the live
+/// episode per ikey.
+async function tsGuardianAssemble(env, day) {
+  const legacy = await tsGuardianLegacy(env, day);
+  const counts = { sigfail: {}, err: {} };
+  if (legacy && legacy.counts) {
+    for (const kind of Object.keys(legacy.counts)) {
+      const src = legacy.counts[kind];
+      if (!src || typeof src !== 'object') continue;
+      if (!counts[kind]) counts[kind] = {};
+      for (const fam of Object.keys(src)) { const n = parseInt(src[fam], 10); if (isFinite(n) && n > 0) counts[kind][fam] = n; }
+    }
+  }
+  const listFail = { failed: false }; // U37-FIX3 (C1b): one flag for both scans below; either failing marks the assembled read degraded
+  const evNames = await tsGuardianListNames(env, 'guardian:' + day + ':ev:', GUARDIAN_SCAN_CAP, listFail);
+  for (const name of evNames) {
+    const parts = String(name).split(':');
+    // guardian:<day>:ev:<kind>:<family>:<ts13>-<rand>
+    if (parts.length !== 6 || parts[2] !== 'ev') continue;
+    if (!counts[parts[3]]) counts[parts[3]] = {};
+    counts[parts[3]][parts[4]] = (counts[parts[3]][parts[4]] || 0) + 1;
+  }
+  const ikeys = {};
+  if (legacy && legacy.incidents) for (const k of Object.keys(legacy.incidents)) ikeys[k] = true;
+  const incPrefix = 'guardian:' + day + ':inc:';
+  const incNames = await tsGuardianListNames(env, incPrefix, 32, listFail);
+  for (const name of incNames) ikeys[String(name).slice(incPrefix.length)] = true;
+  const incidents = {};
+  for (const ikey of Object.keys(ikeys)) {
+    const ep = await tsGuardianEpisode(env, day, ikey, legacy);
+    if (ep) { delete ep.epId; delete ep.openedByTs; delete ep.ackAt; incidents[ikey] = ep; }
+  }
+  return { counts: counts, incidents: incidents, degraded: !!listFail.failed };
+}
+async function tsGuardianRead(env) {
+  const day = vancouverDay();
+  const a = await tsGuardianAssemble(env, day);
+  return { day: day, counts: a.counts, incidents: a.incidents, degraded: !!a.degraded };
+}
+
 /// The unacknowledged tripped incidents — the shape the portal
 // banner and the guardian read share.
 function tsGuardianAlerts(g) {
@@ -15659,42 +15764,87 @@ function tsGuardianAlerts(g) {
 // flag until the owner acknowledges (ack clears the incident,
 // so a genuinely new trip after an ack pushes again) or the
 // day rolls over. Never throws.
+// U37-FIX: the increment is one collision-proof per-event key
+// — no shared record is read-modify-written, so parallel bumps
+// cannot lose each other and can never overwrite an ack. The
+// trip decision reads the assembled count (legacy seed + event
+// tally); opening an episode writes only the per-incident key,
+// which acks never touch.
 async function tsGuardianBump(env, ctx, kind, family) {
   try {
     const day = vancouverDay();
-    const key = 'guardian:' + day;
-    const g = await tsGuardianRead(env);
-    if (!g.counts[kind]) g.counts[kind] = {};
-    g.counts[kind][family] = (g.counts[kind][family] || 0) + 1;
+    const ikey = kind + ':' + family;
+    const nowMs = Date.now();
+    const evKey = 'guardian:' + day + ':ev:' + ikey + ':' + tsGuardianTs13(nowMs) + '-' + randHex(6);
+    await env.LEADS.put(evKey, String(nowMs), { expirationTtl: GUARDIAN_TTL });
     const cfg = await getCallsCfg(env);
     const th = tsGuardianThresholds(cfg);
     const limit = kind === 'sigfail' ? th.sigfail : th.err;
-    const count = g.counts[kind][family];
-    const ikey = kind + ':' + family;
+    const legacy = await tsGuardianLegacy(env, day);
+    let count = 0;
+    if (legacy && legacy.counts && legacy.counts[kind]) { const n = parseInt(legacy.counts[kind][family], 10); if (isFinite(n) && n > 0) count = n; }
+    const evNames = await tsGuardianListNames(env, 'guardian:' + day + ':ev:' + ikey + ':', GUARDIAN_BUMP_SCAN_CAP);
+    count += evNames.length;
+    // U37-FIX2 (review M1): KV list is eventually consistent, so
+    // the list above — taken immediately after this bump's own
+    // put — can miss this bump's own event; a threshold-reaching
+    // burst that then stops would never trip (the pre-fix bump
+    // always counted its own event via its in-memory increment).
+    // Restore that exactly, with no extra writes: if this bump's
+    // key is NOT in the list and the list was not truncated at
+    // the scan cap, count the event once. On an unlagged store
+    // the key IS in the list, so this never double-counts; at
+    // the cap the listed length already saturates the count.
+    if (evNames.length < GUARDIAN_BUMP_SCAN_CAP && evNames.indexOf(evKey) < 0) count += 1;
     let payload = null;
     if (count >= limit) {
-      let inc = g.incidents[ikey];
-      if (!inc || inc.acked) { inc = { kind: kind, family: family, count: count, trippedAt: new Date().toISOString(), pushed: false, acked: false }; g.incidents[ikey] = inc; }
-      if (inc && !inc.pushed && !inc.acked) {
-        inc.pushed = true; inc.count = count;
-        payload = { title: '⚠️ Calls plumbing alert', body: (kind === 'sigfail' ? 'Twilio signature failures' : 'Twilio webhook errors') + ' on the ' + family + ' line: ' + count + ' today. Open the portal Calls tab for details.', url: '/portal-9f3k7x2q.html' };
+      const ep = await tsGuardianEpisode(env, day, ikey, legacy);
+      if (!ep || ep.acked) {
+        // Stand-down: a bump that STARTED at or before the
+        // latest ack belongs to the storm that ack settled,
+        // however long its own chain took to get here — it
+        // must not re-trip over the ack (the r10c live
+        // resurrection). A bump that started after the ack
+        // re-trips exactly as pre-fix. The event itself has
+        // already landed above and counts either way.
+        let ackAt = ep ? (ep.ackAt || 0) : 0;
+        if (!ackAt) {
+          try { const mk = await env.LEADS.get('guardian:' + day + ':ack:' + ikey, { type: 'json' }); if (mk && typeof mk.at === 'number') ackAt = mk.at; } catch (e) {}
+        }
+        if (!(ackAt && nowMs <= ackAt)) {
+          await env.LEADS.put('guardian:' + day + ':inc:' + ikey, JSON.stringify({ kind: kind, family: family, count: count, trippedAt: new Date().toISOString(), pushed: true, ep: randHex(8), openedByTs: nowMs }), { expirationTtl: GUARDIAN_TTL });
+          payload = { title: '⚠️ Calls plumbing alert', body: (kind === 'sigfail' ? 'Twilio signature failures' : 'Twilio webhook errors') + ' on the ' + family + ' line: ' + count + ' today. Open the portal Calls tab for details.', url: '/portal-9f3k7x2q.html' };
+        }
       }
     }
-    await env.LEADS.put(key, JSON.stringify(g), { expirationTtl: 8 * 86400 });
     if (payload) { try { await puNotifyPush(env, payload); } catch (e) {} }
   } catch (e) {}
 }
 /// Owner acknowledgement: clears the incident flag (the
 // counters stay on today's doc). Returns false for an
 // unknown/malformed incident key.
+// U37-FIX: the ack is a single put of a marker key — the only
+// key an ack ever writes — so it can never be overwritten by a
+// bump (bumps never write the marker) and never overwrites a
+// count (acks never write counts or episodes).
 async function tsGuardianAck(env, ikey) {
   if (!/^(sigfail|err):(voice|status|sms|msgstatus|whatsapp)$/.test(String(ikey || ''))) return false;
   try {
     const day = vancouverDay();
-    const g = await tsGuardianRead(env);
-    if (!g.incidents[ikey]) return false;
-    g.incidents[ikey].acked = true;
-    await env.LEADS.put('guardian:' + day, JSON.stringify(g), { expirationTtl: 8 * 86400 });
+    const legacy = await tsGuardianLegacy(env, day);
+    const ep = await tsGuardianEpisode(env, day, ikey, legacy);
+    if (!ep) return false;
+    // U37-FIX2 (review L2): a re-ack of an episode that already
+    // reads acked under an EXISTING marker does not rewrite the
+    // marker. Refreshing marker.at (e.g. an owner double-tap)
+    // would widen the coverage / stand-down window over an
+    // episode opened by a bump that started after the original
+    // ack. An episode acked only by its legacy in-doc flag has
+    // ackAt 0 — no marker exists yet — and still gets one,
+    // exactly as pre-fix; a genuinely new (unacked) episode
+    // also still gets its marker written below.
+    if (ep.acked && ep.ackAt) return true;
+    await env.LEADS.put('guardian:' + day + ':ack:' + ikey, JSON.stringify({ at: Date.now(), ep: ep.epId || '', trip: String(ep.trippedAt || '') }), { expirationTtl: GUARDIAN_TTL });
     return true;
   } catch (e) { return false; }
 }
@@ -41536,7 +41686,8 @@ async function handleRequest(request, env, ctx) {
         calls.sort(function (a, b) { return String(b.startedAt).localeCompare(String(a.startedAt)); });
         if (emailF) calls = calls.filter(function (c) { return c.matchedEmail && normEmail(c.matchedEmail) === emailF; });
         if (phoneF) calls = calls.filter(function (c) { return phoneLast10(c.from) === phoneF || phoneLast10(c.to) === phoneF; });
-        const gAlertsTS = tsGuardianAlerts(await tsGuardianRead(env)); // TelephonyStronger: unacknowledged guardian incidents for the banner
+        const gReadTS = await tsGuardianRead(env);
+        const gAlertsTS = tsGuardianAlerts(gReadTS); // TelephonyStronger: unacknowledged guardian incidents for the banner
         // Pack TelephonySmarter (2026-11-12): the LIST payload
         // stays compact — transcripts and full summaries never
         // ride it (owner ruling: no long texts in the list). Each
@@ -41566,13 +41717,13 @@ async function handleRequest(request, env, ctx) {
         // render a truthful status for a secret-only cfg:calls
         // (receptionist bridge armed, telephony still inert) —
         // the boolean only; the secret itself never leaves.
-        return json({ ok: true, configured: !!(ccfg && ccfg.number), number: (ccfg && ccfg.number) || '', provider: (ccfg && ccfg.provider) || '', transcribe: !!(ccfg && ccfg.transcribe === true), hasSecret: !!(ccfg && ccfg.secret), calls: listCalls, total: calls.length, truncated: calls.length > listCalls.length, guardian: { day: vancouverDay(), alerts: gAlertsTS } }, 200, origin); // W-TRUTH D-15: total = full filtered count, not the page size
+        return json({ ok: true, configured: !!(ccfg && ccfg.number), number: (ccfg && ccfg.number) || '', provider: (ccfg && ccfg.provider) || '', transcribe: !!(ccfg && ccfg.transcribe === true), hasSecret: !!(ccfg && ccfg.secret), calls: listCalls, total: calls.length, truncated: calls.length > listCalls.length, guardian: { day: vancouverDay(), alerts: gAlertsTS, degraded: !!gReadTS.degraded } }, 200, origin); // W-TRUTH D-15: total = full filtered count, not the page size
       }
       // ---- admin: webhook health guardian (Pack TelephonyStronger) ----
       if (path === '/api/admin/calls/guardian' && request.method === 'GET') {
         const gTS = await tsGuardianRead(env);
         const ccfgG = await getCallsCfg(env);
-        return json({ ok: true, day: gTS.day, counts: gTS.counts, thresholds: tsGuardianThresholds(ccfgG), incidents: tsGuardianAlerts(gTS), incidentsAll: Object.keys(gTS.incidents || {}).map(function (k) { const i2 = gTS.incidents[k]; return { key: k, kind: i2.kind, family: i2.family, count: i2.count || 0, trippedAt: i2.trippedAt || '', acked: !!i2.acked }; }) }, 200, origin);
+        return json({ ok: true, day: gTS.day, degraded: !!gTS.degraded, counts: gTS.counts, thresholds: tsGuardianThresholds(ccfgG), incidents: tsGuardianAlerts(gTS), incidentsAll: Object.keys(gTS.incidents || {}).map(function (k) { const i2 = gTS.incidents[k]; return { key: k, kind: i2.kind, family: i2.family, count: i2.count || 0, trippedAt: i2.trippedAt || '', acked: !!i2.acked }; }) }, 200, origin);
       }
       if (path === '/api/admin/calls/guardian' && request.method === 'POST') {
         let d = null;
