@@ -17234,10 +17234,11 @@ function acadStoreCapError(e) {
   if (!e) return false;
   if (typeof e.code === 'number' && e.code === 10048) return true;
   const msg = String((e && e.message) || e || '');
-  if (/\b10048\b/.test(msg)) return true;
+  if (/(?:error|code)[^\d]{0,16}\b10048\b/i.test(msg)) return true; // Pack GW05-FIX-2 (GW05F-01 note 4): the FIX-1 anchor's ^ alternative still matched a SHORT message carrying the bare number ("attempt 10048 failed" — [^\d]{0,16} spans the whole prefix), so the FIX-1 claim was overstated and is corrected here and in the pack records. The ^ alternative is dropped: this branch now matches ONLY 10048 near error/code wording ("Error 10048: …", {"code":10048,…}); a bare 10048 anywhere else in a message — including at its very start — does NOT classify. The e.code === 10048 branch above still covers typed API errors
   if (/reached the free usage limit/i.test(msg)) return true;
   if (/KV \w+\(\) limit exceeded/i.test(msg)) return true; // R6-DELTA2: in-worker KV binding daily-cap sentence (see note above)
   if (/\b7500\b/.test(msg) && /(rows\s+written|written.{0,40}limit|daily)/i.test(msg)) return true; // R6-DELTA D-QC2 (see note above)
+  if (/rows?[\s_]+written[^.]{0,60}limit\b|limit\b[^.]{0,60}rows?[\s_]+written/i.test(msg)) return true; // Pack GW05-FIX-2 (GW05F-01 note 3): the separator is widened \s+ -> [\s_]+ so the "rows_written" spelling matches too (the reviewer's stated widening; a bare "write limit" is deliberately NOT added). Original GW05-FIX-1 (GW-05 M3) note: the D1 in-binding cap sentence is UNPROBED (proving it needs a genuine cap day — the standing probe debt); the branch above requires "7500", which the binding sentence may not carry (the exact R6-DELTA2 KV lesson). The rows-written-limit phrase is specific enough on its own (limit\b, so "limitless" cannot trip it); a false positive only upgrades a bare 500 to the honest retryable 503 class
   return false;
 }
 async function acadKvPut(env, key, value, ttlSeconds) {
@@ -18230,7 +18231,7 @@ async function acadLockBump(env, ne, nowMs) {
       .bind(ne, exp, nowMs, nowMs, lockUntil, nowMs, exp).first();
     if (!row) return null;
     return { fails: Number(row.fails) || 0, lockedUntil: Number(row.locked_until) || 0 };
-  } catch (e) { return null; }
+  } catch (e) { if (acadStoreCapError(e)) throw e; console.warn('acadLockBump generic fault (bump dropped, null returned): ' + ((e && e.message) || e)); return null; } // Pack GW05-FIX-2 (GW05F-01 note 2): the warn is ONE line on the generic-fault path only — it puts the real D1 error sentence in the logs, so on the first genuine cap day whose wording escapes BOTH classifier branches the actual sentence is on record instead of discarded (the armed probe the verdict asked for). Cap-shaped faults rethrow above without warning; the happy path never reaches here. Original GW05-FIX-1 (GW-05 M2) note: a cap-shaped fault is NOT a generic bump failure — rethrow (the acadSetpwClaim R20-05 pattern) so the login handler answers the honest retryable 503 instead of a 401 computed from a stale lock; generic faults keep the null contract (bounded retry / R20-02 exhaustion posture unchanged)
 }
 async function acadWatchBump(env, day, sub, ttlSeconds) {
   const db = acadD1(env);
@@ -32821,8 +32822,11 @@ async function handleRequest(request, env, ctx) {
           // inflates) and nothing is written — the final else
           // answers from the pre-check read (disclosed exhaustion
           // posture, the R18-04 family shape).
-          let bumpedL = await acadLockBump(env, ne, nowL);
-          if (!bumpedL && acadD1(env)) { for (let lkR = 0; lkR < 8 && !bumpedL; lkR++) { await r3Sleep(25 + lkR * 25); bumpedL = await acadLockBump(env, ne, nowL); } }
+          let bumpedL = null;
+          try {
+            bumpedL = await acadLockBump(env, ne, nowL);
+            if (!bumpedL && acadD1(env)) { for (let lkR = 0; lkR < 8 && !bumpedL; lkR++) { await r3Sleep(25 + lkR * 25); bumpedL = await acadLockBump(env, ne, nowL); } }
+          } catch (e) { if (acadStoreCapError(e)) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); throw e; } // Pack GW05-FIX-1 (GW-05 M2): acadLockBump rethrows cap-shaped faults — while the D1 write cap is exhausted the 5-strike lock can never land, so a 401 with attemptsLeft from the stale pre-check read would be a fail-open lie; the honest answer is the retryable 503 (a daily cap does not heal inside the retry window, so the first cap fault aborts the loop)
           let failsL, lockedUntilL;
           if (bumpedL) { failsL = bumpedL.fails; lockedUntilL = bumpedL.lockedUntil; }
           else if (!acadD1(env)) {
@@ -33588,8 +33592,22 @@ async function handleRequest(request, env, ctx) {
         // a manual retry lands on the stored record / repair path.
         const r6WaitDeadline = Date.now() + 18000;
         const r6Sleep = function (ms) { return new Promise(function (res) { setTimeout(res, ms); }); };
-        const r6AttemptCounted = async function () {
+        const r6AttemptCounted = async function (lessonHint) {
           try {
+            // Pack GW05-FIX-1 (GW-05 M4): with the lesson known, the
+            // history entry for THIS attemptId can only live in that
+            // lesson's own attempt doc (acadFinishCounters appends it
+            // there) — read the ONE doc instead of listing up to 200
+            // keys and reading every doc on every check. The answer
+            // is identical; the scan below remains for the caller
+            // that does not know the lesson (the missing-attempt
+            // poll). The 2 s cadence is unchanged: it is part of the
+            // R6-LIVE-01 timing proof, and the cost defect was the
+            // scan width, not the cadence.
+            if (lessonHint) {
+              const arH = await acadKvGet(env, 'acattempt:' + g.ne + ':' + lessonHint, { type: 'json' }).catch(function () { return null; });
+              return !!(arH && Array.isArray(arH.history) && arH.history.some(function (h) { return h && h.attemptId === attemptId; }));
+            }
             const aks = await listAllKeys(env, 'acattempt:' + g.ne + ':', 200);
             for (const ak of aks) {
               const ar = await acadKvGet(env, ak.name, { type: 'json' }).catch(function () { return null; });
@@ -33598,14 +33616,14 @@ async function handleRequest(request, env, ctx) {
           } catch (e) {}
           return false;
         };
-        const r6PollResult = async function (budgetMs, finalOnly) {
+        const r6PollResult = async function (budgetMs, finalOnly, lessonHint) {
           let deadline = Math.min(Date.now() + budgetMs, r6WaitDeadline); // R6-DELTA D-QC3: shared deadline caps every poll
           let extended = false, lastDone = null, sawClaim = false, counted = false, lastHist = 0, iter = 0;
           while (Date.now() < deadline) {
             const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(function () { return null; });
             if (r3Done(pr)) { if (pr.final || !finalOnly) return { result: pr.result, lastDone: lastDone, sawClaim: sawClaim, counted: counted }; lastDone = pr; }
             else if (pr && pr.state === 'claimed') sawClaim = true;
-            if (!counted && Date.now() - lastHist >= 2000) { lastHist = Date.now(); counted = await r6AttemptCounted(); if (counted && !extended) { extended = true; deadline = Math.min(deadline + 15000, r6WaitDeadline); } } // R6-DELTA D-QC3: the +15 s D1-history extension may not pass the shared deadline
+            if (!counted && Date.now() - lastHist >= 2000) { lastHist = Date.now(); counted = await r6AttemptCounted(lessonHint); if (counted && !extended) { extended = true; deadline = Math.min(deadline + 15000, r6WaitDeadline); } } // R6-DELTA D-QC3: the +15 s D1-history extension may not pass the shared deadline
             iter++;
             await r6Sleep(Math.min(500, 100 + iter * 25));
           }
@@ -33713,7 +33731,24 @@ async function handleRequest(request, env, ctx) {
           const joinRepairPoll = async function () {
             // R6-LIVE-01: r6PollResult (20 s backoff + D1-history
             // extension) replaces the flat 60 x 100 ms poll.
-            const pollR = await r6PollResult(20000, true);
+            // Pack GW05-FIX-2 (GW05F-01 note 1): the hint is
+            // lessonIdR's own derivation — the stored result's
+            // lesson, else the live attempt's. lessonIdR itself is
+            // r5ApplyCounters' local and is NOT in scope here; rec
+            // IS in scope (r5RepairFinish's own settle-refreshed
+            // variable, closed over by this helper) and rec.result
+            // provably exists (entry is gated on r3Done and rec is
+            // only ever replaced by r3Done records). The FIX-1
+            // expression's one gap was a stored result with NO
+            // lessonId, whose null hint silently kept the full
+            // scan; the fallback read below runs only in that case.
+            // GW05 final rebase (2026-12-08): GW04-FIX-1 (M5) had
+            // moved this poll into joinRepairPoll() — the hint
+            // block is re-derived at this site, per the GW05F-01
+            // verdict's wording ("the line inside joinRepairPoll()").
+            let hintR = (rec && rec.result && rec.result.lessonId) || null;
+            if (!hintR) { const attHintR = await acadRawGet(env, akey, { type: 'json' }).catch(function () { return null; }); if (attHintR && attHintR.lessonId) hintR = attHintR.lessonId; }
+            const pollR = await r6PollResult(20000, true, hintR); // Pack GW05-FIX-1 (GW-05 M4): the history check reads the hinted lesson's one attempt doc
             if (pollR.result) return pollR.result;
             return pollR.lastDone ? pollR.lastDone.result : null;
           };
@@ -33863,7 +33898,7 @@ async function handleRequest(request, env, ctx) {
           // fallback (identical except readiness may be null).
           // R6-LIVE-01: r6PollResult (20 s backoff + D1-history
           // extension) replaces the flat 60 x 100 ms poll.
-          const pollL = await r6PollResult(20000, true);
+          const pollL = await r6PollResult(20000, true, att.lessonId || null); // Pack GW05-FIX-1 (GW-05 M4): this attempt's lesson — the history check reads that one attempt doc
           if (pollL.result) return json(pollL.result, 200, origin);
           // Non-final fallback, as pre-R6 (the R4-LIVE-02 poll also
           // served the last non-final done at expiry): a later call
