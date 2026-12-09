@@ -28749,7 +28749,15 @@ export class MarketStatsDO {
   async _tryMirror(ds, meta, force) {
     if (!meta) return true;
     if ((meta.mode || 'kv') !== 'do') return true;
-    if ((meta.mirrorRev || 0) === (ds.rev || 0)) {
+    /* Round 5 (republish force fix): force is an operator action
+       (the migrate republish action passes it to repair a mirror
+       whose KV content was externally regressed while mirrorRev
+       already equals the current rev). Under force the
+       mirrorRev early return AND the MSDO_MIRROR_MIN_MS
+       coalescing check are bypassed and the write is performed;
+       the failure bookkeeping below is identical either way.
+       Non-force behaviour is unchanged. */
+    if (!force && (meta.mirrorRev || 0) === (ds.rev || 0)) {
       if ((meta.mirrorFailCount || 0) > 0 || meta.mirrorDirtySince) {
         meta.mirrorFailCount = 0; meta.mirrorDirtySince = null; meta.mirrorAlerted = false;
         try { await this.state.storage.put('meta', meta); } catch (e) {}
@@ -28758,7 +28766,7 @@ export class MarketStatsDO {
     }
     const now = this._now();
     const last = meta.lastMirrorAttemptAt || 0;
-    if (now - last < MSDO_MIRROR_MIN_MS) { this._mirrorSuppressed++; await this._scheduleAlarm(last + MSDO_MIRROR_MIN_MS); return false; }
+    if (!force && now - last < MSDO_MIRROR_MIN_MS) { this._mirrorSuppressed++; await this._scheduleAlarm(last + MSDO_MIRROR_MIN_MS); return false; }
     meta.lastMirrorAttemptAt = now;
     try { await this.state.storage.put('meta', meta); } catch (e) {}
     let ok = false;
@@ -28807,9 +28815,19 @@ export class MarketStatsDO {
     if (!meta || meta.mirrorAlerted) return false;
     if (!this._mirrorStale(meta)) return false;
     meta.mirrorAlerted = true;
-    try { await this.state.storage.put('meta', meta); } catch (e) {}
-    try { await puAttentionAdd(this.env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror'); } catch (e) {}
-    try { await puNotifyPush(this.env, { title: 'Market Pulse — mirror stale', body: 'The market-stats DO mirror has not published for a while; KV readers are behind the DO state.', url: '/portal-9f3k7x2q.html' }); } catch (e) {}
+    /* Round 5 (hardening Low 2): a failed latch persist must NOT
+       notify — reset the latch in memory and return false, so the
+       next cycle can retry the alert instead of doubling the push
+       (puAttentionAdd dedupes, puNotifyPush does not). */
+    try { await this.state.storage.put('meta', meta); } catch (e) { meta.mirrorAlerted = false; return false; }
+    /* Round 5 (episode-scoped ref): the ref carries this episode's
+       mirrorDirtySince, so a later episode is not deduped against
+       this episode's still-listed attention item. The handler
+       paths compute the identical ref from the status fields. */
+    try { await puAttentionAdd(this.env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror:' + (meta.mirrorDirtySince || 0)); } catch (e) {}
+    /* Round 5 (hardening Low 1): the push is time-boxed (~5 s) so a
+       slow push endpoint cannot hold the DO's serialized queue. */
+    try { await msTimeout(puNotifyPush(this.env, { title: 'Market Pulse — mirror stale', body: 'The market-stats DO mirror has not published for a while; KV readers are behind the DO state.', url: '/portal-9f3k7x2q.html' }), 5000); } catch (e) {}
     return true;
   }
   async _backup(ds) {
@@ -28940,12 +28958,31 @@ export class MarketStatsDO {
       if (msCanonical(ds) !== msCanonical(kvDocC)) return { status: 409, body: { ok: false, error: 'not_equal', rev: ds.rev || 0 }, internal: { source: st.source } };
       const prevMode = meta.mode || 'kv';
       meta.mode = 'do';
+      /* Round 5 (MSDO-04 deploy condition): the mirrorAlerted latch
+         is episode state — a mode flip starts a fresh episode, so
+         the latch resets in the same persisted meta write.
+         Round 6 (gate G2): the fresh episode is the WHOLE episode
+         state — mirrorFailCount and mirrorDirtySince reset too, in
+         the same in-memory mutation and the same persisted write,
+         in the same order/values as _tryMirror's clearing trio, so
+         a stale episode's timestamp (and its msmirror:<T> ref) and
+         fail count cannot survive the flip. */
+      meta.mirrorFailCount = 0; meta.mirrorDirtySince = null; meta.mirrorAlerted = false;
       await this.state.storage.put('meta', meta);
       await this._audit({ action: 'cutover', result: 'ok', prevMode: prevMode, mode: 'do', callerKind: payload.callerKind || null });
       return { status: 200, body: { ok: true, store: 'do', prevMode: prevMode, equal: true, rev: ds.rev || 0, months: ds.months.length }, internal: { prevMode: prevMode, mode: 'do', source: st.source } };
     }
     if (op === 'rollback') {
-      if (st.source === 'storage') await this._tryMirror(ds, meta, true);
+      /* Round 6 (gate G3 follow-up): the forced mirror result is
+         CAPTURED and reported honestly in the success response's
+         internal.mirrorOk below, instead of being discarded under
+         a hard-coded true. When st.source !== 'storage' no mirror
+         attempt is made and mirrorOk stays true — KV is the
+         source; there is nothing to mirror. The canonical re-read
+         backstop below is unchanged: a behind KV still refuses
+         409 mirror_stale with mirrorOk:false. */
+      let mirrorOk = true;
+      if (st.source === 'storage') mirrorOk = await this._tryMirror(ds, meta, true);
       let kvDoc = null;
       try { const raw = await this._kt(this.env.LEADS.get('market:stats')); kvDoc = raw ? msNormaliseDoc(JSON.parse(raw)) : { version: 1, months: [], rev: 0, updatedAt: null }; } catch (e) { return { status: 503, body: { ok: false, error: 'store_unavailable' } }; }
       /* Round 3 (H-A consequence): the mirror_stale guard protects
@@ -28960,9 +28997,15 @@ export class MarketStatsDO {
       }
       const prevMode = meta.mode || 'kv';
       meta.mode = 'kv';
+      /* Round 5: same latch reset as cutover (see there).
+         Round 6 (gate G2): same whole-episode reset as cutover —
+         all three fields clear in this same in-memory mutation, so
+         they ride the same persisted meta write below (which stays
+         conditional on st.source === 'storage', exactly as before). */
+      meta.mirrorFailCount = 0; meta.mirrorDirtySince = null; meta.mirrorAlerted = false;
       if (st.source === 'storage') await this.state.storage.put('meta', meta);
       await this._audit({ action: 'rollback', result: 'ok', prevMode: prevMode, mode: 'kv', callerKind: payload.callerKind || null });
-      return { status: 200, body: { ok: true, store: 'kv', prevMode: prevMode }, internal: { prevMode: prevMode, mode: 'kv', mirrorOk: true } };
+      return { status: 200, body: { ok: true, store: 'kv', prevMode: prevMode }, internal: { prevMode: prevMode, mode: 'kv', mirrorOk: mirrorOk } };
     }
     if (op === 'put' || op === 'delete') {
       const mode = meta.mode || 'kv';
@@ -29021,6 +29064,7 @@ export class MarketStatsDO {
          The alert value keeps its round-3 precedence; the flag is
          always present when the mirror is stale. */
       if (this._mirrorStale(savedMeta)) res.internal.mirrorStale = true;
+      res.internal.mirrorDirtySince = savedMeta.mirrorDirtySince || null;
       if (this._mirrorStale(savedMeta) && !res.internal.alert) res.internal.alert = 'mirror_stale';
       await this._audit({ action: op, result: 'ok', rev: res.internal.ds.rev, callerKind: payload.callerKind || null, forceUsed: !!res.internal.forceUsed });
       /* Round 3 (L-4): the full dataset rides the response only
@@ -29052,8 +29096,11 @@ async function msDoCall(env, payload, timeoutMs) {
      aborted and this throws ms_timeout, which every caller
      already maps to 503 store_unavailable. The wedged op itself
      is NOT cancelled — a DO queue cannot be preempted from
-     outside — the bound makes the failure visible and retryable
-     instead of silent. */
+     outside — and on timeout the OUTCOME IS UNKNOWN: the
+     operation may still complete server-side after the caller
+     has been told 503. Callers must re-read state (the status
+     op / the authoritative rev) before retrying; a timed-out
+     call must never be treated as a failed call. */
   const limit = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : MSDO_CALL_TIMEOUT_MS;
   const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
   const call = (async function () {
@@ -41520,9 +41567,10 @@ async function handleRequest(request, env, ctx) {
                (push only when the item is newly created, as L-5). */
             try {
               const attMir = await puAttentionList(env);
-              const hasMir = (attMir || []).some(function (a) { return a && a.kind === 'market-stats' && a.ref === 'msmirror'; });
+              const msMirRef = 'msmirror:' + ((msRes.internal && msRes.internal.mirrorDirtySince) || 0);
+              const hasMir = (attMir || []).some(function (a) { return a && a.kind === 'market-stats' && a.ref === msMirRef; });
               if (!hasMir) {
-                ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror'));
+                ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', msMirRef));
                 ctx.waitUntil(puNotifyPush(env, { title: 'Market Pulse — mirror stale', body: 'The market-stats DO mirror has not published for a while; KV readers are behind the DO state.', url: '/portal-9f3k7x2q.html' }));
               }
             } catch (e) {}
@@ -41755,7 +41803,7 @@ async function handleRequest(request, env, ctx) {
             try { ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: ?force=1 was used on DELETE for ' + month + ' (backup unavailable; delete proceeded on force).', 'msforce:' + month)); } catch (e) {}
           }
           if (msResD.internal && msResD.internal.alert === 'mirror_stale') {
-            try { ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror')); } catch (e) {}
+            try { ctx.waitUntil(puAttentionAdd(env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror:' + ((msResD.internal && msResD.internal.mirrorDirtySince) || 0))); } catch (e) {}
           }
           return json(msResD.body, msResD.status, origin);
         }
