@@ -56,3 +56,20 @@ class_name = "MarketStatsDO"
 [[migrations]]
 tag = "v1-market-stats-do"
 new_sqlite_classes = ["MarketStatsDO"]
+
+# Pack KV-WRITE-DISCIPLINE PACK-D (2026-12-08): the single Durable
+# Object that owns the Executive Brain ledger event store (class
+# EbLedgerDO in worker.js). One named instance ('eb-ledger-v1')
+# serialises every ledger write after cutover; the mode lives
+# INSIDE the DO (default 'kv'), so landing this config + class
+# changes no behaviour until the migrate route flips the mode.
+# The migration tag must ship in the SAME deploy as the class.
+# Provision NOTHING before the deploy window: no binding exists
+# until this file is deployed.
+[[durable_objects.bindings]]
+name = "EB_LEDGER_DO"
+class_name = "EbLedgerDO"
+
+[[migrations]]
+tag = "v1-eb-ledger-do"
+new_sqlite_classes = ["EbLedgerDO"]

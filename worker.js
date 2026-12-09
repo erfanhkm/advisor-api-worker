@@ -333,6 +333,7 @@ const GEN_BUMP_EXEMPT = [
   ['POST', '/api/internal/site/kv-spill'],
   ['POST', '/api/internal/site/diag-lead'], // Pack R7-A1: machine bridge write into the leads pipeline — exempt like its kv-spill sibling
   ['POST', '/api/internal/market-stats/migrate'], // Pack MARKET-STATS-DO: machine migration/cutover control — writes only the cfg:marketstats flag + the DO dataset, exempt like its internal siblings
+  ['POST', '/api/internal/eb-ledger/migrate'], // Pack KV-WRITE-DISCIPLINE PACK-D: machine migration/cutover control for the EB ledger DO — writes only the informational cfg:ebledger reflection + the DO dataset, exempt like its internal siblings
   ['POST', '/api/internal/site/kv-drain'],
   // Pack Tutor2 (2026-11-11): practice/quiz/debrief/feedback/voice
   // writes land only on tutor:/ac* keys of the caller's own record.
@@ -3374,6 +3375,15 @@ let ebIdxBuf = { day: '', ids: [] };
 function ebIso() { if (!ebIsoId) ebIsoId = crypto.randomUUID(); return ebIsoId; }
 async function ebFlushIdxBuf(env) {
   if (!ebIdxBuf.ids.length) return;
+  /* PACK-D: in 'do' mode there is no KV index to flush — ids live
+     in the DO with their records, so the buffer is simply dropped.
+     A failed mode probe drops it too: never write KV on a guessed
+     mode (the records are already durable in whichever store the
+     mode names; the reconciled reader's scan covers dropped ids
+     in 'kv' mode). */
+  let useDoFB = false;
+  try { useDoFB = await ebLedgerUseDo(env); } catch (e) { ebIdxBuf = { day: ebIdxBuf.day, ids: [] }; return; }
+  if (useDoFB) { ebIdxBuf = { day: ebIdxBuf.day, ids: [] }; return; }
   /* PACK-A v2 (M3): a flush is a WRITE — never charge it to a counted
      runner's budget. Under a counted env the flush defers to the next
      raw-env flush point; the ids stay reader-visible via the record
@@ -3405,6 +3415,26 @@ async function ebEmitBatch(env, events, opts) {
        never spend a runner's budget. */
     if (typeof env.__kvLeft === 'function') return [];
     opts = opts || {};
+    /* PACK-D: in 'do' mode the batch goes to the EbLedgerDO in ONE
+       request — the same ids, the same record bytes (the minting
+       below is the base's own), and NO KV put/get/list for the
+       eb:e:/eb:idx:/eb:d: family. A DO failure throws into the
+       same outer catch as a KV put failure today (the batch
+       reports []); there is deliberately NO silent KV fallback —
+       in 'do' mode a KV write would fork the ledger. */
+    if (await ebLedgerUseDo(env)) {
+      const nowD = opts.now ? new Date(opts.now) : new Date();
+      const dayD = ebDayKey(nowD);
+      const recsD = [];
+      for (const ev of events) {
+        const seqStrD = String(ebIsoSeq++).padStart(6, '0') + '-' + randHex(4);
+        const recD = { id: dayD + ':' + seqStrD, ts: nowD.toISOString(), type: String((ev && ev.type) || 'unknown'), source: String(opts.source || (ev && ev.source) || 'worker'), data: (ev && ev.payload) || {} };
+        recsD.push({ seq: seqStrD, body: JSON.stringify(recD), rec: recD });
+      }
+      const respD = await ebDoCall(env, { op: 'emit', day: dayD, records: recsD.map(function (r) { return { seq: r.seq, body: r.body }; }) });
+      if (!respD || respD.status !== 200) throw new Error('eb_do_emit_failed');
+      return recsD.map(function (r) { return r.rec; });
+    }
     const now = opts.now ? new Date(opts.now) : new Date();
     const day = ebDayKey(now);
     if (ebIdxBuf.day !== day) {
@@ -3472,6 +3502,15 @@ function ebCollector(env, opts) {
    production caller reads the ledger under a counted env today
    (caller census in BUILD-REPORT, v2 section). */
 async function ebReconciledDayIds(env, day) {
+  /* PACK-D: in 'do' mode the day's id set lives in the DO (one
+     request; the DO returns it sorted — this function's only
+     consumers are ebReadDayEvents, which re-sorts by (ts, id),
+     and the nightly prune, which is order-free). A DO failure
+     fails soft to []: the same all-legs-failed result the merge
+     below produces when every KV leg throws. */
+  let useDoRI = false;
+  try { useDoRI = await ebLedgerUseDo(env); } catch (e) { return []; }
+  if (useDoRI) { try { const r = await ebDoCall(env, { op: 'dayIds', day: day }); if (r && r.body && Array.isArray(r.body.ids)) return r.body.ids; } catch (e) {} return []; }
   let ids = null;
   try { ids = await env.LEADS.get('eb:idx:' + day, { type: 'json' }); } catch (e) {}
   if (!Array.isArray(ids)) ids = [];
@@ -3513,6 +3552,21 @@ async function ebReconciledDayIds(env, day) {
   return out;
 }
 async function ebReadDayEvents(env, day) {
+  /* PACK-D: in 'do' mode the day's records come from the DO in ONE
+     request and pass through the identical (ts, id) sort the KV
+     path applies below, so every caller's output is byte-identical.
+     A DO failure fails soft to [] (the base's read-failure posture
+     on this surface: callers already treat an empty read as a
+     soft miss, and ebReconciledDayIds' all-legs-failed result is
+     likewise []). */
+  let useDoRD = false;
+  try { useDoRD = await ebLedgerUseDo(env); } catch (e) { return []; }
+  if (useDoRD) {
+    let recsRD = [];
+    try { const r = await ebDoCall(env, { op: 'readDay', day: day }); if (r && r.body && Array.isArray(r.body.records)) recsRD = r.body.records; } catch (e) { recsRD = []; }
+    recsRD.sort(ebRecordCmp);
+    return recsRD;
+  }
   const ids = await ebReconciledDayIds(env, day);
   const out = [];
   for (let i = 0; i < ids.length; i += 20) {
@@ -3559,6 +3613,32 @@ async function ebFoldDay(env, day, opts) {
     try { prev = await env.LEADS.get('eb:roll:' + day, { type: 'json' }); } catch (e) {}
     if (prev && typeof prev.total === 'number' && prev.total > 0) return prev;
   }
+  /* PACK-D fix round (finding 4): failed-read guard — see the
+     R8-U2FIX guard above, which this extends. That guard only
+     protects a day whose existing roll already has total > 0;
+     in 'do' mode a FAILED day read fails soft to []
+     (ebReadDayEvents), so a day with no prior roll could still
+     get an empty roll written over a non-empty DO day. When the
+     fold computed total 0 AND the EB_LEDGER_DO binding is
+     present, probe the mode (a THROW also engages the guard —
+     DO unreachable means the empty read is unproven); if
+     engaged, read the DO countDay: write the empty roll ONLY
+     when the count is a number === 0 (a genuinely empty day —
+     base behaviour preserved); if the count is > 0 or the count
+     probe fails, return the roll WITHOUT putting it. D3 fix round: a prune TOMBSTONE day also refuses — its count reads 0 because its records were deliberately pruned, and its existing roll is final. With the
+     binding absent this block is a no-op (verbatim base
+     behaviour). */
+  if (roll.total === 0 && env && env.EB_LEDGER_DO) {
+    let guardEB = false;
+    try { guardEB = await ebLedgerUseDo(env); } catch (e) { guardEB = true; }
+    if (guardEB) {
+      let cntEB = null;
+      let prunedEB = false;
+      try { const crEB = await ebDoCall(env, { op: 'countDay', day: day }); if (crEB && crEB.body && typeof crEB.body.count === 'number') cntEB = crEB.body.count; if (crEB && crEB.body && crEB.body.pruned === true) prunedEB = true; } catch (e) { cntEB = null; }
+      if (prunedEB) return roll;
+      if (cntEB !== 0) return roll;
+    }
+  }
   await env.LEADS.put('eb:roll:' + day, JSON.stringify(roll));
   return roll;
 }
@@ -3596,11 +3676,65 @@ async function ebNightlyFold(env, opts) {
       if (!ekeys && typeof listAllKeys === 'function') ekeys = await listAllKeys(env, 'eb:e:', 5000);
       if (Array.isArray(ekeys)) for (const k of ekeys) { const m = /^eb:e:(\d{8}):/.exec(String((k && k.name) || k)); if (m) daySet[m[1]] = 1; }
     } catch (e) {}
+    /* PACK-D: in 'do' mode the enumeration also unions the DO's
+       retained days — a day whose KV copies were fully pruned must
+       stay reachable so a failed DO prune is retried, and a day
+       that exists only in the DO still folds. */
+    try { if (await ebLedgerUseDo(env)) { const lr = await ebDoCall(env, { op: 'listDays' }); if (lr && lr.body && Array.isArray(lr.body.days)) for (const d of lr.body.days) if (/^\d{8}$/.test(d)) daySet[d] = 1; } } catch (e) {}
     const days = Object.keys(daySet).filter(function (d) { return d < today; }).sort();
     for (const d of days) { try { await ebFoldDay(env, d, opts); } catch (e) {} }
     const cutoff = ebDayKey(new Date(now.getTime() - 14 * 86400000));
     for (const d of days) {
       if (d >= cutoff) continue;
+      /* PACK-D: in 'do' mode the day is pruned from the DO in ONE
+         op. A probe/prune failure skips the day (the next night
+         retries it — the base's failure posture). When the day was
+         imported from KV (inKv), its KV copies are then deleted
+         with the base body's exact discipline (record deletes,
+         re-scan, delta + index retirement) using the id set the
+         DO just pruned; post-cutover days (inKv false) cost ZERO
+         KV ops here. */
+      let useDoPD = false;
+      try { useDoPD = await ebLedgerUseDo(env); } catch (e) { continue; }
+      if (useDoPD) {
+        let pr = null;
+        try { pr = await ebDoCall(env, { op: 'pruneDay', day: d }); } catch (e) { pr = null; }
+        if (!pr || pr.status !== 200) continue;
+        if (pr.body && pr.body.inKv) {
+          /* PACK-D fix round (low): delete from KV only the ids
+             that were actually imported (pr.body.kvIds) —
+             post-cutover ids never existed in KV and deleting
+             them would burn KV writes on no-ops. Falls back to
+             pr.body.ids when kvIds is not an array (older DO). */
+          const idsPD = Array.isArray(pr.body.kvIds) ? pr.body.kvIds : (Array.isArray(pr.body.ids) ? pr.body.ids : []);
+          let failedPD = 0;
+          const deletedKeysPD = {};
+          for (const id of idsPD) {
+            const seq = String(id).split(':')[1];
+            if (!seq) { failedPD++; continue; }
+            try { await env.LEADS.delete('eb:e:' + d + ':' + seq); deletedKeysPD['eb:e:' + d + ':' + seq] = 1; } catch (e) { failedPD++; }
+          }
+          if (!failedPD) {
+            let extraPD = 0;
+            try {
+              let ekeysPD = null;
+              if (typeof listAllKeysC === 'function') { const lrPD = await listAllKeysC(env, 'eb:e:' + d + ':', 5000); ekeysPD = (lrPD && Array.isArray(lrPD.keys)) ? lrPD.keys : null; }
+              if (!ekeysPD && typeof listAllKeys === 'function') ekeysPD = await listAllKeys(env, 'eb:e:' + d + ':', 5000);
+              if (Array.isArray(ekeysPD)) for (const k of ekeysPD) { const nm = String((k && k.name) || k); if (!deletedKeysPD[nm]) extraPD++; }
+            } catch (e) { extraPD = 1; }
+            if (!extraPD) {
+              try {
+                let dkPD = null;
+                if (typeof listAllKeysC === 'function') { const lrPD3 = await listAllKeysC(env, 'eb:d:' + d + ':', 5000); dkPD = (lrPD3 && Array.isArray(lrPD3.keys)) ? lrPD3.keys : null; }
+                if (!dkPD && typeof listAllKeys === 'function') dkPD = await listAllKeys(env, 'eb:d:' + d + ':', 5000);
+                if (Array.isArray(dkPD)) for (const k of dkPD) { try { await env.LEADS.delete(String((k && k.name) || k)); } catch (e) {} }
+              } catch (e) {}
+              try { await env.LEADS.delete('eb:idx:' + d); } catch (e) {}
+            }
+          }
+        }
+        continue;
+      }
       const ids = await ebReconciledDayIds(env, d);
       if (!ids.length) {
         /* No records and no index ids: retire a dangling index so the
@@ -3778,7 +3912,7 @@ async function ebBoard(env, opts) {
       for (const id of roll.incidents) {
         if (incidentById.has(id)) continue;
         const seq = String(id).split(':')[1];
-        const ev = await env.LEADS.get('eb:e:' + d + ':' + seq, { type: 'json' }).catch(function () { return null; });
+        const ev = await ebLedgerGetRecord(env, d, seq); /* PACK-D: mode-aware single-record read (was a direct KV get — in 'do' mode the record lives in the DO) */
         if (ev) incidentById.set(id, ev);
         else incidentById.set(id, { id: id, ts: null, type: 'incident', data: { what: 'incident ' + id + ' (record pruned; counts kept in rollup ' + d + ')' } });
       }
@@ -12901,7 +13035,7 @@ async function eb8IntegritySweep(env) {
   F('leads-count-drift', Math.abs(idxIds.length - leadRecords) <= 5, 'medium', 'RAW idx:leads holds ' + idxIds.length + ' ids; the lead: prefix holds ' + leadRecords + ' records (drift ' + Math.abs(idxIds.length - leadRecords) + '). Report-only: healing the leads index would mutate lead data, which is a hard exclusion — the cure is a parent/QC action, proposed here, never silent.');
   try {
     const evs = await ebReadDayEvents(env, ebDayKey(new Date()));
-    const keyCount = (await listAllKeys(env, 'eb:e:' + eb5YmdDigits() + ':', 5000)).length;
+    const keyCount = await ebLedgerDayCount(env, ebDayKey(new Date()), eb5YmdDigits()); /* PACK-D: mode-aware count — in 'do' mode the KV eb:e: prefix is empty BY DESIGN and the count comes from the DO, so this check cannot false-alarm */
     F('ledger-consistency', Math.abs(keyCount - evs.length) <= 2, 'medium', 'today: ' + keyCount + ' eb:e: records vs ' + evs.length + ' events read back');
   } catch (e) { F('ledger-consistency', false, 'low', 'ledger check errored'); }
   try {
@@ -16247,6 +16381,27 @@ async function runFullBackup(env, source) {
       for (let j = 0; j < batch.length; j++) if (vals[j] !== null) { kv[batch[j]] = vals[j]; kvChars += vals[j].length; }
       // Abort during the load, before memory/CPU cliffs, not after stringify.
       if (kvChars > 12000000) throw new Error('backup too large: >' + kvChars + ' chars (aborted during load)');
+    }
+    /* PACK-D: in 'do' mode the ledger records live in the
+       EbLedgerDO, not in this namespace — merge a paged DO export
+       under their eb:e: key names so the dump stays complete
+       (the DO body wins on a key collision: it is the live store).
+       In 'kv' mode this block is a no-op and the dump bytes are
+       the base's exactly. A DO failure aborts the backup: a dump
+       silently missing the ledger must never stamp ok. D3 fix round (M-1): the loop now CHECKS each page status — a 503 page previously read as an empty final page and the dump stamped ok ledger-less — and a 1,000-page bound terminates a cursor that stops advancing. */
+    if (await ebLedgerUseDo(env)) {
+      let cursorEB = null;
+      let pagesEB = 0;
+      do {
+        const exEB = await ebDoCall(env, { op: 'exportPage', day: cursorEB ? cursorEB.day : undefined, offset: cursorEB ? cursorEB.offset : undefined });
+        if (!exEB || exEB.status !== 200) throw new Error('backup eb export failed (status ' + (exEB ? exEB.status : 'no response') + ')');
+        if (++pagesEB > 1000) throw new Error('backup eb export exceeded the 1000-page bound');
+        const pageEB = (exEB && exEB.body) || {};
+        const recsEB = Array.isArray(pageEB.records) ? pageEB.records : [];
+        for (const rEB of recsEB) { const kEB = 'eb:e:' + rEB.day + ':' + rEB.seq; if (kEB in kv) kvChars -= kv[kEB].length; kv[kEB] = rEB.body; kvChars += rEB.body.length; }
+        if (kvChars > 12000000) throw new Error('backup too large: >' + kvChars + ' chars (aborted during load)');
+        cursorEB = pageEB.next || null;
+      } while (cursorEB);
     }
     const dump = { taken_at: at, day: day, source: source || 'cron', count: Object.keys(kv).length, kv: kv };
     const body = JSON.stringify(dump);
@@ -29053,6 +29208,982 @@ async function msDoCall(env, payload, timeoutMs) {
 }
 // MSDO-END
 
+// EBDO-BEGIN
+/* Pack KV-WRITE-DISCIPLINE PACK-D (2026-12-08): the Executive Brain
+   ledger event store (the eb:e: record family + the eb:idx:/eb:d:
+   day-index family — census family #1, ~230 of the EB family's ~320
+   writes/day after PACK-A) moves off KV into ONE SQLite-backed
+   Durable Object, class EbLedgerDO, following the owner-approved
+   MARKET-STATS-DO pattern (2026-12-02):
+   - The DO owns the routing mode ('kv' | 'do', stored in its own
+     'meta' record, default 'kv'). Every ledger entry point asks the
+     DO first (op 'route'); in 'kv' mode the answer is use_kv and the
+     VERBATIM v2.1 path below runs byte-identically (cost: 1 extra
+     DO request per call, 0 extra KV ops). In 'do' mode the DO is
+     the store: one DO request per emit batch, one per day read, and
+     ZERO KV puts/gets/lists for eb:e:/eb:idx:/eb:d: on those paths.
+   - eb:roll:<day> STAYS in KV: the nightly fold computes it from
+     the day's events (read from wherever the mode says) and puts it
+     exactly as today. eb:tick, eb:brainuse:, eb:spend, eb:quota,
+     breakers/failover are OUT of this pack's scope, untouched.
+   - Fail-closed (MSDO posture): a DO/binding failure never falls
+     back to KV writes in an unknown mode (that would fork the
+     ledger). Emit failure surfaces exactly like a KV put throw
+     today (ebEmitBatch returns []); readers fail soft to empty,
+     the base's own all-legs-failed result. A MISSING binding
+     (env.EB_LEDGER_DO absent) is different: the pack is simply not
+     provisioned on that deployment and the verbatim KV path runs.
+   - FIX ROUND (2026-12-08) — kv-mode inertness caveat, stated
+     plainly: in 'kv' mode the pack is inert ONLY while the DO
+     answers. Every ledger entry point probes the DO first (op
+     'route'), so a DO outage or DO quota exhaustion in 'kv' mode
+     BLOCKS ledger emits (the route probe throws -> ebEmitBatch
+     returns [], readers fail soft) even though the data still
+     lives in KV. That is fail-closed by design — never a silent
+     KV fallback in an unknown mode — but it is NOT "fully inert":
+     the DO is on the critical path in both modes.
+   - D3 FIX ROUND (2026-12-08, verdict-PACK-D2) — the route probe
+     is now status-strict: only a 200 'route' answer may decide
+     the mode (a DO op timeout is answered as a NORMAL 503
+     response and previously read as 'kv' — see ebLedgerUseDo).
+     The rollback/reexport step gained a completion audit (the
+     flip is decided on fresh DO state, never on the first run's
+     snapshot), a total-op budget (puts + reads), throw-safe
+     progress, read-compare puts, and two-phase prune tombstones.
+     OPS CAVEAT, stated plainly: rollback is a PLANNED-REVERSAL
+     path only. Every step reads from the DO, so if the DO
+     itself is what is failing, the rollback cannot run — it is
+     not a DO-outage recovery mechanism.
+   - D4 FIX ROUND (2026-12-08, verdict-PACK-D3) — the op budget
+     is now DERIVED from the measured platform cap (1,000
+     internal-service subrequests per invocation; see
+     EBDO_RB_OP_BUDGET) and the rollback verify is RESUMABLE:
+     a chunked chain digest with a persisted cursor (state.vfy
+     holds CHAIN digests on the rollback path only; ebDayDigest
+     itself is unchanged everywhere else). The completion audit
+     HEALS a drifted d: meta count in place instead of
+     un-verifying the day forever (the pairs' own count + chain
+     digest against vfy are the authority). rollback_progress
+     entries move to a separate capped 'auditProgress' list so
+     a long rollback cannot evict the import/cutover records
+     from 'auditLog'. OPERATOR NOTES: (i) during import/verify,
+     do not trust an equal:true row with kvCount: 0 —
+     ebKvDayPairs fails soft to [] on a probe throw; cutover's
+     own re-read is the backstop. (ii) After a rollback to kv
+     mode a prune tombstone can linger in the DO (the kv-mode
+     prune branch never calls pruneDay) — harmless: cutover
+     compares 0 against 0 and a later do-mode night retires it;
+     do not be surprised by a pruned row in status. (iii) Run
+     ALL rollback steps in a quiet window, not only the final
+     flip step: the fail-closed posture drops an emit queued
+     more than 30 s behind a long DO op (returns []) — by
+     design.
+   - Cutover/rollback live behind POST /api/internal/eb-ledger/
+     migrate (dedicated secret cfg:ebledger-migrate, closed by
+     default). Rollback is ARMED: the DO re-exports the retained
+     days back to KV in the current v2.1 shape (eb:e: records +
+     a rebuilt eb:idx:<day> per day; delta keys are not recreated —
+     the reconciled reader reads index + record scan) and flips
+     the mode only after the re-export verifies digest-equal.
+   Storage layout (KV-style storage API on the SQLite backend;
+   billed as rows read/written — see BUILD-REPORT quota section):
+     'meta'      {mode, rev, source}   source: 'none' | 'storage'
+     'auditLog'  capped list (50) of import/cutover/rollback entries
+     'auditProgress'  capped list (20) of rollback_progress entries
+                      ONLY (D4) — nothing reads either list back
+                      through an op today; both are operator
+                      forensics in DO storage
+     'e:<day>:<seq>'  one event record, stored as the EXACT string
+                      the KV path would have put (bytes preserved)
+     'd:<day>'   {count, inKv} — inKv marks days imported from KV
+                      (their KV copies still need the base prune
+                      cleanup on the first do-mode prune) */
+const EBDO_DO_NAME = 'eb-ledger-v1';
+const EBDO_ENTRY_MAX_BYTES = 1572864; /* 1.5 MB guard, below the SQLite-DO per-entry cap (MSDO precedent) */
+const EBDO_DAY_MAX_RECORDS = 5000; /* the base reader's own per-day cap */
+const EBDO_CALL_TIMEOUT_MS = 120000; /* ebDoCall end-to-end wait bound (MSDO L-a precedent) */
+/* Per-run KV put budget for the resumable re-export steps (the
+   'reexport' and 'rollback' ops, PACK-D fix round finding 2).
+   Basis: the post-PACK-D steady state is ~570 account KV
+   writes/day of the 1,000/day free cap, leaving ~430 headroom;
+   one run spends at most 150 puts and the ops plan caps rollback
+   at 2 runs/day (<=300/day), so the account stays at ~870/day
+   even mid-rollback. The mode stays 'do' until the final verified
+   step, so ledger writes keep landing in the DO (not KV) for the
+   whole rollback. */
+const EBDO_RB_PUT_BUDGET = 150;
+/* Total-KV-op budget for one re-export step (D3 fix round, Low:
+   the D2 budget counted puts only, but a step's VERIFY reads are
+   also KV ops — digest-verifying a 2,300-record day is 2,300+
+   gets in one op). Every put, get and list a step performs
+   counts against EBDO_RB_OP_BUDGET; no new unit of work (a
+   record put, a verify chunk) starts once it would exceed the
+   budget, so a step's total KV footprint is bounded.
+   D4 DERIVATION (verdict-PACK-D3, M-2 — replaces the D3 sizing,
+   which was tied to one full verify of the largest legal day,
+   NOT to any platform limit): Cloudflare's Workers platform
+   limits (developers.cloudflare.com/workers/platform/limits/,
+   crawled 2026-12-09) give, on Workers Free, "Subrequests per
+   invocation: 50" for general/Fetch subrequests and
+   "Subrequests to internal services: 1,000" — KV, R2 and D1
+   are internal services. A rollback/reexport step runs inside
+   ONE EbLedgerDO invocation and its only subrequests are KV
+   ops (DO storage ops are not subrequests), so the binding cap
+   for the step is 1,000 KV subrequests per invocation. The
+   budget is that measured cap minus a 200-op margin for
+   strays: 1,000 − 200 = 800. A whole-day verify of a large day
+   can therefore NOT fit one step (a 2,300-record day's verify
+   costs ~2,303 KV ops) — which is exactly why the D4 verify is
+   resumable across steps (chunked chain digest + persisted
+   cursor, see _rbVerifyStep); no day size up to
+   EBDO_DAY_MAX_RECORDS is exempt from that machinery. The put
+   budget above still governs writes on its own.
+   INVARIANT (QC N-1, restated by the D4 verdict's N-D — keep it
+   explicit for whoever touches these numbers next): the budget
+   must stay ABOVE the verify chunk size (500, in _rbVerifyStep)
+   plus a first-entry name-list for the largest legal day
+   (⌈EBDO_DAY_MAX_RECORDS / 1,000⌉ = 5 list ops): 800 > 505.
+   If the budget or the chunk size ever changes, that inequality
+   is what keeps a resumable verify able to advance at all. */
+const EBDO_RB_OP_BUDGET = 800;
+function ebDoTimeout(p, ms) {
+  let t = null;
+  const timeout = new Promise(function (_, rej) { t = setTimeout(function () { rej(new Error('eb_timeout')); }, ms); });
+  return Promise.race([p, timeout]).then(function (v) { if (t) clearTimeout(t); return v; }, function (e) { if (t) clearTimeout(t); throw e; });
+}
+async function ebSha256Hex(s) { const b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(s)); return [...new Uint8Array(b)].map(function (x) { return x.toString(16).padStart(2, '0'); }).join(''); }
+/* Canonical per-day digest: SHA-256 over msCanonical of the day's
+   [{id, body}] sorted by id. Computed identically from KV pairs and
+   from DO pairs, so import/verify/cutover/rollback equality is a
+   byte-level proof, not a count comparison. */
+async function ebDayDigest(pairs) {
+  const sorted = (pairs || []).slice().sort(function (a, b) { return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0); });
+  return await ebSha256Hex(msCanonical(sorted.map(function (p) { return { id: p.id, body: p.body }; })));
+}
+/* Chunked CHAIN digest (D4 fix round, M-2) — used ONLY by the
+   rollback/reexport verify path, so a day of any legal size can
+   verify incrementally across steps: pairs sorted by id (the
+   order ebDayDigest uses), processed in fixed chunks of 500;
+   h0 = ebSha256Hex('') and h(i+1) = ebSha256Hex(h(i) + ':' +
+   ebDayDigest(chunk i)). The chain of an empty day is h0.
+   ebDayDigest itself is UNCHANGED — import, verifyDay, cutover
+   and backup keep byte-identical behaviour; only state.vfy on
+   the rollback path stores chain digests. */
+async function ebChainDigest(pairs) {
+  const sorted = (pairs || []).slice().sort(function (a, b) { return a.id < b.id ? -1 : (a.id > b.id ? 1 : 0); });
+  let h = await ebSha256Hex('');
+  for (let i = 0; i < sorted.length; i += 500) h = await ebSha256Hex(h + ':' + (await ebDayDigest(sorted.slice(i, i + 500))));
+  return h;
+}
+/* The (ts, id) record comparator — the exact ordering ebReadDayEvents
+   applies (PACK-A v2 M1). Shared by the DO read path and the
+   rollback index rebuild so every surface sees the same order. */
+function ebRecordCmp(a, b) { const ta = String((a && a.ts) || ''), tb = String((b && b.ts) || ''); if (ta !== tb) return ta < tb ? -1 : 1; const ia = String((a && a.id) || ''), ib = String((b && b.id) || ''); return ia < ib ? -1 : (ia > ib ? 1 : 0); }
+export class EbLedgerDO {
+  constructor(state, env) { this.state = state; this.env = env; this._q = null; this._opTimeoutMs = 30000; }
+  async fetch(request) {
+    let payload = null;
+    try { payload = await request.json(); } catch (e) {}
+    if (!payload || typeof payload !== 'object') return new Response(JSON.stringify({ status: 400, body: { ok: false, error: 'validation' } }), { headers: { 'Content-Type': 'application/json' } });
+    const self = this;
+    const prev = this._q || Promise.resolve();
+    /* The queue chains on the SETTLEMENT of _handle (MSDO L-1): a
+       timed-out op still completes inside the queue; the caller just
+       stops waiting. No two ops ever interleave. */
+    const job = prev.then(function () { return self._handle(payload); }, function () { return self._handle(payload); });
+    this._q = job.then(function () {}, function () {});
+    let out = null;
+    try { out = await ebDoTimeout(job, this._opTimeoutMs); }
+    catch (e) { out = { status: 503, body: { ok: false, error: 'store_unavailable' } }; }
+    return new Response(JSON.stringify(out), { headers: { 'Content-Type': 'application/json' } });
+  }
+  async _meta() { const m = await this.state.storage.get('meta'); return (m && typeof m === 'object') ? m : { mode: 'kv', rev: 0, source: 'none' }; }
+  async _audit(entry) { try { const log = (await this.state.storage.get('auditLog')) || []; log.push(entry); while (log.length > 50) log.shift(); await this.state.storage.put('auditLog', log); } catch (e) {} }
+  /* D4 (L-2): rollback_progress entries go to a SEPARATE list
+     capped at 20 — a 215-step rollback previously evicted the
+     import/cutover records from the shared 50-entry auditLog.
+     Terminal/refusal/error entries stay in auditLog. Nothing
+     reads either list through an op (status does not surface
+     them), so auditProgress stays internal the same way. */
+  async _auditProgress(entry) { try { const log = (await this.state.storage.get('auditProgress')) || []; log.push(entry); while (log.length > 20) log.shift(); await this.state.storage.put('auditProgress', log); } catch (e) {} }
+  async _dayMeta(day) { const d = await this.state.storage.get('d:' + day); return (d && typeof d === 'object') ? d : null; }
+  async _days() { const listed = await this.state.storage.list({ prefix: 'd:' }); const days = []; for (const k of listed.keys()) days.push(String(k).slice(2)); return days.sort(); }
+  async _listDay(day) {
+    const listed = await this.state.storage.list({ prefix: 'e:' + day + ':' });
+    const pairs = [];
+    for (const ent of listed) { const seq = String(ent[0]).slice(('e:' + day + ':').length); pairs.push({ id: day + ':' + seq, seq: seq, body: ent[1] }); }
+    return pairs;
+  }
+  /* The day's KV pairs (id/seq/body), read through this DO's own
+     env.LEADS — the cutover equality proof and the rollback verify
+     read KV at op time, never a caller-supplied snapshot (MSDO M-A). */
+  async _kvDayPairs(day, ctr) {
+    const kv = this.env && this.env.LEADS;
+    if (!kv || typeof kv.list !== 'function' || typeof kv.get !== 'function') return null;
+    const names = [];
+    let cursor;
+    do {
+      const page = await kv.list({ prefix: 'eb:e:' + day + ':', limit: 1000, cursor: cursor });
+      if (ctr) ctr.ops++;
+      for (const k of (page.keys || [])) names.push(String((k && k.name) || k));
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor && names.length <= 20000);
+    /* Record bodies are fetched in Promise.all chunks of 50
+       (PACK-D fix round, finding 5 — the sequential one-await-per-
+       record loop could pass the 30 s op timeout at thousands of
+       records). Output is behaviour-identical: same pairs, same
+       order (chunk order preserves the list order). */
+    const pairs = [];
+    for (let ci = 0; ci < names.length; ci += 50) {
+      const chunk = names.slice(ci, ci + 50).filter(function (nm) { return nm.indexOf('eb:e:' + day + ':') === 0; });
+      const bodies = await Promise.all(chunk.map(function (nm) { if (ctr) ctr.ops++; return kv.get(nm); }));
+      for (let bi = 0; bi < chunk.length; bi++) {
+        const body = bodies[bi];
+        if (typeof body === 'string') pairs.push({ id: day + ':' + chunk[bi].slice(('eb:e:' + day + ':').length), seq: chunk[bi].slice(('eb:e:' + day + ':').length), body: body });
+      }
+    }
+    return pairs;
+  }
+  async _kvDays() {
+    const kv = this.env && this.env.LEADS;
+    if (!kv || typeof kv.list !== 'function') return null;
+    const set = {};
+    let cursor;
+    do {
+      const page = await kv.list({ prefix: 'eb:e:', limit: 1000, cursor: cursor });
+      for (const k of (page.keys || [])) { const m = /^eb:e:(\d{8}):/.exec(String((k && k.name) || k)); if (m) set[m[1]] = 1; }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+    return Object.keys(set).sort();
+  }
+  /* Resumable rollback verify (D4 fix round, M-2). Verifies ONE
+     day's KV pairs against the DO pairs by CHAIN digest (see
+     ebChainDigest), incrementally: the cursor {idx, count, h}
+     persists in state.vprog[day] — on first entry the day's KV
+     key names are listed (one list op per 1,000 names, counted)
+     and persisted UNDER THEIR OWN storage key ('vprog:' + day),
+     NOT inside the meta record (deploy-gate fold of the D4
+     verdict's N-A: the emit path rewrites the whole meta record
+     on every emit, so a names array of tens-to-hundreds of KB
+     inside meta.rb / meta.re would be rewritten with it and
+     multi-day state could approach the 2 MB per-value cap; the
+     names are re-read from their key on each entry and the key
+     is deleted when the day's verify completes or its vprog
+     state is dropped); each call then fetches the
+     next chunk of up to 500 bodies (gets in Promise.all chunks
+     of 50, counted, the _kvDayPairs discipline) ONLY when the
+     whole chunk fits the step's remaining op budget, folds the
+     chunk's ebDayDigest into the running hash h, and persists
+     idx/count/h. A chunk is folded only when fully fetched: a
+     throw mid-chunk persists nothing for that chunk and the day
+     is named in info.deferred (a fault, attempts untouched). A
+     call that cannot fit the next chunk returns 'inprogress'
+     and names the day in info.inProg — an INCOMPLETE verify is
+     neither a mismatch nor a deferral fault; it simply
+     continues next step. When the KV side completes, the DO
+     side is compared (count = _listDay(day).length and the
+     chain digest over those pairs, computed in one in-memory
+     pass — DO storage reads are not subrequests, cost is CPU
+     only): a match verifies the day (state.vfy[day] = {count,
+     digest: CHAIN digest}); a completed mismatch increments
+     attempts when countAttempt is set (the re-verify pass) and
+     follows the written/attempts>=2 flow — the write phase's
+     immediate verify passes countAttempt=false, preserving the
+     D3 shape (a mismatch there leaves the day flagged written,
+     attempts untouched, for the re-verify pass). Returns
+     'verified' | 'mismatch' | 'inprogress' | 'deferred'. */
+  async _rbVerifyStep(state, day, ctr, info, countAttempt) {
+    const kv = this.env && this.env.LEADS;
+    if (!kv || typeof kv.list !== 'function' || typeof kv.get !== 'function') { info.deferred.push(day); return 'deferred'; }
+    if (!state.vprog || typeof state.vprog !== 'object') state.vprog = {};
+    let vp = state.vprog[day];
+    let vpFresh = false;
+    if (!vp) {
+      if (ctr.ops + 1 > EBDO_RB_OP_BUDGET) { info.inProg.push(day); return 'inprogress'; }
+      const names = [];
+      try {
+        let cursor;
+        do {
+          if (ctr.ops + 1 > EBDO_RB_OP_BUDGET) { info.inProg.push(day); return 'inprogress'; }
+          const page = await kv.list({ prefix: 'eb:e:' + day + ':', limit: 1000, cursor: cursor });
+          ctr.ops++;
+          for (const k of (page.keys || [])) names.push(String((k && k.name) || k));
+          cursor = page.list_complete ? undefined : page.cursor;
+        } while (cursor && names.length <= 20000);
+      } catch (e) { info.deferred.push(day); return 'deferred'; }
+      names.sort();
+      try { await this.state.storage.put('vprog:' + day, names); } catch (e) { info.deferred.push(day); return 'deferred'; }
+      vp = { idx: 0, count: 0, h: await ebSha256Hex('') };
+      state.vprog[day] = vp;
+      vpFresh = true;
+    }
+    let names = vp.names; /* pre-gate-fold persisted states only */
+    if (!Array.isArray(names)) names = await this.state.storage.get('vprog:' + day);
+    if (!Array.isArray(names)) {
+      /* The names key is unreadable. A cursor created a moment
+         ago means the storage write/read pair itself is faulty:
+         defer (fault posture, attempts untouched) rather than
+         loop. An older cursor restarts the day's verify from a
+         fresh list, exactly once (the restart creates a fresh
+         cursor, which defers above if the fault persists). */
+      if (vpFresh) { info.deferred.push(day); return 'deferred'; }
+      delete state.vprog[day];
+      return this._rbVerifyStep(state, day, ctr, info, countAttempt);
+    }
+    while (vp.idx < names.length) {
+      const chunkNames = names.slice(vp.idx, vp.idx + 500);
+      if (ctr.ops + chunkNames.length > EBDO_RB_OP_BUDGET) { info.inProg.push(day); return 'inprogress'; }
+      const chunkPairs = [];
+      try {
+        for (let ci = 0; ci < chunkNames.length; ci += 50) {
+          const sub = chunkNames.slice(ci, ci + 50);
+          const bodies = await Promise.all(sub.map(function (nm) { ctr.ops++; return kv.get(nm); }));
+          for (let bi = 0; bi < sub.length; bi++) { const body = bodies[bi]; if (typeof body === 'string') chunkPairs.push({ id: day + ':' + sub[bi].slice(('eb:e:' + day + ':').length), seq: sub[bi].slice(('eb:e:' + day + ':').length), body: body }); }
+        }
+      } catch (e) { info.deferred.push(day); return 'deferred'; }
+      const chunkDigest = await ebDayDigest(chunkPairs);
+      vp.h = await ebSha256Hex(vp.h + ':' + chunkDigest);
+      vp.count += chunkPairs.length;
+      vp.idx += chunkNames.length;
+    }
+    const doPairs = await this._listDay(day);
+    const doChain = await ebChainDigest(doPairs);
+    const kvCount = vp.count, kvChain = vp.h;
+    await this.state.storage.delete('vprog:' + day);
+    delete state.vprog[day];
+    if (kvCount === doPairs.length && kvChain === doChain) { state.verified[day] = 1; state.vfy[day] = { count: doPairs.length, digest: doChain }; delete state.written[day]; return 'verified'; }
+    if (countAttempt) { state.attempts[day] = (state.attempts[day] || 0) + 1; if (state.attempts[day] >= 2) delete state.written[day]; }
+    return 'mismatch';
+  }
+  /* Budgeted, resumable re-export step (PACK-D fix round,
+     finding 2 — replaces the all-at-once _reexport, whose single
+     unbounded run of ~3,200 puts at census volumes could never
+     fit the 1,000/day free KV write cap). One step spends at most
+     `budget` KV puts, newest day first, and persists its progress
+     in `state` (kept by the caller in the DO meta record — meta.rb
+     for rollback, meta.re for reexport), so any number of steps
+     can be chained across invocations until every day verifies.
+     State: {order: [days DESC], verified: {}, written: {},
+     attempts: {}, vfy: {day: {count, digest}}, curDay, curIdx,
+     putsTotal}. A verify mismatch never fails the export — it
+     defers (eventually-consistent KV reads can mismatch a correct
+     write; after 2 attempts the day is simply rewritten).
+     D3 FIX ROUND (verdict-PACK-D2):
+     - H-2 completion audit: `done` is decided at the END of the
+       step on FRESH DO state, never on the first run's snapshot
+       (the D2 step froze state.order at run 1 and never
+       re-checked a verified day, while live writes kept landing
+       in the DO for the whole multi-day rollback — the flip
+       could strand them). When every ordered day stands
+       verified, the step re-lists _days(): a day pruned from
+       the DO since its export drops out of the order (its
+       verified KV copy stands); a NEW day joins the order and
+       must export first; every verified day's DO count (d:
+       meta, cross-checked against the listed pairs) and digest
+       are compared against state.vfy, recorded at its verify —
+       any drift un-verifies the day. DO ops are serialised, so
+       no emit can interleave inside the audit; emits land
+       between steps, where the next audit sees them. The flip
+       (the caller's, on done) therefore waits for one clean
+       pass, which the route's >=60 s quiescence gate covers.
+     - Op budget (Low; D4 M-2): every KV op counts against
+       EBDO_RB_OP_BUDGET (see the constant — derived from the
+       measured 1,000 internal-service subrequest cap). Verify
+       is RESUMABLE (see _rbVerifyStep): a day whose verify
+       cannot finish inside the step's remaining budget simply
+       continues next step and is named in verifyInProgress —
+       it is NOT deferred whole and NOT a mismatch. A verify
+       that THROWS is named in verifyDeferred, as before.
+     - Throw-safety (Low): a KV get/put fault stops the phase
+       cleanly and returns the state — the caller persists it,
+       so a throw never discards a run's spent puts. A verify
+       that THROWS defers exactly like an over-budget verify:
+       a throw is not evidence of mismatch, so attempts is
+       untouched and no put is re-spent on it.
+     - Read-compare (Low): a record whose KV body already equals
+       the DO body is not re-put. Imported days keep their KV
+       copies until the prune, so a rollback begun soon after
+       cutover re-puts ~nothing but the indexes; the digest
+       verify still proves the end state, so a compare race is
+       caught exactly like a write race. Worst case is unchanged
+       (copies pruned/absent -> every record is a real put).
+     - Prune tombstones (Low): a day whose d: meta carries
+       pruned:true stands verified by definition — its DO
+       content is empty by operator action (retention prune)
+       and its KV copies are the prune leg's charge, not the
+       export's.
+     - D4 (M-1): the completion audit compares vfy against the
+       pairs' count + CHAIN digest only. The D3 audit also
+       cross-checked the d: meta count and un-verified on any
+       disagreement — but re-export never touches the meta, so
+       a drifted meta count wedged the day forever (verify,
+       un-verify, re-export, …; done never true, verifyDeferred
+       empty). Now the pairs are the authority: when vfy still
+       matches them, the day STAYS verified and a missing or
+       drifted meta is HEALED in place (every other meta field
+       preserved; a missing meta is recreated as {count,
+       inKv:true} — the day's records provably stand in KV) and
+       the day is named in metaHealed.
+     - D4 (in-step write verify): when a day's ENTIRE write
+       phase completes inside this one step, the immediate
+       verify folds the chain digest from the bodies the write
+       phase itself just read-compared or put — a genuine
+       whole-day KV read performed by this same serialised
+       invocation (no emit can interleave inside a DO op), at
+       zero extra KV ops. A day whose write spanned steps (or
+       whose in-step verify is otherwise unavailable) uses the
+       resumable KV verify. Recorded reason: under the derived
+       800-op budget the D3 fast path (leg M: 693 write ops +
+       693 re-read verify ops in one step) is arithmetically
+       impossible with a re-read verify, and this shape keeps
+       that proof intact without weakening the digest check.
+     Returns {state, done, stepPuts, putsTotal, daysVerified,
+     daysTotal, opsUsed, verifyDeferred, verifyInProgress,
+     metaHealed} or {error}. */
+  async _exportStep(state, budget) {
+    const kv = this.env && this.env.LEADS;
+    if (!kv || typeof kv.put !== 'function' || typeof kv.get !== 'function') return { error: 'kv_unavailable' };
+    if (!state || !Array.isArray(state.order)) {
+      const daysDesc = (await this._days()).sort().reverse();
+      state = { order: daysDesc, verified: {}, written: {}, attempts: {}, vfy: {}, vprog: {}, curDay: null, curIdx: 0, putsTotal: 0 };
+    }
+    if (!state.vfy || typeof state.vfy !== 'object') state.vfy = {};
+    if (!state.vprog || typeof state.vprog !== 'object') state.vprog = {};
+    const ctr = { ops: 0 };
+    const deferredVerify = [];
+    const inProgVerify = [];
+    const metaHealed = [];
+    const vInfo = { deferred: deferredVerify, inProg: inProgVerify };
+    const emptyChain = await ebChainDigest([]);
+    /* Prune tombstones stand verified (see header note). D4:
+       the tombstone vfy entry carries the CHAIN digest of []
+       (= h0), like every other rollback-path vfy entry. */
+    for (const day of state.order) {
+      const dmT = await this._dayMeta(day);
+      if (dmT && dmT.pruned) { state.verified[day] = 1; state.vfy[day] = { count: 0, digest: emptyChain }; delete state.written[day]; delete state.vprog[day]; await this.state.storage.delete('vprog:' + day); }
+    }
+    let stepPuts = 0;
+    /* (a) Re-verify pass — KV reads only, no puts: a day flagged
+       written but not yet verified is chain-digest-compared
+       again, RESUMABLY (D4, M-2): each day's verify advances by
+       as many whole 500-pair chunks as the remaining budget
+       fits and persists its cursor in state.vprog, so a day of
+       any legal size verifies over multiple steps. A completed
+       mismatch increments attempts (attempts>=2 clears written
+       for the write phase below); an incomplete verify is
+       named in verifyInProgress and simply continues next
+       step; a throwing verify is named in verifyDeferred with
+       attempts untouched. */
+    for (const day of state.order) {
+      if (!state.written[day] || state.verified[day]) continue;
+      if (ctr.ops >= EBDO_RB_OP_BUDGET) { inProgVerify.push(day); continue; }
+      await this._rbVerifyStep(state, day, ctr, vInfo, true);
+    }
+    /* (b) Write phase — newest-first, resumable mid-day via
+       curDay/curIdx (records are put in seq order, a deterministic
+       resume order). Every put counts against BOTH budgets. */
+    let remaining = budget;
+    let kvFault = false;
+    /* D4 in-step verify tracking: seenPairs collects the day's
+       pairs ONLY when the day's write started in this step
+       (curDay was unset at the pick); a day resumed from a
+       previous step leaves it null and verifies by KV re-read. */
+    let seenPairs = null;
+    while (remaining > 0 && ctr.ops < EBDO_RB_OP_BUDGET && !kvFault) {
+      let day = state.curDay;
+      if (!day) {
+        day = null;
+        for (const d of state.order) if (!state.verified[d] && !state.written[d]) { day = d; break; }
+        if (!day) break;
+        state.curDay = day; state.curIdx = 0;
+        seenPairs = [];
+      }
+      const pairs = (await this._listDay(day)).slice().sort(function (a, b) { return a.seq < b.seq ? -1 : (a.seq > b.seq ? 1 : 0); });
+      while (state.curIdx < pairs.length && remaining > 0 && ctr.ops < EBDO_RB_OP_BUDGET && !kvFault) {
+        const recKey = 'eb:e:' + day + ':' + pairs[state.curIdx].seq;
+        let curBody = null, getThrew = false;
+        try { curBody = await kv.get(recKey); ctr.ops++; } catch (e) { getThrew = true; }
+        if (getThrew) { kvFault = true; break; }
+        if (curBody !== pairs[state.curIdx].body) {
+          try { await kv.put(recKey, pairs[state.curIdx].body); } catch (e) { kvFault = true; break; }
+          remaining--; stepPuts++; state.putsTotal++; ctr.ops++;
+        }
+        /* The record's KV body is now proven: it either read
+           back equal to the DO body or was just put with it. */
+        if (seenPairs) seenPairs.push({ id: day + ':' + pairs[state.curIdx].seq, seq: pairs[state.curIdx].seq, body: pairs[state.curIdx].body });
+        state.curIdx++;
+      }
+      if (kvFault) break;
+      if (state.curIdx >= pairs.length) {
+        if (remaining > 0 && ctr.ops < EBDO_RB_OP_BUDGET) {
+          /* Day's records are all out: put the rebuilt index (the
+             old _reexport shape — records parsed, (ts,id) sorted,
+             ids), flag written, then verify immediately. A
+             zero-record day costs exactly this 1 put and verifies
+             empty == empty. */
+          const recs = [];
+          for (const p of pairs) { try { const r = JSON.parse(p.body); if (r) recs.push(r); } catch (e) {} }
+          recs.sort(ebRecordCmp);
+          try { await kv.put('eb:idx:' + day, JSON.stringify(recs.map(function (r) { return r.id; }))); } catch (e) { kvFault = true; break; }
+          remaining--; stepPuts++; state.putsTotal++; ctr.ops++;
+          state.written[day] = 1; state.curDay = null; state.curIdx = 0;
+          /* Immediate verify. D4 shape: if this day's whole
+             write completed inside THIS step, every record's KV
+             body was proven during the write itself (read-
+             compare equal, or put with the DO body) — a counted
+             KV name-list then proves there is no surplus or
+             missing key, and the day verifies at once with the
+             CHAIN digest of the DO pairs. Otherwise (the write
+             spanned steps, or the name-list cannot fit / does
+             not agree) the resumable verify takes over: it may
+             complete here, persist its cursor in state.vprog
+             (verifyInProgress), or defer on a fault
+             (verifyDeferred) — in every non-verified case the
+             day stays flagged written, as in D3. */
+          let verifiedNow = false;
+          if (seenPairs && seenPairs.length === pairs.length) {
+            let kvNameCount = -1;
+            try {
+              let cntL = 0, cursorL, listOkL = true;
+              do {
+                if (ctr.ops + 1 > EBDO_RB_OP_BUDGET) { listOkL = false; break; }
+                const pageL = await kv.list({ prefix: 'eb:e:' + day + ':', limit: 1000, cursor: cursorL });
+                ctr.ops++;
+                cntL += (pageL.keys || []).length;
+                cursorL = pageL.list_complete ? undefined : pageL.cursor;
+              } while (cursorL);
+              if (listOkL) kvNameCount = cntL;
+            } catch (e) { kvNameCount = -1; }
+            if (kvNameCount === pairs.length) { state.verified[day] = 1; state.vfy[day] = { count: pairs.length, digest: await ebChainDigest(pairs) }; delete state.written[day]; verifiedNow = true; }
+          }
+          seenPairs = null;
+          if (!verifiedNow) await this._rbVerifyStep(state, day, ctr, vInfo, false);
+        }
+        /* else: the budget ran out right after the last record —
+           curDay/curIdx stay set so the next run resumes with the
+           index put. */
+      }
+      if (state.curDay && state.curIdx < pairs.length) break; /* budget exhausted mid-day */
+      if (remaining <= 0) break;
+    }
+    /* (c) Completion audit (H-2) — see the header note. Runs
+       whenever every ordered day stands verified at this point,
+       including a step that started all-verified (a re-invoked
+       completing call after a caller-visible timeout). */
+    let daysVerified = 0;
+    for (const d of state.order) if (state.verified[d]) daysVerified++;
+    let done = false;
+    if (daysVerified === state.order.length) {
+      done = true;
+      const nowDays = await this._days();
+      const nowSet = {};
+      for (const d of nowDays) nowSet[d] = 1;
+      for (const d of state.order.slice()) {
+        if (!nowSet[d]) {
+          state.order.splice(state.order.indexOf(d), 1);
+          delete state.verified[d]; delete state.written[d]; delete state.attempts[d]; delete state.vfy[d]; delete state.vprog[d]; await this.state.storage.delete('vprog:' + d);
+          if (state.curDay === d) { state.curDay = null; state.curIdx = 0; }
+        }
+      }
+      let appended = false;
+      for (const d of nowDays) if (state.order.indexOf(d) === -1) { state.order.push(d); appended = true; }
+      if (appended) { state.order = state.order.slice().sort().reverse(); done = false; }
+      for (const d of state.order) {
+        if (!state.verified[d]) { done = false; continue; }
+        const dmA = await this._dayMeta(d);
+        if (dmA && dmA.pruned) continue; /* tombstone: stable by definition */
+        const pairsA = await this._listDay(d);
+        const v = state.vfy[d];
+        /* D4 (M-1): the pairs' count + CHAIN digest against vfy
+           are the authority (the audit still makes no KV calls
+           for the comparison itself — the chain is computed in
+           one in-memory pass over the DO pairs). A missing vfy
+           entry or a pairs drift un-verifies exactly as before.
+           But a meta that is missing or whose count disagrees
+           while the pairs still match vfy NO LONGER un-verifies:
+           the meta is healed in place (all other fields
+           preserved; a missing meta is recreated as {count,
+           inKv:true}) and the day is named in metaHealed. */
+        if (!v || v.count !== pairsA.length || v.digest !== (await ebChainDigest(pairsA))) { delete state.verified[d]; delete state.vfy[d]; delete state.vprog[d]; await this.state.storage.delete('vprog:' + d); done = false; continue; }
+        if (!dmA || (dmA.count || 0) !== pairsA.length) {
+          const healed = dmA ? dmA : { count: pairsA.length, inKv: true };
+          healed.count = pairsA.length;
+          await this.state.storage.put('d:' + d, healed);
+          metaHealed.push(d);
+        }
+      }
+      daysVerified = 0;
+      for (const d of state.order) if (state.verified[d]) daysVerified++;
+      if (daysVerified !== state.order.length) done = false;
+    }
+    return { state: state, done: done, stepPuts: stepPuts, putsTotal: state.putsTotal, daysVerified: daysVerified, daysTotal: state.order.length, opsUsed: ctr.ops, verifyDeferred: deferredVerify, verifyInProgress: inProgVerify, metaHealed: metaHealed };
+  }
+  async _handle(payload) {
+    const op = payload && payload.op;
+    const st = this.state.storage;
+    if (op === 'route') {
+      const meta = await this._meta();
+      const mode = meta.mode === 'do' ? 'do' : 'kv';
+      return { status: 200, body: { ok: true, mode: mode }, internal: { mode: mode, use_kv: mode !== 'do', source: meta.source || 'none' } };
+    }
+    if (op === 'emit') {
+      const meta = await this._meta();
+      if (meta.mode !== 'do') return { status: 409, body: { ok: false, error: 'not_in_do_mode' }, internal: { mode: meta.mode || 'kv' } };
+      const day = String(payload.day || '');
+      const recs = Array.isArray(payload.records) ? payload.records : null;
+      if (!/^\d{8}$/.test(day) || !recs || !recs.length || recs.length > EBDO_DAY_MAX_RECORDS) return { status: 400, body: { ok: false, error: 'validation' } };
+      for (const r of recs) { if (!r || typeof r.seq !== 'string' || !r.seq || typeof r.body !== 'string' || msByteLen(r.body) > EBDO_ENTRY_MAX_BYTES) return { status: 503, body: { ok: false, error: 'dataset_too_large' } }; }
+      for (const r of recs) await st.put('e:' + day + ':' + r.seq, r.body);
+      let dm = await this._dayMeta(day);
+      if (!dm) dm = { count: 0, inKv: false };
+      dm.count = (dm.count || 0) + recs.length;
+      await st.put('d:' + day, dm);
+      meta.rev = (meta.rev || 0) + 1;
+      await st.put('meta', meta);
+      return { status: 200, body: { ok: true, stored: recs.length, day: day }, internal: { mode: 'do', rev: meta.rev } };
+    }
+    if (op === 'readDay') {
+      /* Capped at EBDO_DAY_MAX_RECORDS (PACK-D fix round, low):
+         parity with the base reader's per-day cap — the pairs are
+         sliced BEFORE parsing so an over-cap day reads exactly as
+         the base reader would have read it. */
+      const pairs = (await this._listDay(String(payload.day || ''))).slice(0, EBDO_DAY_MAX_RECORDS);
+      const records = [];
+      for (const p of pairs) { try { const rec = JSON.parse(p.body); if (rec) records.push(rec); } catch (e) {} }
+      return { status: 200, body: { ok: true, records: records }, internal: {} };
+    }
+    if (op === 'dayIds') {
+      /* Same per-day cap as readDay (sliced before mapping). */
+      const pairs = (await this._listDay(String(payload.day || ''))).slice(0, EBDO_DAY_MAX_RECORDS);
+      return { status: 200, body: { ok: true, ids: pairs.map(function (p) { return p.id; }).sort() }, internal: {} };
+    }
+    if (op === 'getRecords') {
+      const out = {};
+      const ids = Array.isArray(payload.ids) ? payload.ids : [];
+      for (const id of ids.slice(0, 100)) {
+        const parts = String(id).split(':');
+        if (parts.length !== 2 || !/^\d{8}$/.test(parts[0])) continue;
+        const body = await st.get('e:' + parts[0] + ':' + parts[1]);
+        if (typeof body === 'string') { try { const rec = JSON.parse(body); if (rec) out[id] = rec; } catch (e) {} }
+      }
+      return { status: 200, body: { ok: true, records: out }, internal: {} };
+    }
+    if (op === 'countDay') {
+      const dm = await this._dayMeta(String(payload.day || ''));
+      /* pruned (D3 fix round): a prune tombstone reports count 0
+         because its records were DELIBERATELY dropped — the
+         ebFoldDay guard reads this flag and refuses to fold an
+         empty roll over the day's final real roll. */
+      return { status: 200, body: { ok: true, count: dm ? (dm.count || 0) : 0, pruned: !!(dm && dm.pruned) }, internal: {} };
+    }
+    if (op === 'listDays') {
+      return { status: 200, body: { ok: true, days: await this._days() }, internal: {} };
+    }
+    if (op === 'pruneDay') {
+      const day = String(payload.day || '');
+      if (!/^\d{8}$/.test(day)) return { status: 400, body: { ok: false, error: 'validation' } };
+      const dm = await this._dayMeta(day);
+      /* Two-phase prune for imported days (D3 fix round, Low):
+         the D2 op deleted the DO day AND its inKv flag in one
+         step, before the worker-side KV delete leg ran — if that
+         leg then failed, the next night saw inKv false and the
+         orphaned KV copies were never cleaned. Now the first
+         call drops the DO records but leaves a TOMBSTONE day
+         meta ({pruned, pendingKvIds}); a later call is the
+         confirm phase: it re-reads the day's KV pairs and only
+         deletes the tombstone once every pending id is proven
+         gone, otherwise it returns the surviving ids for
+         another delete attempt. Non-imported days have no KV
+         copies and still prune in one call, as before. */
+      if (dm && dm.pruned) {
+        const kvPairs = await this._kvDayPairs(day);
+        if (!kvPairs) return { status: 503, body: { ok: false, error: 'store_unavailable' }, internal: {} };
+        const pending = Array.isArray(dm.pendingKvIds) ? dm.pendingKvIds : [];
+        const present = {};
+        for (const p of kvPairs) present[p.id] = 1;
+        const remaining = pending.filter(function (id) { return !!present[id]; });
+        if (!remaining.length) { await st.delete('d:' + day); return { status: 200, body: { ok: true, day: day, deleted: 0, ids: [], kvIds: [], inKv: false, cleaned: true }, internal: {} }; }
+        return { status: 200, body: { ok: true, day: day, deleted: 0, ids: remaining, kvIds: remaining, inKv: true, pendingKv: true }, internal: {} };
+      }
+      const pairs = await this._listDay(day);
+      for (const p of pairs) await st.delete('e:' + day + ':' + p.seq);
+      const ids = pairs.map(function (p) { return p.id; });
+      /* kvIds (PACK-D fix round, low): the ids that actually have
+         KV copies — only the imported seqs. Post-cutover records
+         never existed in KV, so deleting them there would burn KV
+         writes (deletes count) on no-ops. When importedSeqs is
+         absent (a day imported before this field existed —
+         legacy), kvIds falls back to all ids; when the day was
+         never imported (!inKv), kvIds is empty. */
+      let kvIds = [];
+      if (dm && dm.inKv) {
+        if (Array.isArray(dm.importedSeqs)) { const iset = {}; for (const s of dm.importedSeqs) iset[s] = 1; kvIds = pairs.filter(function (p) { return !!iset[p.seq]; }).map(function (p) { return p.id; }); }
+        else kvIds = ids;
+        /* Tombstone (D3): keep the day listed — count 0, pruned —
+           until the confirm phase proves the KV copies are gone.
+           prunedCount preserves the pre-prune size for status. */
+        await st.put('d:' + day, { count: 0, inKv: true, importedSeqs: Array.isArray(dm.importedSeqs) ? dm.importedSeqs : [], pendingKvIds: kvIds, pruned: true, prunedCount: pairs.length });
+      } else {
+        await st.delete('d:' + day);
+      }
+      return { status: 200, body: { ok: true, day: day, deleted: pairs.length, ids: ids, kvIds: kvIds, inKv: !!(dm && dm.inKv) }, internal: {} };
+    }
+    if (op === 'exportPage') {
+      const days = await this._days();
+      let day = payload.day ? String(payload.day) : (days[0] || null);
+      let offset = (typeof payload.offset === 'number' && payload.offset > 0) ? Math.floor(payload.offset) : 0;
+      const records = [];
+      let next = null;
+      /* D3 fix round (Low): a cursor naming a day that has since
+         been pruned must not end the export early — indexOf
+         would return -1 below and every later day would be
+         silently dropped from the backup. Resume at the first
+         retained day AFTER the cursor day, from its start. */
+      if (day && days.indexOf(day) === -1) {
+        const after = days.filter(function (d) { return d > day; });
+        day = after.length ? after[0] : null;
+        offset = 0;
+      }
+      while (day && records.length < 500) {
+        const pairs = await this._listDay(day);
+        pairs.sort(function (a, b) { return a.seq < b.seq ? -1 : (a.seq > b.seq ? 1 : 0); });
+        /* PACK-D fix round (finding 1): the resume cursor is the
+           index actually reached (i), NOT offset + 500. A page can
+           fill mid-day after earlier days already contributed
+           records; advancing by a fixed 500 then skipped the rest
+           of that day and the backup silently lost it. */
+        let i = offset;
+        for (; i < pairs.length && records.length < 500; i++) records.push({ day: day, seq: pairs[i].seq, body: pairs[i].body });
+        if (i < pairs.length) { next = { day: day, offset: i }; break; }
+        const ix = days.indexOf(day);
+        day = (ix >= 0 && ix + 1 < days.length) ? days[ix + 1] : null;
+        offset = 0;
+        if (day && records.length >= 500) { next = { day: day, offset: 0 }; break; }
+      }
+      return { status: 200, body: { ok: true, records: records, next: next }, internal: {} };
+    }
+    if (op === 'importDay') {
+      const meta = await this._meta();
+      const day = String(payload.day || '');
+      const recs = Array.isArray(payload.records) ? payload.records : null;
+      const auditBase = { at: new Date().toISOString(), action: 'import', day: day, callerKind: payload.callerKind || null };
+      if (meta.mode === 'do') { await this._audit(Object.assign({}, auditBase, { result: 'refused_mode' })); return { status: 409, body: { ok: false, error: 'import_refused_mode' }, internal: {} }; }
+      if (!/^\d{8}$/.test(day) || !recs || recs.length > EBDO_DAY_MAX_RECORDS) return { status: 400, body: { ok: false, error: 'validation' } };
+      for (const r of recs) { if (!r || typeof r.seq !== 'string' || !r.seq || typeof r.body !== 'string' || msByteLen(r.body) > EBDO_ENTRY_MAX_BYTES) return { status: 503, body: { ok: false, error: 'dataset_too_large' } }; }
+      const existing = await this._listDay(day);
+      if (existing.length > recs.length && payload.allowRegress !== true) { await this._audit(Object.assign({}, auditBase, { result: 'refused_regress', existing: existing.length, incoming: recs.length })); return { status: 409, body: { ok: false, error: 'import_regress', day: day, existing: existing.length, incoming: recs.length }, internal: {} }; }
+      const keep = {};
+      for (const r of recs) keep[r.seq] = 1;
+      for (const p of existing) if (!keep[p.seq]) await st.delete('e:' + day + ':' + p.seq);
+      for (const r of recs) await st.put('e:' + day + ':' + r.seq, r.body);
+      /* importedSeqs (PACK-D fix round, low): the day meta records
+         the union of every seq ever imported for this day, so the
+         prune leg can delete from KV exactly the records that
+         exist there — never post-cutover ids. The emit op's
+         day-meta write-back round-trips the whole object, so the
+         field survives later emits untouched. */
+      const prevDm = await this._dayMeta(day);
+      const importedSeqs = {};
+      if (prevDm && Array.isArray(prevDm.importedSeqs)) for (const s of prevDm.importedSeqs) importedSeqs[s] = 1;
+      for (const r of recs) importedSeqs[r.seq] = 1;
+      await st.put('d:' + day, { count: recs.length, inKv: true, importedSeqs: Object.keys(importedSeqs) });
+      meta.source = 'storage';
+      await st.put('meta', meta);
+      await this._audit(Object.assign({}, auditBase, { result: 'ok', count: recs.length }));
+      return { status: 200, body: { ok: true, day: day, count: recs.length }, internal: { source: 'storage' } };
+    }
+    if (op === 'verifyDay') {
+      const day = String(payload.day || '');
+      const pairs = await this._listDay(day);
+      return { status: 200, body: { ok: true, day: day, count: pairs.length, digest: await ebDayDigest(pairs) }, internal: {} };
+    }
+    if (op === 'cutover') {
+      const meta = await this._meta();
+      if (meta.mode === 'do') return { status: 200, body: { ok: true, mode: 'do', already: true }, internal: { prevMode: 'do', mode: 'do' } };
+      if (meta.source !== 'storage') return { status: 409, body: { ok: false, error: 'not_imported' }, internal: { prevMode: meta.mode || 'kv' } };
+      const kvDays = await this._kvDays();
+      if (!kvDays) return { status: 503, body: { ok: false, error: 'store_unavailable' }, internal: {} };
+      const doDays = await this._days();
+      for (const d of kvDays) if (doDays.indexOf(d) === -1) return { status: 409, body: { ok: false, error: 'kv_day_not_imported', day: d }, internal: { prevMode: meta.mode || 'kv' } };
+      for (const day of doDays) {
+        const kvPairs = await this._kvDayPairs(day);
+        const doPairs = await this._listDay(day);
+        if (!kvPairs || kvPairs.length !== doPairs.length || (await ebDayDigest(kvPairs)) !== (await ebDayDigest(doPairs))) return { status: 409, body: { ok: false, error: 'not_equal', day: day }, internal: { prevMode: meta.mode || 'kv' } };
+      }
+      meta.mode = 'do';
+      await st.put('meta', meta);
+      await this._audit({ at: new Date().toISOString(), action: 'cutover', result: 'ok', prevMode: 'kv', callerKind: payload.callerKind || null });
+      return { status: 200, body: { ok: true, mode: 'do', days: doDays.length }, internal: { prevMode: 'kv', mode: 'do' } };
+    }
+    if (op === 'reexport') {
+      /* One budgeted step over meta.re (PACK-D fix round, finding
+         2). A verify mismatch never fails the op — it defers to a
+         later step; the only non-200 outcomes are kv_unavailable
+         and a step fault (503, progress persisted first — D3). */
+      const meta = await this._meta();
+      /* D4 (L-1): the export state is PRE-CREATED here in the
+         handler when meta.re is absent (the same initial shape
+         _exportStep creates), so the catch-persist below covers
+         a run-1 fault too — in D3 the state was created inside
+         the step on run 1 and never attached to meta.re, so a
+         first-step throw discarded the run's progress (the D3
+         report's persist claim did not cover run 1). */
+      if (!meta.re) meta.re = { order: (await this._days()).sort().reverse(), verified: {}, written: {}, attempts: {}, vfy: {}, vprog: {}, curDay: null, curIdx: 0, putsTotal: 0 };
+      let step = null;
+      try { step = await this._exportStep(meta.re, EBDO_RB_PUT_BUDGET); }
+      catch (e) {
+        /* D3 fix round (Low): the step mutates the passed-in
+           state object in place, so whatever progress it made is
+           already on meta.re — persist it before answering. A
+           throw must never discard a run's spent puts. */
+        if (meta.re) { try { await st.put('meta', meta); } catch (e2) {} }
+        return { status: 503, body: { ok: false, error: 'store_unavailable' }, internal: {} };
+      }
+      if (step.error) return { status: 503, body: { ok: false, error: step.error }, internal: {} };
+      if (step.done) { delete meta.re; await this._audit({ at: new Date().toISOString(), action: 'reexport', result: 'ok', days: step.daysTotal, written: step.putsTotal, callerKind: payload.callerKind || null }); }
+      else meta.re = step.state;
+      await st.put('meta', meta);
+      return { status: 200, body: { ok: true, verified: step.done, partial: !step.done, days: step.daysTotal, written: step.putsTotal, stepPuts: step.stepPuts, stepOps: step.opsUsed, verifyDeferred: step.verifyDeferred, verifyInProgress: step.verifyInProgress, metaHealed: step.metaHealed }, internal: {} };
+    }
+    if (op === 'rollback') {
+      const meta = await this._meta();
+      if (meta.mode !== 'do') return { status: 200, body: { ok: true, mode: 'kv', already: true }, internal: { prevMode: meta.mode || 'kv', mode: 'kv' } };
+      /* Budgeted, resumable re-export (PACK-D fix round, finding
+         2): one step of at most EBDO_RB_PUT_BUDGET KV puts over
+         meta.rb; the mode flips ONLY on a step whose completion
+         audit passes on fresh DO state (D3, H-2 — new days join
+         the order, drifted days un-verify, so the flip can no
+         longer strand live writes that landed mid-rollback).
+         That completing step is run under the same >=60 s
+         writer-quiescence gate as cutover (the MSDO M-A residual):
+         an emit that probed 'do' and lands after the flip gets
+         409 -> ebEmitBatch [] — the KV-put-throw surface. Because
+         the mode stays 'do' until that final step, the exposure
+         is only the flip itself, exactly as at cutover. */
+      /* D4 (L-1): pre-create the rollback state in the handler
+         when meta.rb is absent (same shape as the reexport op),
+         so the catch-persist below covers run-1 faults too. */
+      if (!meta.rb) meta.rb = { order: (await this._days()).sort().reverse(), verified: {}, written: {}, attempts: {}, vfy: {}, vprog: {}, curDay: null, curIdx: 0, putsTotal: 0 };
+      const step = await this._exportStep(meta.rb, EBDO_RB_PUT_BUDGET).catch(function (e) { return { thrown: e }; });
+      if (step.thrown) {
+        /* D3 fix round (Low): persist the in-place progress on
+           meta.rb before answering — a step fault must never
+           discard a run's spent puts. */
+        if (meta.rb) { try { await st.put('meta', meta); } catch (e2) {} }
+        await this._audit({ at: new Date().toISOString(), action: 'rollback', result: 'error_step_fault', callerKind: payload.callerKind || null });
+        return { status: 503, body: { ok: false, error: 'store_unavailable' }, internal: { prevMode: 'do' } };
+      }
+      if (step.error) { await this._audit({ at: new Date().toISOString(), action: 'rollback', result: 'refused_' + step.error, callerKind: payload.callerKind || null }); return { status: 409, body: { ok: false, error: step.error }, internal: { prevMode: 'do' } }; }
+      if (!step.done) {
+        meta.rb = step.state;
+        await st.put('meta', meta);
+        /* D4 (L-2): progress entries go to the separate capped
+           auditProgress list, NOT the shared auditLog. */
+        await this._auditProgress({ at: new Date().toISOString(), action: 'rollback_progress', result: 'progress', daysVerified: step.daysVerified, daysTotal: step.daysTotal, putsTotal: step.putsTotal, callerKind: payload.callerKind || null });
+        return { status: 200, body: { ok: true, mode: 'do', done: false, progress: { daysVerified: step.daysVerified, daysTotal: step.daysTotal, putsThisRun: step.stepPuts, putsTotal: step.putsTotal, opsUsed: step.opsUsed, verifyDeferred: step.verifyDeferred, verifyInProgress: step.verifyInProgress, metaHealed: step.metaHealed } }, internal: { prevMode: 'do', mode: 'do' } };
+      }
+      meta.mode = 'kv';
+      delete meta.rb;
+      await st.put('meta', meta);
+      await this._audit({ at: new Date().toISOString(), action: 'rollback', result: 'ok', prevMode: 'do', days: step.daysTotal, written: step.putsTotal, callerKind: payload.callerKind || null });
+      return { status: 200, body: { ok: true, mode: 'kv', done: true, days: step.daysTotal, written: step.putsTotal, opsUsed: step.opsUsed, verifyInProgress: step.verifyInProgress, metaHealed: step.metaHealed }, internal: { prevMode: 'do', mode: 'kv' } };
+    }
+    if (op === 'status') {
+      const meta = await this._meta();
+      const days = await this._days();
+      const dayInfo = [];
+      let total = 0;
+      for (const d of days) { const dm = await this._dayMeta(d); const c = dm ? (dm.count || 0) : 0; total += c; dayInfo.push({ day: d, count: c, inKv: !!(dm && dm.inKv), pruned: !!(dm && dm.pruned), pendingKv: (dm && Array.isArray(dm.pendingKvIds)) ? dm.pendingKvIds.length : 0 }); }
+      return { status: 200, body: { ok: true, mode: meta.mode === 'do' ? 'do' : 'kv', source: meta.source || 'none', rev: meta.rev || 0, days: dayInfo, totalEvents: total }, internal: { mode: meta.mode === 'do' ? 'do' : 'kv', source: meta.source || 'none' } };
+    }
+    return { status: 400, body: { ok: false, error: 'validation', details: ['unknown op'] } };
+  }
+}
+/* Worker-side DO plumbing (mirrors msDoCall): there is NO routing
+   flag in KV — the DO's stored mode is the only authority. The
+   cfg:ebledger key the migrate route writes after a flip is
+   INFORMATIONAL ONLY and is never read for routing. */
+async function ebDoCall(env, payload, timeoutMs) {
+  if (!env || !env.EB_LEDGER_DO || typeof env.EB_LEDGER_DO.get !== 'function') throw new Error('do_unavailable');
+  const stub = env.EB_LEDGER_DO.get(env.EB_LEDGER_DO.idFromName(EBDO_DO_NAME));
+  const limit = (typeof timeoutMs === 'number' && timeoutMs > 0) ? timeoutMs : EBDO_CALL_TIMEOUT_MS;
+  const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const call = (async function () {
+    const resp = await stub.fetch('https://eb-ledger-do/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctl ? ctl.signal : undefined });
+    return await resp.json();
+  })();
+  let out = null;
+  try { out = await ebDoTimeout(call, limit); }
+  catch (e) { if (ctl) { try { ctl.abort(); } catch (e2) {} } throw e; }
+  if (!out || typeof out.status !== 'number' || !out.body) throw new Error('do_bad_response');
+  return out;
+}
+/* Mode probe. Binding ABSENT -> false (pack not provisioned here;
+   the verbatim KV path runs). Binding present -> the DO's stored
+   mode decides; a DO failure THROWS and each caller applies its
+   surface's fail posture (never a silent KV fallback in an unknown
+   mode — that would fork the ledger). D3 fix round (H-1): only a
+   200 route answer may decide the mode. The DO's fetch turns an
+   op timeout into a NORMAL {status:503} response with no
+   `internal` (the 30 s timer starts at queue entry, so a probe
+   queued behind a long import/cutover/rollback step can time out
+   while the DO is healthy); ebDoCall returns such a response
+   rather than throwing, and the D2 probe read its missing
+   internal.mode as 'kv' — in 'do' mode that forked emits into
+   KV, emptied the readers, disengaged the ebFoldDay guard, and
+   wedged the rollback digest compare. A non-200 route answer
+   now throws, exactly like a transport failure. */
+async function ebLedgerUseDo(env) {
+  if (!env || !env.EB_LEDGER_DO || typeof env.EB_LEDGER_DO.get !== 'function') return false;
+  const r = await ebDoCall(env, { op: 'route' });
+  if (!r || r.status !== 200) throw new Error('eb_do_route_failed');
+  return !!(r.internal && r.internal.mode === 'do');
+}
+/* Single-record read for the board's rollup-incident fetch — the
+   one direct eb:e: reader outside ebReadDayEvents. Same fail-soft
+   posture as the base line it replaces (any failure -> null). */
+async function ebLedgerGetRecord(env, day, seq) {
+  let useDo = false;
+  try { useDo = await ebLedgerUseDo(env); } catch (e) { return null; }
+  if (useDo) {
+    try { const r = await ebDoCall(env, { op: 'getRecords', ids: [day + ':' + seq] }); const recs = r && r.body && r.body.records; return (recs && recs[day + ':' + seq]) || null; } catch (e) { return null; }
+  }
+  return env.LEADS.get('eb:e:' + day + ':' + seq, { type: 'json' }).catch(function () { return null; });
+}
+/* Mode-aware record count for the EB-8 integrity sweep's
+   ledger-consistency check: in 'do' mode the KV eb:e: prefix is
+   empty BY DESIGN, so the count comes from the DO (day meta). In
+   'kv' mode this is the base expression verbatim. */
+async function ebLedgerDayCount(env, day, dayDigits) {
+  if (await ebLedgerUseDo(env)) { const r = await ebDoCall(env, { op: 'countDay', day: day }); return (r && r.body && typeof r.body.count === 'number') ? r.body.count : 0; }
+  return (await listAllKeys(env, 'eb:e:' + dayDigits + ':', 5000)).length;
+}
+/* The day's KV pairs in reconciled order with RAW record bodies —
+   the migrate route's import/verify source. Uses the reconciled id
+   set (index + deltas + record scan), so it captures exactly what
+   every reader sees. */
+async function ebKvDayPairs(env, day) {
+  const ids = await ebReconciledDayIds(env, day);
+  /* Record bodies are fetched in Promise.all chunks of 50
+     (PACK-D fix round, finding 5 — the import/verify routes make
+     thousands of KV gets per invocation; the sequential loop was
+     the slow shape). Output is behaviour-identical: same pairs,
+     same order. */
+  const pairs = [];
+  for (let ci = 0; ci < ids.length; ci += 50) {
+    const chunk = ids.slice(ci, ci + 50);
+    const bodies = await Promise.all(chunk.map(function (id) { const seq = String(id).split(':')[1]; return seq ? env.LEADS.get('eb:e:' + day + ':' + seq) : Promise.resolve(null); }));
+    for (let bi = 0; bi < chunk.length; bi++) {
+      const seq = String(chunk[bi]).split(':')[1];
+      if (!seq) continue;
+      const body = bodies[bi];
+      if (typeof body === 'string') pairs.push({ id: String(chunk[bi]), seq: seq, body: body });
+    }
+  }
+  return pairs;
+}
+// EBDO-END
+
 
 async function handleRequest(request, env, ctx) {
     const origin = request.headers.get('Origin');
@@ -29229,6 +30360,180 @@ async function handleRequest(request, env, ctx) {
         return json({ ok: true, action: actMS, store: storeMS, equal: eqMS, rev: kvMS.rev || 0, months: kvMS.months.length, doRev: getMS.body.rev, doMonths: getMS.body.months, source: (getMS.internal && getMS.internal.source) || null, mirrorOk: getMS.internal ? !!getMS.internal.mirrorOk : null, mirrorRev: getMS.internal ? getMS.internal.mirrorRev : null, mirrorFailCount: getMS.internal ? (getMS.internal.mirrorFailCount || 0) : null, mirrorDirtySince: getMS.internal ? (getMS.internal.mirrorDirtySince || null) : null, routeOpen: !!(migCfgMS && migCfgMS.open === true), dedicatedSecret: dedicatedMS }, 200, origin);
       }
       return json({ ok: false, error: 'validation', details: ['action must be status|import|verify|cutover|rollback|republish'] }, 400, origin);
+    }
+    /* Pack KV-WRITE-DISCIPLINE PACK-D (2026-12-08): migration +
+       cutover control for the EB ledger Durable Object. The DO owns
+       the routing mode; this route only ASKS the DO (status /
+       import / verify / cutover / rollback / reexport) — cutover
+       and rollback flip the DO's stored mode inside its serial
+       queue, and the cfg:ebledger KV key written afterwards is an
+       INFORMATIONAL reflection for operators only; it never routes
+       traffic. Admission mirrors the MARKET-STATS-DO route (M9/M-C):
+       the dedicated secret in cfg:ebledger-migrate {secret} when
+       that key carries one, falling back to cfg:internal only when
+       the dedicated key is absent; if cfg:ebledger-migrate is
+       ABSENT, every action except status answers 410 route_closed;
+       when the key exists, mutating actions require open === true.
+       The key CANNOT be created through /api/admin/config
+       (CFG_KEYS does not list 'ebledger-migrate') — the operator
+       sets it by direct KV put. Scope: scopeAllows admits this path
+       only on the site deployment (it is not an academy path), so
+       the academy deployment's DO instance stays dormant. */
+    if (path === '/api/internal/eb-ledger/migrate' && request.method === 'POST') {
+      let bdEB = null;
+      try { bdEB = await request.json(); } catch (e) {}
+      const actEB = bdEB && typeof bdEB.action === 'string' ? bdEB.action : '';
+      const migCfgEB = await env.LEADS.get('cfg:ebledger-migrate', { type: 'json' }).catch(() => null);
+      const dedicatedEB = !!(migCfgEB && migCfgEB.secret);
+      /* PACK-D fix round (secret fallback): the cfg:internal
+         fallback triggers ONLY when the dedicated key is ABSENT
+         (migCfgEB == null). If the key is present but carries no
+         secret field, secCfgEB = migCfgEB and the request takes
+         the not_configured 503 path below — the general internal
+         secret must never open these mutating actions under a
+         present-but-secretless dedicated key. */
+      let secCfgEB = null;
+      if (migCfgEB) secCfgEB = migCfgEB; else secCfgEB = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
+      if (!secCfgEB || !secCfgEB.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
+      const isecEB = request.headers.get('X-Internal-Secret') || '';
+      if (!isecEB || !timingSafeEqual(isecEB, String(secCfgEB.secret))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+      if ((!migCfgEB || migCfgEB.open !== true) && actEB !== 'status') return json({ ok: false, error: 'route_closed' }, 410, origin);
+      const reflectEB = async function (store) { try { await env.LEADS.put('cfg:ebledger', JSON.stringify({ store: store, at: new Date().toISOString(), via: 'migrate-route', informational: true })); } catch (e) {} };
+      /* KV day enumeration — the nightly fold's own union (index
+         days + record-scan days), so import/verify cover exactly
+         the days the fold can see. */
+      const kvDaysEB = async function () {
+        const set = {};
+        try { const ks = await listAllKeys(env, 'eb:idx:', 500); for (const k of ks) { const d = String((k && k.name) || k).slice('eb:idx:'.length); if (/^\d{8}$/.test(d)) set[d] = 1; } } catch (e) {}
+        try { const ks2 = await listAllKeys(env, 'eb:e:', 20000); for (const k of ks2) { const m = /^eb:e:(\d{8}):/.exec(String((k && k.name) || k)); if (m) set[m[1]] = 1; } } catch (e) {}
+        return Object.keys(set).sort();
+      };
+      if (actEB === 'status') {
+        let stEB = null, storeEB = 'unknown';
+        try { stEB = await ebDoCall(env, { op: 'status' }); if (stEB && stEB.body && stEB.body.mode) storeEB = stEB.body.mode; } catch (e) { stEB = null; }
+        if (!stEB) return json({ ok: true, action: 'status', store: 'unknown', dedicatedSecret: dedicatedEB, routeOpen: !!(migCfgEB && migCfgEB.open === true) }, 200, origin);
+        if (stEB.status !== 200) return json(stEB.body, stEB.status, origin);
+        return json({ ok: true, action: 'status', store: storeEB, source: stEB.body.source, rev: stEB.body.rev, days: stEB.body.days, totalEvents: stEB.body.totalEvents, dedicatedSecret: dedicatedEB, routeOpen: !!(migCfgEB && migCfgEB.open === true) }, 200, origin);
+      }
+      if (actEB === 'import') {
+        /* Optional per-day scoping (PACK-D fix round, finding 5):
+           a valid bdEB.day processes ONLY that day — this pre-empts
+           the per-invocation subrequest limit at 14 days x
+           realistic volume. Response shape unchanged. */
+        const daysEB = (bdEB && typeof bdEB.day === 'string' && /^\d{8}$/.test(bdEB.day)) ? [bdEB.day] : await kvDaysEB();
+        const importedEB = [];
+        for (const d of daysEB) {
+          const pairsEB = await ebKvDayPairs(env, d);
+          let impEB = null;
+          try { impEB = await ebDoCall(env, { op: 'importDay', day: d, records: pairsEB.map(function (p) { return { seq: p.seq, body: p.body }; }), allowRegress: !!(bdEB && bdEB.allowRegress === true), callerKind: 'migrate' }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+          if (impEB.status !== 200) return json(impEB.body, impEB.status, origin);
+          importedEB.push({ day: d, count: impEB.body.count });
+        }
+        return json({ ok: true, action: 'import', days: importedEB }, 200, origin);
+      }
+      if (actEB === 'verify') {
+        /* D4 (L-3): status-strict, the H-1 shape — a 503 route
+           response (the DO op-timeout shape) must answer 503
+           store_unavailable, never read as mode null (which
+           disengaged the verify_in_do_mode guard in D3). Only a
+           200 route answer may decide the mode. */
+        let rtEB = null;
+        try { rtEB = await ebDoCall(env, { op: 'route' }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+        if (!rtEB || rtEB.status !== 200) return json({ ok: false, error: 'store_unavailable' }, 503, origin);
+        const modeEB = rtEB.internal ? rtEB.internal.mode : null;
+        if (modeEB === 'do') return json({ ok: false, error: 'verify_in_do_mode' }, 409, origin);
+        /* Optional per-day scoping, as in import (finding 5). */
+        const daysEB = (bdEB && typeof bdEB.day === 'string' && /^\d{8}$/.test(bdEB.day)) ? [bdEB.day] : await kvDaysEB();
+        const rowsEB = [];
+        let allEqEB = true;
+        for (const d of daysEB) {
+          const pairsEB = await ebKvDayPairs(env, d);
+          const kvDigEB = await ebDayDigest(pairsEB);
+          let vdEB = null;
+          try { vdEB = await ebDoCall(env, { op: 'verifyDay', day: d }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+          const eqEB = !!(vdEB && vdEB.body && vdEB.body.digest === kvDigEB && vdEB.body.count === pairsEB.length);
+          if (!eqEB) allEqEB = false;
+          rowsEB.push({ day: d, kvCount: pairsEB.length, doCount: vdEB && vdEB.body ? vdEB.body.count : null, equal: eqEB });
+        }
+        let stEB2 = null;
+        try { stEB2 = await ebDoCall(env, { op: 'status' }); } catch (e) {}
+        const doDaysEB = (stEB2 && stEB2.body && Array.isArray(stEB2.body.days)) ? stEB2.body.days.map(function (x) { return x.day; }) : [];
+        /* The do-only-day sweep runs only on an UNSCOPED verify —
+           a day-scoped verify processes only that day by design. */
+        if (!(bdEB && typeof bdEB.day === 'string' && /^\d{8}$/.test(bdEB.day))) for (const dd of doDaysEB) if (daysEB.indexOf(dd) === -1) { allEqEB = false; rowsEB.push({ day: dd, kvCount: 0, doCount: null, equal: false, note: 'do_only_day' }); }
+        return json({ ok: true, action: 'verify', equal: allEqEB, days: rowsEB }, 200, origin);
+      }
+      if (actEB === 'cutover') {
+        /* The flip runs under the ebledger guard lock (best-effort,
+           not atomic — MSDO M-A honesty) and the DO re-reads KV
+           itself at flip time; the binding control is the deploy
+           plan's >=60 s writer-quiescence gate. */
+        const cutLockEB = await wsafGuardAcquire(env, 'ebledger', 30);
+        if (!cutLockEB) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+          let cutEB = null, cutThrewEB = false;
+          try { cutEB = await ebDoCall(env, { op: 'cutover', callerKind: 'migrate' }); } catch (e) { cutThrewEB = true; }
+          if (cutThrewEB || !cutEB || cutEB.status === 503) {
+            /* PACK-D fix round (finding 5): the flip may have
+               completed inside the DO's queue after the
+               caller-visible timeout — the DO's status is
+               authoritative. Reconcile before answering: if the
+               mode already reads 'do', the flip landed and only
+               the reflection was skipped. A status of 'do' after
+               a 503 here is NOT this shape for rollback (below). */
+            let stCutEB = null;
+            try { stCutEB = await ebDoCall(env, { op: 'status' }); } catch (e) { stCutEB = null; }
+            const modeCutEB = (stCutEB && stCutEB.body && stCutEB.body.mode) ? stCutEB.body.mode : 'unknown';
+            if (modeCutEB === 'do') { await reflectEB('do'); return json({ ok: true, action: 'cutover', store: 'do', reconciled: true, note: 'cutover call threw or returned 503, but the flip was confirmed via status' }, 200, origin); }
+            return json({ ok: false, error: 'store_unavailable', note: 'status is authoritative', store: modeCutEB }, 503, origin);
+          }
+          if (cutEB.status !== 200) return json(cutEB.body, cutEB.status, origin);
+          await reflectEB('do');
+          return json({ ok: true, action: 'cutover', store: 'do', prevMode: cutEB.internal.prevMode, days: cutEB.body.days }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'ebledger', cutLockEB); }
+      }
+      if (actEB === 'reexport') {
+        let reEB = null;
+        try { reEB = await ebDoCall(env, { op: 'reexport', callerKind: 'migrate' }); } catch (e) { return json({ ok: false, error: 'store_unavailable' }, 503, origin); }
+        if (reEB.status !== 200) return json(reEB.body, reEB.status, origin);
+        /* Budgeted step (fix round): pass verified/partial through —
+           partial:true means the operator re-invokes to continue.
+           D3: stepOps + verifyDeferred ride along (the step's total
+           KV-op spend and any days whose verify deferred on the
+           op budget or a read fault). */
+        return json({ ok: true, action: 'reexport', verified: reEB.body.verified === true, partial: !!reEB.body.partial, days: reEB.body.days, written: reEB.body.written, stepPuts: reEB.body.stepPuts, stepOps: reEB.body.stepOps, verifyDeferred: reEB.body.verifyDeferred, verifyInProgress: reEB.body.verifyInProgress, metaHealed: reEB.body.metaHealed }, 200, origin);
+      }
+      if (actEB === 'rollback') {
+        const rbLockEB = await wsafGuardAcquire(env, 'ebledger', 30);
+        if (!rbLockEB) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+          let rbEB = null, rbThrewEB = false;
+          try { rbEB = await ebDoCall(env, { op: 'rollback', callerKind: 'migrate' }); } catch (e) { rbThrewEB = true; }
+          if (rbThrewEB || !rbEB || rbEB.status === 503) {
+            /* PACK-D fix round (finding 5): status is authoritative
+               after a 503/timeout. If the mode already reads 'kv',
+               the completing step landed inside the queue and only
+               the reflection was skipped. A status of 'do' means
+               the step did NOT complete — the rollback is
+               resumable, so the operator simply re-invokes. */
+            let stRbEB = null;
+            try { stRbEB = await ebDoCall(env, { op: 'status' }); } catch (e) { stRbEB = null; }
+            const modeRbEB = (stRbEB && stRbEB.body && stRbEB.body.mode) ? stRbEB.body.mode : 'unknown';
+            if (modeRbEB === 'kv') { await reflectEB('kv'); return json({ ok: true, action: 'rollback', store: 'kv', reconciled: true, note: 'rollback call threw or returned 503, but the flip was confirmed via status' }, 200, origin); }
+            return json({ ok: false, error: 'store_unavailable', note: 'status is authoritative', store: modeRbEB }, 503, origin);
+          }
+          if (rbEB.status !== 200) return json(rbEB.body, rbEB.status, origin);
+          if (rbEB.body && rbEB.body.done === false) {
+            /* Budgeted step, not yet complete (fix round, finding
+               2): the mode is still 'do', so NO reflection — the
+               operator re-invokes to continue the rollback. */
+            return json({ ok: true, action: 'rollback', done: false, store: 'do', progress: rbEB.body.progress }, 200, origin);
+          }
+          await reflectEB('kv');
+          return json({ ok: true, action: 'rollback', store: 'kv', prevMode: rbEB.internal.prevMode, days: rbEB.body.days, written: rbEB.body.written, metaHealed: rbEB.body.metaHealed, verifyInProgress: rbEB.body.verifyInProgress }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'ebledger', rbLockEB); }
+      }
+      return json({ ok: false, error: 'validation', details: ['action must be status|import|verify|cutover|rollback|reexport'] }, 400, origin);
     }
     if (path === '/api/internal/session-check' && request.method === 'POST') {
       const icfgS = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);

@@ -99,3 +99,20 @@ class_name = "MarketStatsDO"
 [[migrations]]
 tag = "v1-market-stats-do"
 new_sqlite_classes = ["MarketStatsDO"]
+
+# Pack KV-WRITE-DISCIPLINE PACK-D (2026-12-08): the EB ledger
+# Durable Object (class EbLedgerDO in worker.js), bound for artefact
+# parity with the site deployment. The academy deployment's instance
+# stays DORMANT: scopeAllows admits no EB route and no
+# /api/internal/eb-ledger/* path on this scope (they 404 at the
+# scope gate), scheduled() no-ops under SCOPE=academy, and the EB-1
+# block never runs here — the binding exists so the shared
+# worker.js artefact's class is provisioned identically on both
+# deployments, exactly the MARKET-STATS-DO posture.
+[[durable_objects.bindings]]
+name = "EB_LEDGER_DO"
+class_name = "EbLedgerDO"
+
+[[migrations]]
+tag = "v1-eb-ledger-do"
+new_sqlite_classes = ["EbLedgerDO"]
