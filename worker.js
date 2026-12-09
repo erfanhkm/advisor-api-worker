@@ -3354,194 +3354,84 @@ function ebDayKey(d) { return d.toISOString().slice(0, 10).replace(/-/g, ''); }
 /* Core writer: writes every record, then ONE read-modify-write of the
    day index. ebEmit is the single-event path; ebCollector batches
    several events from one request into the same single index RMW. */
+/* Pack KV-WRITE-DISCIPLINE PACK-A (census #1): DELTA-KEY EMIT.
+   The per-batch whole-array RMW of 'eb:idx:<day>' is GONE. Event
+   records are written exactly as before (same keys' shape, same
+   record bytes); their ids are buffered per isolate and flushed as
+   ONE delta key 'eb:d:<day>:<isolate>:<seq>' per 25 ids (the
+   stat:d:/perf:d: delta pattern already used in this file; the
+   batch threshold was raised 10 -> 25 in v2 — unflushed ids stay
+   reader-visible through the record scan, proven in the v2 harness
+   legs), plus a flush at the nightly fold. ebReconciledDayIds merges index +
+   deltas + the record-key scan, so every reader output is unchanged;
+   the record scan (which predates this pack) covers ids whose delta
+   has not flushed yet, so no reader can miss an event. The old
+   write-verify-repair loop existed only to defend the shared index
+   document; with no shared document there is nothing to repair.
+   Seq segments now come from a per-isolate counter: record keys stay
+   collision-proof via the randHex(4) suffix (R4-W1), and readers
+   derive keys from ids exactly as before. Counted-env discipline is
+   unchanged (emits skip whole under a budget env). */
+let ebIsoId = null; // lazy (crypto.randomUUID at module scope is disallowed — see statIso)
+let ebIsoSeq = 0;
+let ebDeltaSeq = 0;
+let ebIdxBuf = { day: '', ids: [] };
+function ebIso() { if (!ebIsoId) ebIsoId = crypto.randomUUID(); return ebIsoId; }
+async function ebFlushIdxBuf(env) {
+  if (!ebIdxBuf.ids.length) return;
+  /* PACK-A v2 (M3): a flush is a WRITE — never charge it to a counted
+     runner's budget. Under a counted env the flush defers to the next
+     raw-env flush point; the ids stay reader-visible via the record
+     scan in the meantime. */
+  if (env && typeof env.__kvLeft === 'function') return;
+  const day = ebIdxBuf.day;
+  const ids = ebIdxBuf.ids;
+  /* The array is swapped out BEFORE the put so concurrent emitters
+     keep collecting into a fresh array during the await. */
+  ebIdxBuf = { day: day, ids: [] };
+  const dkey = 'eb:d:' + day + ':' + ebIso() + ':' + String(ebDeltaSeq++).padStart(6, '0');
+  try { await env.LEADS.put(dkey, JSON.stringify(ids), { expirationTtl: 16 * 86400 }); }
+  catch (e) {
+    /* PACK-A v2 (L4): on failure the ids are restored to the buffer
+       (front, preserving order) when the buffer still belongs to
+       this day, so a later flush retries them; if the day already
+       rolled, one direct retry is attempted. The event records are
+       already durable either way and the reconciled reader's scan
+       leg covers these ids regardless. */
+    if (ebIdxBuf.day === day) ebIdxBuf.ids = ids.concat(ebIdxBuf.ids);
+    else { try { await env.LEADS.put(dkey, JSON.stringify(ids), { expirationTtl: 16 * 86400 }); } catch (e2) {} }
+  }
+}
 async function ebEmitBatch(env, events, opts) {
   try {
     if (!env || !env.LEADS || !Array.isArray(events) || !events.length) return [];
-    /* Pack E (R-03 N2) discipline: automation/brain runners execute
-       under a countKvEnv budget (a counted env carries __kvLeft) that
-       is sized for THEIR OWN ops — an observer must never spend it.
-       Under a counted env the emit is skipped whole: e.g. a viewing-
-       reminder run holds a 14-op budget, and a 3-op ledger write per
-       queued mail would starve the next viewing's checks (this exact
-       starvation failed the PackC DST pin during EB-1's first suite
-       run). Emits from raw-env flows (intake routes, queueMail outside
-       the runners, the watchdog, the heartbeat) are unaffected. */
+    /* Pack E (R-03 N2) discipline, unchanged: under a counted env
+       (env.__kvLeft) the emit is skipped whole — an observer must
+       never spend a runner's budget. */
     if (typeof env.__kvLeft === 'function') return [];
     opts = opts || {};
     const now = opts.now ? new Date(opts.now) : new Date();
     const day = ebDayKey(now);
-    const idxKey = 'eb:idx:' + day;
-    /* Pack R6-N1 (R5-N1): track success of the INITIAL index read.
-       A thrown read proves nothing about the index — treating it as
-       an empty index (the old fail-open shape) made the initial put
-       below overwrite the whole day index with only this batch's
-       ids, and the R5-W1 verify loop could never restore the lost
-       pre-existing ids (it only repairs THIS batch's missing ids,
-       and it breaks as soon as they are present). A SUCCESSFUL
-       null/non-array read keeps the original semantics (genuinely
-       empty index). On a failed initial read the records are still
-       written (their keys are collision-proof since R4-W1: seq +
-       randHex(4) suffix) but the initial index put is SKIPPED; the
-       verify loop below then indexes this batch from a successful
-       read, or — if every verify read also fails — no index put
-       happens at all and the stored index stays byte-identical. */
-    let ids = null, initOk = true;
-    try { ids = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) { initOk = false; }
-    if (!Array.isArray(ids)) ids = [];
+    if (ebIdxBuf.day !== day) {
+      const prevDay = ebIdxBuf.day;
+      if (ebIdxBuf.ids.length) await ebFlushIdxBuf(env);
+      /* PACK-A v2 (L1): reset ONLY if the buffer still holds the
+         pre-flush day. A concurrent emitter may already have rolled
+         the buffer to that day and buffered ids there during our
+         awaited flush; an unconditional reset would drop those ids
+         from the buffer (their records survive and the scan leg
+         covers them, but the delta is the cheap path). */
+      if (ebIdxBuf.day === prevDay) ebIdxBuf = { day: day, ids: [] };
+    }
     const out = [];
     for (const ev of events) {
-      const seq = ids.length;
-      /* Pack R4-W1 (U-2): the record key carries a per-event random
-         suffix (randHex(4)) after the seq, so two concurrent emitters
-         that read the same index length can NEVER write the same
-         eb:e: record key — the old seq-only key let the second put
-         silently overwrite the first event's record (live-proven:
-         8 parallel emits, index grew by 2, 6 events lost). The id
-         shape is unchanged in kind (day + ':' + one suffix segment):
-         every reader derives the record key as
-         'eb:e:' + day + ':' + id.split(':')[1] (ebReadDayEvents,
-         the nightly prune, the systems-board incident fetch), and
-         the suffixed segment passes through that derivation intact,
-         so all readers keep working on new and old ids alike. */
-      const seqStr = String(seq).padStart(6, '0') + '-' + randHex(4);
+      const seqStr = String(ebIsoSeq++).padStart(6, '0') + '-' + randHex(4);
       const rec = { id: day + ':' + seqStr, ts: now.toISOString(), type: String((ev && ev.type) || 'unknown'), source: String(opts.source || (ev && ev.source) || 'worker'), data: (ev && ev.payload) || {} };
       await env.LEADS.put('eb:e:' + day + ':' + seqStr, JSON.stringify(rec));
-      ids.push(rec.id);
+      ebIdxBuf.ids.push(rec.id);
       out.push(rec);
     }
-    if (initOk) await env.LEADS.put(idxKey, JSON.stringify(ids));
-    /* R6-N1: on a failed initial read there is deliberately NO
-       initial index put — `ids` is only this batch, and putting it
-       would truncate the day index. The verify loop is the writer. */
-    /* Pack R4-W1 (U-2): bounded write-verify-retry of the INDEX
-       (max 5 attempts — a wider bound than W1b's 3, because this is
-       the file's highest-frequency RMW and the battery leg is 8
-       truly-parallel emitters; the repair is index-only and cheap,
-       the records themselves are already collision-proof): the index put above
-       is a whole-list RMW, so a concurrent emitter's put can still
-       clobber ours (and ours theirs) even though the records are
-       now collision-proof. After a propagation pause, re-read the
-       index: if any of THIS batch's ids are missing, a twin's index
-       put overwrote ours — re-read fresh, append the missing ids
-       (merged by id, in this batch's order, never duplicating an id
-       already present) and put again. Exhaustion returns `out` as
-       before (ebEmit is fail-open by contract): the event records
-       themselves survive under their unique keys, so a residual
-       index loss leaves orphans the ledger-consistency check can
-       see, never silently overwritten events. */
-    for (let ebAttempt = 0; ebAttempt < 5; ebAttempt++) {
-      await wsafRmwPause(400);
-      /* Pack R5-W1 (N-4): track read success per attempt. A FAILED
-         (thrown) read proves nothing about the index — it must never
-         be treated as an empty index for a WRITE decision, or the
-         repair put below would truncate the whole day index to only
-         this batch's ids. A SUCCESSFUL null/non-array read keeps the
-         original semantics (genuinely empty index). On any failed
-         read, skip THIS attempt's repair put (records already
-         written stay); the loop may still retry reads next attempt. */
-      let vIds = null, vOk = true;
-      try { vIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) { vOk = false; }
-      if (!vOk) continue;
-      if (!Array.isArray(vIds)) vIds = [];
-      const missing = out.filter(function (r) { return vIds.indexOf(r.id) < 0; });
-      /* Pack R7-N2 (R6-N2): pre-existing-membership repair from the
-         RECORD KEYSPACE. R6-N1 cannot heal a SUCCESSFUL-but-stale
-         initial read (QC-C: 3 of 10 ids visible): the truncating
-         initial put leaves this batch present in the index, so the
-         batch-only check above breaks with the 7 unseen pre-existing
-         ids already lost from the index (their records survive).
-         No index read can distinguish a stale array from a true
-         one — but the day's RECORDS are independently enumerable:
-         every record lives under 'eb:e:' + day + ':<seq6>-<randHex>'
-         (R4-W1 collision-proof keys; pre-R4 seq-only keys match the
-         same prefix and suffix shape), and KV list by that prefix
-         is an independent read path from the index get. Enumerate
-         it (paginated, capped at 5000 keys like the ledger-
-         consistency check) and treat any enumerated id missing from
-         the index as repair work, exactly like a missing batch id.
-         The repair is UNION-ONLY: it appends enumerated/batch ids
-         to a fresh index read and never removes an id, so a stale
-         or partial LIST can at worst fail to repair — it can never
-         truncate. Every eb:e: record is index-intended by
-         construction (this function is the only writer of the
-         prefix and always indexes what it writes), so union with
-         the enumeration cannot resurrect an intentionally removed
-         id — no code path ever removes an id from a day index.
-         If list is unavailable or throws, enumIds stays null and
-         this attempt behaves exactly as R6-N1 (batch-only check).
-         Cost: one list (one page at normal day volumes) per emit
-         on the verify path only; the counted-env guard above has
-         already excluded budget-held runners. Residual: if the
-         index gets AND the list stay stale for all 5 attempts the
-         in-call repair cannot see the lost ids — but the loss is
-         no longer permanent: the NEXT emit whose enumeration is
-         fresh re-indexes every orphaned record it enumerates,
-         including earlier batches' records. */
-      let enumIds = null;
-      if (typeof env.LEADS.list === 'function') {
-        try {
-          const pfx = 'eb:e:' + day + ':';
-          const seen = {}; const listIds = [];
-          let cursor = undefined;
-          do {
-            const page = await env.LEADS.list({ prefix: pfx, limit: 1000, cursor: cursor });
-            if (!page || !Array.isArray(page.keys)) { listIds.length = 0; enumIds = null; break; }
-            enumIds = listIds;
-            for (const k of page.keys) {
-              const name = String((k && k.name) || k);
-              if (name.indexOf(pfx) !== 0) continue;
-              const seg = name.slice(pfx.length);
-              if (!/^[0-9]{6}(-[0-9a-f]+)?$/.test(seg)) continue;
-              const eid = day + ':' + seg;
-              if (!seen[eid]) { seen[eid] = true; listIds.push(eid); }
-              if (listIds.length >= 5000) break;
-            }
-            cursor = (!page.list_complete && page.cursor && listIds.length < 5000) ? page.cursor : undefined;
-          } while (cursor);
-          if (enumIds) enumIds.sort();
-        } catch (e) { enumIds = null; }
-      }
-      const enumMissing = enumIds ? enumIds.filter(function (id) { return vIds.indexOf(id) < 0 && !missing.some(function (r) { return r.id === id; }); }) : [];
-      if (!missing.length && !enumMissing.length) break;
-      if (ebAttempt === 4) break;
-      await wsafRmwPause(wsafRmwJitter());
-      let fIds = null, fOk = true;
-      try { fIds = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) { fOk = false; }
-      if (!fOk) continue;
-      if (!Array.isArray(fIds)) fIds = vIds;
-      for (const id of enumMissing) if (fIds.indexOf(id) < 0) fIds.push(id);
-      for (const r of missing) if (fIds.indexOf(r.id) < 0) fIds.push(r.id);
-      await env.LEADS.put(idxKey, JSON.stringify(fIds));
-    }
-    /* Pack R8-U2FIX (U-2): ONE final verify after a longer pause
-       (1200 ms). The R4-W1 loop's ~400 ms pauses did not survive real
-       KV propagation under 8 truly-parallel emitters on staging
-       (settled index 5/8, 2026-12-03): a repair re-read can observe a
-       stale index and its union still misses concurrent ids. This
-       last check is best-effort ONLY and strictly bounded (one extra
-       pause + at most one extra index put, only when this batch's
-       ids are still missing) — the correctness guarantee is the
-       reader-side reconciliation in ebReconciledDayIds below, not
-       this loop. Return contract unchanged. */
-    {
-      let stillMissing = out.filter(function (r) { return true; });
-      try {
-        const chk = await env.LEADS.get(idxKey, { type: 'json' });
-        const chkIds = Array.isArray(chk) ? chk : [];
-        stillMissing = out.filter(function (r) { return chkIds.indexOf(r.id) < 0; });
-      } catch (e) { stillMissing = []; }
-      if (stillMissing.length) {
-        await wsafRmwPause(1200);
-        let fIds2 = null;
-        try { fIds2 = await env.LEADS.get(idxKey, { type: 'json' }); } catch (e) {}
-        if (!Array.isArray(fIds2)) fIds2 = [];
-        const miss2 = out.filter(function (r) { return fIds2.indexOf(r.id) < 0; });
-        if (miss2.length) {
-          for (const r2 of miss2) if (fIds2.indexOf(r2.id) < 0) fIds2.push(r2.id);
-          try { await env.LEADS.put(idxKey, JSON.stringify(fIds2)); } catch (e) {}
-        }
-      }
-    }
+    if (ebIdxBuf.ids.length >= 25) await ebFlushIdxBuf(env); /* PACK-A v2: delta batch 25 (was 10) — coverage proof in the v2 legs */
     return out;
   } catch (e) { return []; }
 }
@@ -3578,17 +3468,37 @@ function ebCollector(env, opts) {
    path (writes are the capped resource; reads are not). Cap 5000
    record keys per day (the ledger-consistency check's own cap);
    if a listing ever reports incomplete, the union still returns
-   everything it saw. Under a counted env (__kvLeft, the Pack E
-   budget discipline ebEmitBatch already obeys) the scan is
-   skipped and the reader falls back to the index alone, so an
-   observer can never spend a runner's budgeted list op. */
+   everything it saw. PACK-A v2 (M3; owner ruling 2026-12-08): the
+   merge now runs under counted envs too — a budgeted reader sees
+   delta-resident and scan-only ids exactly like a raw reader; each
+   leg fails soft (a spent budget drops that leg, never the read).
+   Emits still skip whole under counted envs (the Pack E write
+   discipline is unchanged); only reads were liberalised, and no
+   production caller reads the ledger under a counted env today
+   (caller census in BUILD-REPORT, v2 section). */
 async function ebReconciledDayIds(env, day) {
   let ids = null;
   try { ids = await env.LEADS.get('eb:idx:' + day, { type: 'json' }); } catch (e) {}
   if (!Array.isArray(ids)) ids = [];
   const seen = {}; const out = [];
   for (const id of ids) { const s = String(id); if (!seen[s]) { seen[s] = 1; out.push(s); } }
-  if (env && typeof env.__kvLeft === 'function') return out;
+  /* PACK-A: merge unfolded delta ids (eb:d:<day>:*), in delta-key
+     order then array order, between the index ids and the record
+     scan below. PACK-A v2 (M3): there is deliberately NO counted-env
+     early return here any more — see the header note above. */
+  try {
+    let dkeys = null;
+    if (typeof listAllKeysC === 'function') { const dr = await listAllKeysC(env, 'eb:d:' + day + ':', 5000); dkeys = (dr && Array.isArray(dr.keys)) ? dr.keys : null; }
+    if (!dkeys && typeof listAllKeys === 'function') dkeys = await listAllKeys(env, 'eb:d:' + day + ':', 5000);
+    if (Array.isArray(dkeys)) {
+      const names = dkeys.map(function (k) { return String((k && k.name) || k); }).filter(function (n) { return n.indexOf('eb:d:' + day + ':') === 0; }).sort();
+      for (const nm of names) {
+        let arr = null;
+        try { arr = await env.LEADS.get(nm, { type: 'json' }); } catch (e) {}
+        if (Array.isArray(arr)) for (const id of arr) { const s = String(id); if (!seen[s]) { seen[s] = 1; out.push(s); } }
+      }
+    }
+  } catch (e) {}
   let scanned = null;
   try {
     if (typeof listAllKeysC === 'function') { const r = await listAllKeysC(env, 'eb:e:' + day + ':', 5000); scanned = (r && Array.isArray(r.keys)) ? r.keys : null; }
@@ -3617,6 +3527,16 @@ async function ebReadDayEvents(env, day) {
     }));
     for (const r of batch) if (r) out.push(r);
   }
+  /* PACK-A v2 (M1): deterministic chronological order. The
+     reconciled id order groups ids by storage leg (index, then
+     per-isolate delta groups, then scan extras), which under
+     multi-isolate emit interleaving is not chronological, and no
+     reader may depend on it. Sorting the fetched records by
+     (ts, id) yields exactly the order the base produced in its
+     deterministic sequential case (same-batch records share a ts
+     and order by their seq-bearing id) and a stable order in the
+     cases where the base's own order was already race-dependent. */
+  out.sort(function (a, b) { const ta = String((a && a.ts) || ''), tb = String((b && b.ts) || ''); if (ta !== tb) return ta < tb ? -1 : 1; const ia = String((a && a.id) || ''), ib = String((b && b.id) || ''); return ia < ib ? -1 : (ia > ib ? 1 : 0); });
   return out;
 }
 function ebIsIncident(ev) {
@@ -3663,6 +3583,11 @@ async function ebFoldDay(env, day, opts) {
    the only writes are the record/index deletes themselves. */
 async function ebNightlyFold(env, opts) {
   try {
+    /* PACK-A: land any buffered ledger delta ids + buffered brain
+       accounting before folding/pruning, so the stored state the
+       fold computes from is complete. */
+    try { await ebFlushIdxBuf(env); } catch (e) {}
+    try { await ebBrainUseFlush(env); } catch (e) {}
     opts = opts || {};
     const now = opts.now ? new Date(opts.now) : new Date();
     const today = ebDayKey(now);
@@ -3712,7 +3637,17 @@ async function ebNightlyFold(env, opts) {
           if (!ekeys2 && typeof listAllKeys === 'function') ekeys2 = await listAllKeys(env, 'eb:e:' + d + ':', 5000);
           if (Array.isArray(ekeys2)) for (const k of ekeys2) { const nm = String((k && k.name) || k); if (!deletedKeys[nm]) extra++; }
         } catch (e) { extra = 1; }
-        if (!extra) { try { await env.LEADS.delete('eb:idx:' + d); } catch (e) {} }
+        if (!extra) {
+          /* PACK-A: retire the day's delta keys with its index —
+             their ids are all in the just-pruned reconciled set. */
+          try {
+            let dk = null;
+            if (typeof listAllKeysC === 'function') { const lr3 = await listAllKeysC(env, 'eb:d:' + d + ':', 5000); dk = (lr3 && Array.isArray(lr3.keys)) ? lr3.keys : null; }
+            if (!dk && typeof listAllKeys === 'function') dk = await listAllKeys(env, 'eb:d:' + d + ':', 5000);
+            if (Array.isArray(dk)) for (const k of dk) { try { await env.LEADS.delete(String((k && k.name) || k)); } catch (e) {} }
+          } catch (e) {}
+          try { await env.LEADS.delete('eb:idx:' + d); } catch (e) {}
+        }
       }
     }
   } catch (e) {}
@@ -5795,20 +5730,140 @@ const BRAIN_SVC_CONSUMERS = {
   'qc-first-pass': { label: 'M-6 QC first-pass (mechanical pack QC: spec coverage, defects, breadth risks, missing pins)', nightlyCap: 80 },
   'leg-probe': { label: 'BRAIN-POOL in-system leg probe (POST /api/admin/eb/probe-legs: per-leg live verification, no cfg export)', nightlyCap: 8 }
 };
+/* Pack KV-WRITE-DISCIPLINE PACK-A (census #1, brain-accounting leg):
+   eb:brainuse: coalescing — v2 DELTA buffering. v1 buffered the whole
+   doc per isolate; Claude's review (H1, CHANGES REQUIRED) proved a
+   stale-base flush could overwrite newer stored counts (lost updates
+   / count regression, bounded only by isolate lifetime) and that
+   caps at or below the flush threshold lost cross-isolate
+   enforcement. v2 buffers only the isolate's own DELTAS (count,
+   per-leg counts, failovers, token totals) over a stored snapshot
+   taken when the entry was created. A flush detaches the pending
+   deltas, re-reads the stored doc and ADDS them, so a flush can
+   never move a stored count backwards and two isolates' bumps
+   compose instead of overwriting. Flush points: every 10th bump;
+   whenever the consumer's remaining nightly cap falls to <= 10 (a
+   consumer whose cap is <= 10 — leg-probe 8, portal-digest 10 —
+   therefore lands EVERY bump in storage, exactly like the base's
+   per-call put); ebBrainConsumers (aggregate read); the nightly
+   fold; the end of every scheduled run. Deltas are restored to the
+   buffer when a flush's read or put fails (L4) — they are cleared
+   only by a successful put. Flushes never run under a counted env
+   (M3): a flush is a write a budget runner did not cause, so it
+   defers to the next raw-env flush point (ebBrainConsumerGet still
+   merges the pending deltas for any reader, counted or not).
+   EVERY reader of eb:brainuse: still funnels through
+   ebBrainConsumerGet (the cap check in brainServiceCall,
+   ebBrainConsumers, the leg-probe recency read — grep-verified in
+   v1 QC: the only direct get of the prefix was inside
+   ebBrainConsumerGet itself), and Get merges the FRESH stored doc
+   with this isolate's pending deltas, so every returned value
+   equals the base's per-call-RMW value and every cap decision
+   equals it PER ISOLATE — the bounded cross-isolate residual is
+   disclosed at the cap-proximity computation in ebBrainConsumerBump
+   (PACK-A v2.1, Claude N4). */
+const ebBrainUseBuf = new Map();
+function ebBrainUseSkeleton() { return { date: eb4VanYmd(Date.now()), count: 0, legs: {}, failovers: 0, tokensPrompt: 0, tokensCompletion: 0 }; }
+function ebBrainUseMerged(stored, ent) {
+  const doc = (stored && typeof stored === 'object' && !Array.isArray(stored)) ? JSON.parse(JSON.stringify(stored)) : ebBrainUseSkeleton();
+  if (!ent) return doc;
+  doc.count = (typeof doc.count === 'number' ? doc.count : 0) + ent.dCount;
+  const lk = Object.keys(ent.dLegs || {});
+  if (lk.length) { if (!doc.legs || typeof doc.legs !== 'object') doc.legs = {}; for (const k of lk) doc.legs[k] = (typeof doc.legs[k] === 'number' ? doc.legs[k] : 0) + ent.dLegs[k]; }
+  doc.failovers = (typeof doc.failovers === 'number' ? doc.failovers : 0) + ent.dFo;
+  doc.tokensPrompt = (typeof doc.tokensPrompt === 'number' ? doc.tokensPrompt : 0) + ent.dTP;
+  doc.tokensCompletion = (typeof doc.tokensCompletion === 'number' ? doc.tokensCompletion : 0) + ent.dTC;
+  return doc;
+}
+async function ebBrainUseFlushKey(env, bk) {
+  const ent = ebBrainUseBuf.get(bk);
+  if (!ent || ent.flushing) return;
+  if (!ent.bumps) { ebBrainUseBuf.delete(bk); return; }
+  /* Detach the pending deltas BEFORE any await: bumps landing during
+     the flush accumulate into the zeroed counters and are landed by
+     the next flush, never lost and never double-added. */
+  const snap = { dCount: ent.dCount, dLegs: ent.dLegs, dFo: ent.dFo, dTP: ent.dTP, dTC: ent.dTC, bumps: ent.bumps };
+  ent.dCount = 0; ent.dLegs = {}; ent.dFo = 0; ent.dTP = 0; ent.dTC = 0; ent.bumps = 0;
+  ent.flushing = true;
+  const restore = function () {
+    ent.dCount += snap.dCount;
+    for (const k of Object.keys(snap.dLegs)) ent.dLegs[k] = (ent.dLegs[k] || 0) + snap.dLegs[k];
+    ent.dFo += snap.dFo; ent.dTP += snap.dTP; ent.dTC += snap.dTC; ent.bumps += snap.bumps;
+  };
+  try {
+    let stored = null;
+    try { stored = await env.LEADS.get(bk, { type: 'json' }); } catch (e) { restore(); return; } /* unread base: keep the deltas — merging blind could regress the count */
+    const merged = ebBrainUseMerged(stored, snap);
+    try { await env.LEADS.put(bk, JSON.stringify(merged)); } catch (e) { restore(); return; } /* L4: deltas survive a failed put */
+    ent.base = merged;
+  } finally {
+    ent.flushing = false;
+    if (!ent.bumps && ebBrainUseBuf.get(bk) === ent) ebBrainUseBuf.delete(bk);
+  }
+}
+async function ebBrainUseFlush(env) {
+  if (!env || !env.LEADS || !ebBrainUseBuf.size) return;
+  if (typeof env.__kvLeft === 'function') return; /* PACK-A v2 (M3): never spend a counted runner's budget on a flush */
+  for (const bk of Array.from(ebBrainUseBuf.keys())) { try { await ebBrainUseFlushKey(env, bk); } catch (e) {} }
+}
 async function ebBrainConsumerGet(env, consumer, day) {
-  try { const r = await env.LEADS.get('eb:brainuse:' + consumer + ':' + day, { type: 'json' }); return (r && typeof r === 'object' && !Array.isArray(r)) ? r : null; } catch (e) { return null; }
+  const bk = 'eb:brainuse:' + consumer + ':' + day;
+  const ent = ebBrainUseBuf.get(bk);
+  let stored = null, got = true;
+  try { stored = await env.LEADS.get(bk, { type: 'json' }); } catch (e) { got = false; }
+  if (!got) return ent ? ebBrainUseMerged(ent.base, ent) : null; /* read failure: the pending-deltas view is the closest available (the base returned null here) */
+  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return (ent && ent.bumps) ? ebBrainUseMerged(null, ent) : null;
+  return ebBrainUseMerged(stored, ent);
 }
 async function ebBrainConsumerBump(env, consumer, day, r) {
-  const cur = (await ebBrainConsumerGet(env, consumer, day)) || { date: eb4VanYmd(Date.now()), count: 0, legs: {}, failovers: 0, tokensPrompt: 0, tokensCompletion: 0 };
-  cur.count = (typeof cur.count === 'number' ? cur.count : 0) + 1;
-  if (r && r.provider) { if (!cur.legs || typeof cur.legs !== 'object') cur.legs = {}; cur.legs[r.provider] = (typeof cur.legs[r.provider] === 'number' ? cur.legs[r.provider] : 0) + 1; }
-  if (r && r.onBackup) cur.failovers = (typeof cur.failovers === 'number' ? cur.failovers : 0) + 1;
-  if (r && r.usage) {
-    if (typeof r.usage.prompt === 'number') cur.tokensPrompt = (typeof cur.tokensPrompt === 'number' ? cur.tokensPrompt : 0) + r.usage.prompt;
-    if (typeof r.usage.completion === 'number') cur.tokensCompletion = (typeof cur.tokensCompletion === 'number' ? cur.tokensCompletion : 0) + r.usage.completion;
+  const bk = 'eb:brainuse:' + consumer + ':' + day;
+  let ent = ebBrainUseBuf.get(bk);
+  if (!ent) {
+    let base = null;
+    try { base = await env.LEADS.get(bk, { type: 'json' }); } catch (e) {}
+    if (!base || typeof base !== 'object' || Array.isArray(base)) base = null;
+    /* PACK-A v2.1 (Claude N1): a concurrent FIRST bump for this key
+       may have created the buffer entry while our stored read was
+       awaited — the deltas it already holds live in THAT entry, and
+       a second Map.set here would overwrite it, orphaning those
+       deltas (no flush path ever reaches a non-mapped entry). So
+       re-check the Map after the await and reuse the winning entry;
+       our just-read base is discarded in that case — the winner
+       carries its own snapshot of the same stored doc, and the
+       flush-time merge re-reads storage regardless, so the two
+       snapshots are equivalent where it matters. */
+    ent = ebBrainUseBuf.get(bk);
+    if (!ent) {
+      ent = { base: base, dCount: 0, dLegs: {}, dFo: 0, dTP: 0, dTC: 0, bumps: 0, flushing: false };
+      ebBrainUseBuf.set(bk, ent);
+    }
   }
-  try { await env.LEADS.put('eb:brainuse:' + consumer + ':' + day, JSON.stringify(cur)); } catch (e) {}
-  return cur;
+  ent.dCount++;
+  if (r && r.provider) ent.dLegs[r.provider] = (ent.dLegs[r.provider] || 0) + 1;
+  if (r && r.onBackup) ent.dFo++;
+  if (r && r.usage) {
+    if (typeof r.usage.prompt === 'number') ent.dTP += r.usage.prompt;
+    if (typeof r.usage.completion === 'number') ent.dTC += r.usage.completion;
+  }
+  ent.bumps++;
+  const view = ebBrainUseMerged(ent.base, ent); /* the doc this isolate's own read-modify-write would have stored; the in-file caller discards the return value */
+  const spec = (typeof BRAIN_SVC_CONSUMERS !== 'undefined' && BRAIN_SVC_CONSUMERS) ? BRAIN_SVC_CONSUMERS[consumer] : null;
+  /* PACK-A v2.1 (Claude N4 — DISCLOSURE): `remaining` derives from
+     ent.base, the stored snapshot taken when THIS isolate created
+     its buffer entry; it can lag other isolates' flushes. Cap
+     equality with the base's per-call-RMW value is therefore
+     PER-ISOLATE: this isolate's own view (its snapshot + its own
+     deltas, or the fresh merge in ebBrainConsumerGet) always equals
+     the base's value, but for caps > 10 another isolate's
+     still-pending deltas — at most 9 per isolate, since the 10th
+     bump flushes — are invisible here, so a cap can overshoot by
+     that bounded amount before those deltas land. Caps <= 10 are
+     unaffected: the flush rule below lands every such bump in
+     storage immediately. */
+  const baseCount = (ent.base && typeof ent.base.count === 'number') ? ent.base.count : 0;
+  const remaining = (spec && typeof spec.nightlyCap === 'number') ? spec.nightlyCap - (baseCount + ent.dCount) : Infinity;
+  if (ent.bumps >= 10 || remaining <= 10) { try { await ebBrainUseFlushKey(env, bk); } catch (e) {} }
+  return view;
 }
 /* The platform Brain Service: the single entry point documented in
    the block header. req is the ebModelCall opts object plus the
@@ -5837,6 +5892,7 @@ async function brainServiceCall(env, req) {
    the ebBrainQuota shape family — for Quota Weather / portal wiring
    (the RW1-pinned ebBrainQuota shape itself is untouched). */
 async function ebBrainConsumers(env) {
+  try { await ebBrainUseFlush(env); } catch (e) {} /* PACK-A: aggregate reads land buffered accounting first, so stored + returned state match the pre-pack values */
   const out = {};
   const day = ebBrainDayDigits();
   for (const id of Object.keys(BRAIN_SVC_CONSUMERS)) {
@@ -16098,7 +16154,15 @@ function leadixParseSet(raw) {
 async function leadixSetAdd(env, normedEmail, id) {
   if (!normedEmail || !id) return;
   const k = 'leadix:email:' + normedEmail;
-  const cur = leadixParseSet(await env.LEADS.get(k).catch(function () { return null; }));
+  const raw = await env.LEADS.get(k).catch(function () { return null; });
+  const cur = leadixParseSet(raw);
+  /* Pack KV-WRITE-DISCIPLINE PACK-A (census #4): write-on-change —
+     when the id is already in the set AND the stored bytes are already
+     the canonical array form, the put below would rewrite the exact
+     bytes already stored; skip it. The raw-string comparison keeps
+     the legacy single-id form on its old path: a legacy value still
+     gets its one normalising put, byte-identical to before. */
+  if (cur.indexOf(id) !== -1 && raw === JSON.stringify(cur)) return;
   if (cur.indexOf(id) === -1) cur.push(id);
   await env.LEADS.put(k, JSON.stringify(cur));
 }
@@ -16144,7 +16208,7 @@ async function leadixEnsureBackfilled(env) {
       const ex = await siteKvGet(env, 'lead:' + lid, { type: 'json' });
       if (ex && ex.email) { const bk = normEmail(ex.email); (bfSets[bk] = bfSets[bk] || new Set()).add(ex.id || lid); }
     }
-    for (const bk of Object.keys(bfSets)) { try { const prev = leadixParseSet(await env.LEADS.get('leadix:email:' + bk)); for (const pid of prev) bfSets[bk].add(pid); await env.LEADS.put('leadix:email:' + bk, JSON.stringify(Array.from(bfSets[bk]))); } catch (e) {} }
+    for (const bk of Object.keys(bfSets)) { try { const prevRaw = await env.LEADS.get('leadix:email:' + bk); const prev = leadixParseSet(prevRaw); for (const pid of prev) bfSets[bk].add(pid); const nextStr = JSON.stringify(Array.from(bfSets[bk])); if (nextStr !== prevRaw) await env.LEADS.put('leadix:email:' + bk, nextStr); } catch (e) {} } /* PACK-A: write-on-change (skip when the unioned set serialises to the stored bytes) */
     try { await env.LEADS.put('leadix:backfilled', new Date().toISOString()); } catch (e) {}
   } catch (e) {}
 }
@@ -16181,8 +16245,10 @@ async function idxAdd(env, name, id) {
     catch (e) { /* Pack BridgeStore: one retry with a fresh read-merge-write below */ }
     const raw2 = await env.LEADS.get('idx:' + name, { type: 'json' });
     const arr = Array.isArray(raw2) ? raw2 : raw;
-    if (arr.indexOf(id) === -1) arr.push(id);
-    await env.LEADS.put('idx:' + name, JSON.stringify(arr));
+    /* PACK-A: if a twin's put already landed the id, the retry put
+       would rewrite byte-identical content — skip it (the success
+       path above is unchanged). */
+    if (arr.indexOf(id) === -1) { arr.push(id); await env.LEADS.put('idx:' + name, JSON.stringify(arr)); }
   } catch (e) { console.error(JSON.stringify({ event: 'idx_add_fail', name: name })); } // Pack BridgeStore: a lost index write hides an already-stored record from every index reader — it must never fail silently again (the success path above is unchanged)
   if (name === 'leads') await leadixPut(env, id); // Pack W2 (RD-11)
 }
@@ -23165,7 +23231,28 @@ async function speedCheck(env) {
 /* ================= CRM meta + AI ================= */
 async function getCMeta(env, nk) { return (await siteKvGet(env, 'cmeta:' + nk, { type: 'json' })) || {}; }
 async function saveCMeta(env, nk, meta) {
-  await siteKvPut(env, 'cmeta:' + nk, JSON.stringify(meta));
+  const s = JSON.stringify(meta);
+  /* PACK-A v2 (next-tier metadata write-on-change): when the
+     effective stored bytes already equal the bytes this call would
+     write, the put is skipped — saveCMeta's callers (updateCMeta's
+     IDEMPOTENT mutations, the CRM merge) re-put unchanged docs on
+     no-op touches. The compare reads through siteKvGet, so the
+     effective (spill-aware) value is what is compared; the skip
+     leaves every reader with byte-identical content. The
+     adminCache invalidations below still run — they are in-isolate
+     and free. On any read failure the put proceeds (fail-open,
+     exactly like the base). */
+  let cur = null, curOk = true;
+  /* PACK-A v2.1 (Claude N2): under a counted env (env.__kvLeft) the
+     compare read is SKIPPED and the put proceeds unconditionally —
+     exactly the base's behaviour. A budget runner's ops are sized
+     for its own work, and the guard's extra read is the Pack E
+     starvation class (a runner that did not cause the write must
+     not pay for it). Census (BUILD-REPORT v2.1 addendum): no cmeta
+     writer can run under a counted env today — this gate is
+     zero-cost defence for future writers, not a live fix. */
+  if (typeof env.__kvLeft !== 'function') { try { cur = await siteKvGet(env, 'cmeta:' + nk); } catch (e) { curOk = false; } }
+  if (!(curOk && cur === s)) await siteKvPut(env, 'cmeta:' + nk, s);
   adminCache.delete('contacts'); adminCache.delete('desk'); adminCache.delete('crmmatches'); adminCache.delete('crmanalytics');
 }
 /* Pack R8-C1 (R7-C1): the cmeta choke point. Every cmeta writer
@@ -23191,7 +23278,14 @@ async function updateCMeta(env, nk, apply, verify, opts) {
     const draft = JSON.parse(JSON.stringify(fresh || {}));
     apply(draft);
     built = draft;
-    if (opts.rawPut) await siteKvPut(env, 'cmeta:' + nk, JSON.stringify(draft));
+    if (JSON.stringify(draft) === JSON.stringify(fresh)) {
+      /* PACK-A v2: the caller's idempotent mutation changed nothing — skip the put (this also covers the rawPut path, which bypasses saveCMeta's own guard); the verify re-read below still runs against the same bytes and returns the same verdict.
+         PACK-A v2.1 (Claude N3): the skip applies only when the key EXISTS. On an ABSENT key the base still wrote the doc (a no-op mutation on a fresh contact stored "{}"), and the difference is observable: runFullBackup enumerates the whole LEADS namespace (cmeta: is NOT in BACKUP_SKIP_PREFIX) and archives + counts every present key, so an absent-vs-"{}" key changes backup contents and key counts. An absent key therefore takes the base's write verbatim, rawPut honoured. The presence probe is one raw siteKvGet on this no-op path only (the hot path gains no read); a failed probe fails open to the base write. */
+      let absent = false;
+      try { absent = (await siteKvGet(env, 'cmeta:' + nk)) === null; } catch (e) { absent = true; }
+      if (absent) { if (opts.rawPut) await siteKvPut(env, 'cmeta:' + nk, JSON.stringify(draft)); else await saveCMeta(env, nk, draft); }
+    }
+    else if (opts.rawPut) await siteKvPut(env, 'cmeta:' + nk, JSON.stringify(draft));
     else await saveCMeta(env, nk, draft);
     await wsafRmwPause(400);
     const settled = await getCMeta(env, nk);
@@ -27357,8 +27451,13 @@ async function brainEraseLead(env, lead) {
         const mid = 'k-' + (await sha256hex(kk)).slice(0, 40);
         const rec = await env.LEADS.get('mailq:' + mid, { type: 'json' });
         if (rec && !rec.sent) {
-          rec.to = ''; rec.name = ''; rec.aiText = ''; rec.body = ''; rec.erased = true;
-          await siteKvPut(env, 'mailq:' + mid, JSON.stringify(rec));
+          /* PACK-A (census #6): no-op transition collapse — a record
+             already in the scrubbed state would be re-put with
+             byte-identical content; skip the put, keep the count. */
+          if (!(rec.to === '' && rec.name === '' && rec.aiText === '' && rec.body === '' && rec.erased === true)) {
+            rec.to = ''; rec.name = ''; rec.aiText = ''; rec.body = ''; rec.erased = true;
+            await siteKvPut(env, 'mailq:' + mid, JSON.stringify(rec));
+          }
           out.scrubbed++;
         }
       }
@@ -34540,7 +34639,7 @@ async function handleRequest(request, env, ctx) {
              every pre-existing lead sharing an email lands in that
              email's set, twins included. Existing set members (from
              any partial W2-era index) are unioned in, never dropped. */
-          for (const bk of Object.keys(bfSets)) { try { const prev = leadixParseSet(await env.LEADS.get('leadix:email:' + bk)); for (const pid of prev) bfSets[bk].add(pid); await env.LEADS.put('leadix:email:' + bk, JSON.stringify(Array.from(bfSets[bk]))); } catch (e) {} }
+          for (const bk of Object.keys(bfSets)) { try { const prevRaw = await env.LEADS.get('leadix:email:' + bk); const prev = leadixParseSet(prevRaw); for (const pid of prev) bfSets[bk].add(pid); const nextStr = JSON.stringify(Array.from(bfSets[bk])); if (nextStr !== prevRaw) await env.LEADS.put('leadix:email:' + bk, nextStr); } catch (e) {} } /* PACK-A: write-on-change (same guard as leadixEnsureBackfilled) */
           try { await env.LEADS.put('leadix:backfilled', new Date().toISOString()); } catch (e) {}
         }
         if (dupEx) return json({ ok: false, error: 'already_exists', existing: { type: 'lead', id: dupEx.id, email: dupEx.email, name: dupEx.name || '' } }, 409, origin);
@@ -41745,6 +41844,7 @@ export default {
          last — <=25 entries, jittered, and TOTAL SILENCE during
          00:00–01:00 UTC (the reset hour). */
       try { await siteSpillDrip(env); } catch (e) { console.error(e); }
+      try { await ebBrainUseFlush(env); } catch (e) {} /* PACK-A: land buffered brain accounting at the end of every scheduled run (reads through ebBrainConsumerGet are unaffected) */
     })()); return; }
     ctx.waitUntil((async function () {
       /* Pack EB-7-FIX-P0 (verdict §5): the nightly heartbeat is
@@ -41797,6 +41897,8 @@ export default {
       try { await eb7Nightly(env); } catch (e) { console.error(e); } /* Pack EB-7: nightly radar + weekly (market read / insights / retention; counted-env skips whole inside) */
       try { await eb8Nightly(env); } catch (e) { console.error(e); } /* Pack EB-8: weekly IT report + security audit, chaos/restore drills, red-team round, integrity sweep, runbook replay, health snapshot (cadence markers inside; site scope only) */
       try { await ebDigestMaybeWeekly(env); } catch (e) { console.error(e); } /* Pack BRAIN-MIGRATION-M5: weekly owner digest — the Vancouver-Monday gate + week marker live inside ebDigestMaybeWeekly, so this line is a no-op on other nights (and under a counted env); fail-open like every step in this chain */
+      try { await ebFlushIdxBuf(env); } catch (e) {} /* PACK-A: land the buffered ledger delta ids at the end of the nightly run */
+      try { await ebBrainUseFlush(env); } catch (e) {} /* PACK-A: land buffered brain accounting at the end of every scheduled run */
     })());
   }
 };
