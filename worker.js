@@ -4684,6 +4684,9 @@ async function eb3Inbox(env, opts) {
    recovery) reject via the EB tombstone; snooze is always EB-side
    state. A surface with no programmatic release path for the
    requested action answers 400 surface_not_actionable. */
+/* Pack R9-SW01 (SW-R9-01): in-isolate synchronous claim set for
+   campaign-asset approve — see the campaign branch in eb3ActOne. */
+const eb3CampaignApproveClaims = new Set();
 async function eb3ActOne(env, ref, action, body, ip) {
   body = body || {};
   const ci = String(ref || '').indexOf(':');
@@ -4808,11 +4811,32 @@ async function eb3ActOne(env, ref, action, body, ip) {
     const rec = await env.LEADS.get('campaign:' + mls, { type: 'json' });
     if (!rec || !rec.assets || !rec.assets[asset]) return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
     if (action === 'approve') {
-      rec.assets[asset].status = 'approved';
-      rec.assets[asset].at = new Date().toISOString();
-      rec.updated_at = rec.assets[asset].at;
-      await siteKvPut(env, 'campaign:' + mls, JSON.stringify(rec));
-      return done(200, true, 'approved', '', { via: 'campaign-status' });
+      /* Pack R9-SW01 (SW-R9-01): mirror the sibling state guards
+         EXACTLY (same condition form, same 409 shape as promise
+         approve/reject: done(409, false, 'refused', <reason>)) —
+         approve is a decision on a DRAFT asset: 'draft' is the
+         pre-approval state in the campaign builder's draft|approved
+         pair and the only state the Inbox surfaces for this
+         surface. Without it, a repeat approve re-stamped
+         at/updated_at and returned 200 every time. The synchronous
+         in-isolate claim below (check + add with no await between)
+         makes the same guard hold for two acts launched in
+         parallel in one isolate, whose KV reads can both see the
+         stale draft before either put lands (the LIVE-05
+         interleaving); it is released when this act settles, after
+         which the stored 'approved' status is what the guard
+         reads. */
+      if (rec.assets[asset].status !== 'draft') return done(409, false, 'refused', 'not_draft');
+      const campClaimK = 'campaign:' + mls + ':' + asset;
+      if (eb3CampaignApproveClaims.has(campClaimK)) return done(409, false, 'refused', 'not_draft');
+      eb3CampaignApproveClaims.add(campClaimK);
+      try {
+        rec.assets[asset].status = 'approved';
+        rec.assets[asset].at = new Date().toISOString();
+        rec.updated_at = rec.assets[asset].at;
+        await siteKvPut(env, 'campaign:' + mls, JSON.stringify(rec));
+        return await done(200, true, 'approved', '', { via: 'campaign-status' });
+      } finally { eb3CampaignApproveClaims.delete(campClaimK); }
     }
     if (action === 'reject') { await eb3TombSet(env, ref, { state: 'rejected' }); return done(200, true, 'rejected', '', { via: 'tombstone' }); }
     return done(400, false, 'refused', 'surface_not_actionable', { portalHint: 'Campaign assets are edited in the listing campaign builder.' });
@@ -4849,6 +4873,15 @@ async function eb3ActOne(env, ref, action, body, ip) {
       return done(200, true, 'rejected', '', { state: 'dismissed' });
     }
     if (action === 'edit') {
+      /* Pack R9-SW01 (SW-R9-01): mirror the approve/reject state
+         guards above EXACTLY (same condition, same 409 shape) —
+         edit, like approve/reject, is an act on a CANDIDATE
+         promise: the Inbox only surfaces candidates for this
+         surface, and a dueAt edit on a dismissed or already-open
+         promise silently rewrote a decided record and returned
+         200 'edited'. Open promises are re-dated via
+         eb3PromiseAct (setDue), not here. */
+      if (rec.state !== 'candidate') return done(409, false, 'refused', 'not_candidate');
       if (body.dueAt === undefined) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is required for promise edit' } };
       const dp = body.dueAt ? Date.parse(body.dueAt) : NaN;
       rec.dueAt = isFinite(dp) ? new Date(dp).toISOString() : null;
@@ -40402,7 +40435,38 @@ async function handleRequest(request, env, ctx) {
           if (JSON.stringify(cfgMerged).length > 8192) return json({ ok: false, error: 'validation' }, 400, origin);
           cfgWriteVal = cfgMerged;
         }
-        const cfgBk = await wsafCfgBackup(env, 'cfg:' + key, cfgPrevS, 'config_set'); // Pack W-SAFETY (C-01): backup-before-write (cfgbackup:cfg:<key>:<ts>, newest 5, 90-day TTL)
+        /* Pack R9-N3 (N3): for r2/b2 a record may live wholly or
+           partly in the split part keys (cfg:<key>:keyId /
+           cfg:<key>:appKey), which this same request DELETES below
+           after the authoritative legacy write. cfgPrevS is the
+           legacy raw read only, so for a parts-only record the
+           backup below would store null and the part values would
+           be destroyed with no cfgbackup: copy at all; for a mixed
+           record it would capture only the legacy fields the parts
+           override. When either part key exists, back up the MERGED
+           record instead (academyMergedCfg — the same view every
+           consumer reads): restoring that one backup value into
+           cfg:<key> reproduces the merged record exactly, because
+           the merged JSON already carries keyId/appKey and every
+           part-supplied field, and a legacy record is the base of
+           the merge. Backing the parts up separately would scatter
+           them under cfgbackup:cfg:<key>:keyId / :appKey keys that
+           no cfg:<key> restore (or the audit's backupKey) points
+           to. No part keys -> cfgBkRaw stays cfgPrevS, so legacy
+           raw records keep today's backup byte-for-byte (same
+           value, hash and length). The backup still runs BEFORE
+           the write and BEFORE the part deletes below.
+           L1 gate (verdict N3SW01-01): if a part key was read
+           non-null, the merged backup MUST carry that part's field
+           (keyId for the keyId part, appKey for the appKey part) —
+           the merged read is retried once, and if the field is
+           still missing the POST aborts 503 backup_incomplete
+           BEFORE the backup, the authoritative write and the part
+           deletes, so a part is never deleted against a backup
+           that does not contain it. */
+        let cfgBkRaw = cfgPrevS;
+        if (key === 'r2' || key === 'b2') { try { const cfgPkBk = await env.LEADS.get('cfg:' + key + ':keyId').catch(function () { return null; }); const cfgPaBk = await env.LEADS.get('cfg:' + key + ':appKey').catch(function () { return null; }); if (cfgPkBk || cfgPaBk) { const cfgBkPartMissing = function (m) { return !m || (cfgPkBk && !m.keyId) || (cfgPaBk && !m.appKey); }; let cfgMergedBk = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgBkPartMissing(cfgMergedBk)) cfgMergedBk = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgBkPartMissing(cfgMergedBk)) return json({ ok: false, error: 'backup_incomplete' }, 503, origin); if (Object.keys(cfgMergedBk).length > 0) cfgBkRaw = JSON.stringify(cfgMergedBk); } } catch (e) {} }
+        const cfgBk = await wsafCfgBackup(env, 'cfg:' + key, cfgBkRaw, 'config_set'); // Pack W-SAFETY (C-01): backup-before-write (cfgbackup:cfg:<key>:<ts>, newest 5, 90-day TTL)
         await siteKvPut(env, 'cfg:' + key, JSON.stringify(cfgWriteVal), { baseHash: cfgPrevS ? await sha256hex(cfgPrevS) : null }); // Pack SiteKvSpillway: only allow-listed non-secret cfg (cfg:platform) actually spills; secret-bearing keys degrade to the raw put inside siteKvPut
         /* Pack R8-U13FIX2: for r2/b2 the POST is an authoritative
            whole-record REPLACE: the legacy record written above wins
