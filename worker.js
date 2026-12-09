@@ -2344,14 +2344,15 @@ async function prKvJson(env, key) {
 let prBudgetBuf = { hour: '', base: -1, pending: 0 };
 let prBudgetChain = Promise.resolve();
 function prBudgetHour() { return new Date().toISOString().slice(0, 13); }
-async function prBudgetLoad(env, h) { try { return Number(await env.LEADS.get('prbudget:' + h)) || 0; } catch (e) { return 0; } }
+async function prBudgetLoad(env, h) { try { return Number(await env.LEADS.get('prbudget:' + h)) || 0; } catch (e) { return -1; } }
 async function prBudgetTotal(env) {
   const h = prBudgetHour();
   if (prBudgetBuf.hour !== h) prBudgetBuf = { hour: h, base: -1, pending: 0 };
-  if (prBudgetBuf.base < 0) prBudgetBuf.base = await prBudgetLoad(env, h);
-  return prBudgetBuf.base + prBudgetBuf.pending;
+  if (prBudgetBuf.base < 0) { const loaded = await prBudgetLoad(env, h); if (loaded >= 0) prBudgetBuf.base = loaded; }
+  return prBudgetBuf.base < 0 ? prBudgetBuf.pending : prBudgetBuf.base + prBudgetBuf.pending;
 }
 function flushPrBudget(env) {
+  if (prBudgetBuf.base < 0) return prBudgetChain;
   if (prBudgetBuf.pending === 0) return prBudgetChain;
   const h = prBudgetBuf.hour;
   const total = prBudgetBuf.base + prBudgetBuf.pending;
@@ -2362,9 +2363,9 @@ function flushPrBudget(env) {
 async function prBudgetSpend(env) {
   const h = prBudgetHour();
   if (prBudgetBuf.hour !== h) prBudgetBuf = { hour: h, base: -1, pending: 0 };
-  if (prBudgetBuf.base < 0) prBudgetBuf.base = await prBudgetLoad(env, h);
+  if (prBudgetBuf.base < 0) { const loaded = await prBudgetLoad(env, h); if (loaded >= 0) prBudgetBuf.base = loaded; }
   prBudgetBuf.pending++;
-  if (prBudgetBuf.pending >= 10) return flushPrBudget(env);
+  if (prBudgetBuf.pending >= 10 && prBudgetBuf.base >= 0) return flushPrBudget(env);
   return prBudgetChain;
 }
 async function prGeocode(env, query, byPostal) {
@@ -2390,10 +2391,8 @@ async function prGeocode(env, query, byPostal) {
   // KV counter (race-tolerant by design) defers NEW lookups past a
   // conservative cap; cache hits never consume budget.
   let budgetN = 0;
-  const prAcademy = scopeOf(env) === 'academy';
   try {
-    if (prAcademy) { const bk = 'prbudget:' + new Date().toISOString().slice(0, 13); budgetN = Number(await env.LEADS.get(bk)) || 0; }
-    else budgetN = await prBudgetTotal(env);
+    budgetN = await prBudgetTotal(env);
     if (budgetN >= 300) return { geo: null, status: 'unavailable' };
   } catch (e) {}
   const u = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&countrycodes=ca&' +
@@ -2402,7 +2401,7 @@ async function prGeocode(env, query, byPostal) {
   if (!t.ok) return { geo: null, status: 'unavailable' };
   // PG-01 M2: the hourly budget is spent only by a successful upstream
   // answer (a Nominatim outage must not burn the hour's allowance)
-  try { if (prAcademy) { await env.LEADS.put('prbudget:' + new Date().toISOString().slice(0, 13), String(budgetN + 1), { expirationTtl: 3700 }); } else { await prBudgetSpend(env); } } catch (e) {} // Pack AdvisorKvFix (B3): site scope coalesces (flush every 10); academy scope legacy
+  try { await prBudgetSpend(env); } catch (e) {} // Pack AdvisorKvFix (B3) + Pack KV-WRITE-DISCIPLINE PACK-C: BOTH scopes coalesce on the prbudget machinery (flush every 10) — PACK-C retired the academy scope's legacy direct put. The buffered total includes this isolate's pending spends, so the 300/h check above is unchanged in-isolate; the counter's documented race tolerance covers the cross-isolate lag (the site leg has shipped under the same tolerance since B3).
   const r0 = Array.isArray(t.data) && t.data[0];
   const negCache = async () => { try { await env.LEADS.put(key, JSON.stringify({ none: 1 }), { expirationTtl: 21600 }); } catch (e) {} };
   if (!r0) { await negCache(); return { geo: null, status: 'not_found' }; } // negative cache ~6h (M2)
