@@ -19461,7 +19461,7 @@ async function academyGet(env, email) {
    KV mode has no CAS and a guard/verify loop cannot see a
    competitor landing between the guard read and the put, so KV
    mutations serialize on a per-student CLAIM-VERIFY LOCK (the
-   U-41 shape, 'acadminlock:<ne>', 30 s TTL backstop): the holder
+   U-41 shape, 'acadminlock:<ne>', 60 s TTL backstop): the holder
    re-reads, computes, puts and verifies alone; a contender spins
    bounded and then answers conflict — never a false success.
    Returns {ok:true, prev, rec} | {error:'not_found'|'conflict'|…} —
@@ -19506,10 +19506,10 @@ async function acadAdminStudentMutate(env, email, compute) {
     try { cur = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { lerr = true; }
     if (lerr) return { error: 'conflict' };
     if (cur) { await wsafRmwPause(450); continue; }
-    try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 30); } catch (e) { return { error: 'conflict' }; }
+    try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 60); } catch (e) { return { error: 'conflict' }; }
     await wsafRmwPause(400);
     let ver = null;
-    try { ver = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { return { error: 'conflict' }; } // verify error: fail closed — do NOT mutate unlocked (the possibly-ours lock expires in 30 s)
+    try { ver = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { return { error: 'conflict' }; } // verify error: fail closed — do NOT mutate unlocked (the possibly-ours lock expires in 60 s)
     if (ver && ver.token === myTok) locked = true;
   }
   if (!locked) return { error: 'conflict' };
@@ -23587,7 +23587,7 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
       try { cur = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { lerr = true; }
       if (lerr) return { kind: 'conflict' };
       if (cur) { await wsafRmwPause(450); continue; }
-      try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 30); } catch (e) { return { kind: 'conflict' }; }
+      try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 60); } catch (e) { return { kind: 'conflict' }; }
       await wsafRmwPause(400);
       let ver = null;
       try { ver = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { return { kind: 'conflict' }; } // verify error: fail closed — do NOT write unlocked
@@ -38392,7 +38392,7 @@ async function handleRequest(request, env, ctx) {
             try { crtCur = await acadRawGet(env, crtLockKey, { type: 'json' }); } catch (e) { crtErr = true; }
             if (crtErr) { crtFault = true; break; }
             if (crtCur) { await wsafRmwPause(450); continue; }
-            try { await acadRawPut(env, crtLockKey, JSON.stringify({ token: crtTok, at: Date.now() }), 30); } catch (e) { crtFault = true; break; }
+            try { await acadRawPut(env, crtLockKey, JSON.stringify({ token: crtTok, at: Date.now() }), 60); } catch (e) { crtFault = true; break; }
             await wsafRmwPause(400);
             let crtVer = null;
             try { crtVer = await acadRawGet(env, crtLockKey, { type: 'json' }); } catch (e) { crtFault = true; break; }
