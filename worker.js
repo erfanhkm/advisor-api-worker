@@ -16589,7 +16589,8 @@ async function catalogSnapRebuild(env) {
 }
 async function listAllKeys(env, prefix, cap) {
   const d1k = await acadListKeys(env, prefix, cap);
-  if (d1k !== null && !(typeof prefix === 'string' && prefix.indexOf('acfinish:') === 0)) return d1k; // Pack R7-B1: acfinish: listings MERGE the D1 names with the KV names below (dual-store era)
+  if (d1k !== null) return d1k; // KV-POSTURE-RETIRE step 5: the acfinish: D1+KV list-merge is retired — D1 names are the finish listing (the one-time sweep, build/finish-sweep.js, is the only merge vehicle, run at the deploy gate)
+  if (acadIsAcademyPrefix(env, prefix)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy listings never drain KV (site prefixes below are untouched)
   const keys = [];
   let cursor;
   do {
@@ -16597,7 +16598,6 @@ async function listAllKeys(env, prefix, cap) {
     for (const k of page.keys) { keys.push(k); if (cap && keys.length >= cap) return keys; }
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
-  if (d1k) { const seen = {}; for (const k of keys) seen[k.name] = 1; for (const k of d1k) { if (!seen[k.name]) { keys.push(k); if (cap && keys.length >= cap) break; } } }
   return keys;
 }
 // Completeness-aware variant: `complete` is true only when the listing
@@ -16606,6 +16606,7 @@ async function listAllKeys(env, prefix, cap) {
 async function listAllKeysC(env, prefix, cap) {
   const d1k = await acadListKeysC(env, prefix, cap);
   if (d1k !== null) return d1k;
+  if (acadIsAcademyPrefix(env, prefix)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy listings never drain KV (site prefixes below are untouched)
   const keys = [];
   let cursor;
   do {
@@ -16779,9 +16780,9 @@ async function seedRunGuard(env, runId, projected) {
     await db.prepare('UPDATE seed_runs SET puts = MAX(0, puts - ?), updated_at = ? WHERE run_id = ?').bind(projected, new Date().toISOString(), runId).run();
     return { ok: false, used: total - projected, reserved: false };
   }
-  const used = await seedRunUsed(env, runId); return (used + projected > SEED_PUT_BUDGET) ? { ok: false, used: used } : { ok: true, used: used }; // KV mode: check-then-commit (no atomic increment in KV — standing documented shape), now always under a run key
+  throw new Error('seed_budget_store_unavailable'); // KV-POSTURE-RETIRE step 6: seed accounting is D1-only — no D1 handle refuses the run (the guard's own store-error shape)
 }
-async function seedRunCommit(env, runId, used, puts) { if (!runId) runId = seedRunKeyOf(null); const memoKey = runId + '|' + used; const reserved = seedReserveMemo.get(memoKey); if (reserved !== undefined) { seedReserveMemo.delete(memoKey); const delta = puts - reserved; if (delta === 0) return; const dbC = acadD1(env); if (dbC) { await dbC.prepare('UPDATE seed_runs SET puts = MAX(0, puts + ?), updated_at = ? WHERE run_id = ?').bind(delta, new Date().toISOString(), runId).run(); return; } } await acadRawPut(env, 'seedrun:' + runId, JSON.stringify({ puts: used + puts, updatedAt: new Date().toISOString() }), 7 * 86400); } // Pack R8-06 (R7-06): LOUD commit — the pre-R8 catch (e) {} swallowed the accounting put's failure, making it indistinguishable from success; a failed commit now throws and the caller's response is the dispatch-level error, never a clean 200 with silently lost accounting. D1 reservations settle by DELTA (a partial batch commits fewer puts than it reserved; the common exact case writes nothing at all); the absolute-set fallback remains for KV mode and for a commit whose guard ran in another isolate.
+async function seedRunCommit(env, runId, used, puts) { if (!runId) runId = seedRunKeyOf(null); const memoKey = runId + '|' + used; const reserved = seedReserveMemo.get(memoKey); if (reserved !== undefined) { seedReserveMemo.delete(memoKey); const delta = puts - reserved; if (delta === 0) return; const dbC = acadD1(env); if (dbC) { await dbC.prepare('UPDATE seed_runs SET puts = MAX(0, puts + ?), updated_at = ? WHERE run_id = ?').bind(delta, new Date().toISOString(), runId).run(); return; } } if (!acadD1(env)) throw new Error('seed_budget_store_unavailable'); await acadRawPut(env, 'seedrun:' + runId, JSON.stringify({ puts: used + puts, updatedAt: new Date().toISOString() }), 7 * 86400); } // Pack R8-06 (R7-06): LOUD commit — the pre-R8 catch (e) {} swallowed the accounting put's failure, making it indistinguishable from success; a failed commit now throws and the caller's response is the dispatch-level error, never a clean 200 with silently lost accounting. D1 reservations settle by DELTA (a partial batch commits fewer puts than it reserved; the common exact case writes nothing at all); the absolute-set fallback remains only for a commit whose guard ran in another isolate, with a D1 handle present (where acadRawPut routes to D1); with no D1 handle the commit throws seed_budget_store_unavailable before the fallback, so the fallback is unreachable in KV mode.
 function scopeIsAcademyPath(path) { return path === '/api/academy' || path.indexOf('/api/academy/') === 0 || path === '/api/admin/academy' || path.indexOf('/api/admin/academy/') === 0 || path === '/api/health'; }
 function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/track') return true; /* PORTAL-ANALYTICS: each deployment counts its OWN traffic into its OWN KV */ if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/site/diag-lead') return sc === 'site'; /* Pack R7-A1: site-side receiver only */ if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
 /* Bridge positive cache (per isolate, 60 s): a validated admin token
@@ -17434,6 +17435,30 @@ function acadStoreCapError(e) {
   if (/rows?[\s_]+written[^.]{0,60}limit\b|limit\b[^.]{0,60}rows?[\s_]+written/i.test(msg)) return true; // Pack GW05-FIX-2 (GW05F-01 note 3): the separator is widened \s+ -> [\s_]+ so the "rows_written" spelling matches too (the reviewer's stated widening; a bare "write limit" is deliberately NOT added). Original GW05-FIX-1 (GW-05 M3) note: the D1 in-binding cap sentence is UNPROBED (proving it needs a genuine cap day — the standing probe debt); the branch above requires "7500", which the binding sentence may not carry (the exact R6-DELTA2 KV lesson). The rows-written-limit phrase is specific enough on its own (limit\b, so "limitless" cannot trip it); a false positive only upgrades a bare 500 to the honest retryable 503 class
   return false;
 }
+/* KV-POSTURE-RETIRE round 2 (verdict C2): the facades' hard error.
+   acadStoreCapError classifies only cap-shaped messages, so in
+   round 1 an acad_store_unavailable throw that reached a top-level
+   catch surfaced as the bare 500 — the pack's "503-class" claim had
+   no mapping. Both top-level catches now treat this exact message
+   on an academy path as the same honest, retryable 503 as a cap
+   throw. */
+function acadIsStoreUnavailable(e) {
+  return !!e && String((e && e.message) || e || '') === 'acad_store_unavailable';
+}
+/* KV-POSTURE-RETIRE step 7: academy-scope test for the facade guards.
+   cfg:* is excluded first (boundary 23: config stays in KV by design). */
+function acadIsAcademyScopeKey(env, key) {
+  if (typeof key !== 'string' || key.indexOf('cfg:') === 0) return false;
+  if (scopeOf(env) !== 'academy') return false; // KV-POSTURE-RETIRE round 2 (verdict B1): the guard is academy-deployment-only. Round 1 returned !!acadParseKey(key) off-academy, so on the SITE deployment every facade threw for academy-shaped keys (audit:/stok:/tutor:-family keys the site legitimately serves from KV). On academy scope any non-cfg key is academy keyspace (boundary 23 is the only exception).
+  return true;
+}
+function acadIsAcademyPrefix(env, prefix) {
+  if (typeof prefix !== 'string' || prefix.indexOf('cfg:') === 0) return false;
+  if (scopeOf(env) !== 'academy') return false; // KV-POSTURE-RETIRE round 2 (verdict B1): same scope gate as acadIsAcademyScopeKey. Round 1 matched academy heads (and the empty prefix, via 'academy:'.indexOf('') === 0) on EVERY deployment, so site-scope listAllKeys('')/('audit:')/('stok:')/('tutor:') threw acad_store_unavailable.
+  const heads = ['academy:', 'stok:', 'acsetpw:', 'acloginlock:', 'acprogress:', 'acattempt:', 'acmistakes:', 'acready:', 'acquiz:', 'acfinish:', 'acsec:', 'tutor:', 'stripe:evt:', 'audit:', 'seedrun:', 'booklet:', 'acans:', 'acadminlock:'];
+  for (const h of heads) { if (prefix.indexOf(h) === 0 || h.indexOf(prefix) === 0) return true; }
+  return false;
+}
 async function acadKvPut(env, key, value, ttlSeconds) {
   const putStartMs = Date.now(); // Pack R16-03 (R15-03): the supersede guard's epoch — an envelope constructed at/after this instant is never deleted by THIS put
   // Pack R16-03 (R15-03): SPILLWAY SUPERSEDE, nested so this
@@ -17470,6 +17495,7 @@ async function acadKvPut(env, key, value, ttlSeconds) {
     try { await bucket.delete(objKey); } catch (e) {}
   };
   if (acadD1(env)) { const rD = await acadStorePut(env, key, value, ttlSeconds); if (rD !== ACAD_STORE_MISS) { await supersede(); return; } }
+  if (acadIsAcademyScopeKey(env, key)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy scope is D1-only — a store miss or a missing D1 handle is a hard storage error, never a KV tail
   const opts = (typeof ttlSeconds === 'number' && ttlSeconds > 0) ? { expirationTtl: ttlSeconds } : undefined;
   try { await env.LEADS.put(key, value, opts); await supersede(); return; }
   catch (kvErr) {
@@ -17493,6 +17519,7 @@ async function acadKvPut(env, key, value, ttlSeconds) {
   }
 }async function acadKvGet(env, key, opts) {
   if (acadD1(env)) { const rD = await acadStoreGet(env, key, opts); if (rD !== ACAD_STORE_MISS) return rD; }
+  if (acadIsAcademyScopeKey(env, key)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy scope is D1-only — a store miss or a missing D1 handle is a hard storage error, never a KV tail
   const bucket = spillBucket(env);
   if (bucket) {
     // Pack Line1FixA (F5, 2026-11-12): the KV read starts
@@ -17537,6 +17564,7 @@ async function acadKvPut(env, key, value, ttlSeconds) {
   return await env.LEADS.get(key, opts);
 }async function acadKvDelete(env, key) {
   if (acadD1(env)) { const rD = await acadStoreDelete(env, key); if (rD !== ACAD_STORE_MISS) return; }
+  if (acadIsAcademyScopeKey(env, key)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy scope is D1-only — a store miss or a missing D1 handle is a hard storage error, never a KV tail
   let kvErr = null;
   try { await env.LEADS.delete(key); } catch (e) { kvErr = e; }
   const bucket = spillBucket(env);
@@ -17760,9 +17788,9 @@ async function acadStoreGet(env, key, opts) {
     if (row && !acadExpired(row, now)) str = row.doc_json;
     else if (row) expiredStmt = db.prepare('DELETE FROM quiz_sessions WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt);
   } else if (p.fam === 'finish') {
-    // Pack R7-B1 hardening: schema-not-applied -> ACAD_STORE_MISS (KV fallback), never a throw.
+    // KV-POSTURE-RETIRE step 5: schema-missing is a hard error (fail closed) — no KV fallback for finish records. (The R7-B1 rule this branch originally carried — "schema-not-applied -> ACAD_STORE_MISS, never a throw" — was retired with the KV fallback.)
     let row = null;
-    try { row = await db.prepare('SELECT doc_json, expires_at FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).first(); } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; }
+    try { row = await db.prepare('SELECT doc_json, expires_at FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).first(); } catch (e) { throw e; }
     if (row && !acadExpired(row, now)) str = row.doc_json;
     else if (row) expiredStmt = db.prepare('DELETE FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt);
   } else if (p.fam === 'acsec_count' || p.fam === 'acsec_flag') {
@@ -17973,16 +18001,11 @@ async function acadStorePut(env, key, value, ttlSeconds) {
     return true;
   }
   if (p.fam === 'finish') {
-    // Pack R7-B1: finish writes land in D1 ONLY when the finish gate
-    // flag is flipped (env.ACAD_FINISH_STORE === 'd1', set in
-    // wrangler.academy.toml AFTER the finish_records schema lands —
-    // see packs/ACADEMY-FULL-AUDIT-R7 DEPLOY-SEQUENCE). Gate closed ->
-    // ACAD_STORE_MISS -> the exact pre-R7 KV put. Reads are NOT gated
-    // (acadStoreGet above always checks D1 first), so flipping the
-    // gate back never orphans a D1-written record: rollback is safe.
-    if (String(env.ACAD_FINISH_STORE || '') !== 'd1') return ACAD_STORE_MISS;
+    // KV-POSTURE-RETIRE step 5: the ACAD_FINISH_STORE gate branch is
+    // retired — finish writes land in D1 unconditionally; a missing
+    // finish_records table throws (fail closed), never a KV put.
     try { await db.prepare('INSERT INTO finish_records (email, attempt_id, doc_json, expires_at) VALUES (?,?,?,?) ON CONFLICT (email, attempt_id) DO UPDATE SET doc_json = excluded.doc_json, expires_at = excluded.expires_at')
-      .bind(p.email, p.attempt, value, exp).run(); } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; } // Pack R7-B1 hardening: schema-not-applied -> KV fallback
+      .bind(p.email, p.attempt, value, exp).run(); } catch (e) { throw e; } // KV-POSTURE-RETIRE step 5: schema-missing throws (fail closed)
     return true;
   }
   if (p.fam === 'acsec_count') {
@@ -18114,7 +18137,7 @@ async function acadStoreDelete(env, key) {
   if (p.fam === 'mistakes') { await db.batch([db.prepare('DELETE FROM mistake_items WHERE email = ?').bind(p.email), db.prepare('DELETE FROM mistakes_rollup WHERE email = ?').bind(p.email)]); return true; }
   if (p.fam === 'ready') { await db.batch([db.prepare('DELETE FROM readiness_snapshots WHERE email = ?').bind(p.email), db.prepare('DELETE FROM readiness WHERE email = ?').bind(p.email)]); return true; }
   if (p.fam === 'quiz') { await db.prepare('DELETE FROM quiz_sessions WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).run(); return true; }
-  if (p.fam === 'finish') { try { await db.prepare('DELETE FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).run(); } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; } return true; } // Pack R7-B1 hardening: schema-not-applied -> KV fallback
+  if (p.fam === 'finish') { await db.prepare('DELETE FROM finish_records WHERE email = ? AND attempt_id = ?').bind(p.email, p.attempt).run(); return true; } // KV-POSTURE-RETIRE step 5: schema-missing throws (fail closed)
   if (p.fam === 'acsec_count') { await db.prepare("UPDATE acsec_daily SET booklet_gets = NULL, booklets_json = NULL, quiz_serves = NULL, video_tokens = NULL, count_updated_at = NULL WHERE day = ? AND email = ?").bind(p.day, p.email).run(); return true; }
   if (p.fam === 'acsec_flag') { await db.prepare("UPDATE acsec_daily SET flag_reasons_json = NULL, flagged_at = NULL WHERE day = ? AND email = ?").bind(p.day, p.email).run(); return true; }
   if (p.fam === 'thread') { await db.prepare('DELETE FROM tutor_threads WHERE email = ?').bind(p.email).run(); return true; }
@@ -18503,17 +18526,19 @@ async function acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResol
 /* ---- raw-site facade: D1 when the switch is on, else the exact KV
    call the site used to make. ttlSeconds mirrors KV expirationTtl. */
 async function acadRawGet(env, key, opts) {
-  if (acadD1(env)) { const r = await acadStoreGet(env, key, opts); if (r !== ACAD_STORE_MISS) { if (r !== null && r !== undefined) return r; if (!(typeof key === 'string' && key.indexOf('acfinish:') === 0)) return r; /* Pack R7-B1 dual-read: a D1 miss on a finish record falls through to the legacy KV copy (pre-flip records, and records written while the gate was closed) */ } }
+  if (acadD1(env)) { const r = await acadStoreGet(env, key, opts); if (r !== ACAD_STORE_MISS) return r; } // KV-POSTURE-RETIRE step 5: the finish dual-read is retired — a D1 miss on a finish record is a miss, never a KV read
+  if (acadIsAcademyScopeKey(env, key)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy scope is D1-only — a store miss or a missing D1 handle is a hard storage error, never a KV tail
   return await env.LEADS.get(key, opts);
 }
 async function acadRawPut(env, key, value, ttlSeconds) {
   if (acadD1(env)) { const r = await acadStorePut(env, key, value, ttlSeconds); if (r !== ACAD_STORE_MISS) return; }
+  if (acadIsAcademyScopeKey(env, key)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy scope is D1-only — a store miss or a missing D1 handle is a hard storage error, never a KV tail
   const o = (typeof ttlSeconds === 'number' && ttlSeconds > 0) ? { expirationTtl: ttlSeconds } : undefined;
   await env.LEADS.put(key, value, o);
 }
 async function acadRawDelete(env, key) {
-  if (typeof key === 'string' && key.indexOf('acfinish:') === 0 && acadD1(env)) { const rF = await acadStoreDelete(env, key); if (rF !== ACAD_STORE_MISS) { await env.LEADS.delete(key); return; } /* Pack R7-B1: a finish record may live in EITHER store (dual-read era) — a delete must clear both */ }
   if (acadD1(env)) { const r = await acadStoreDelete(env, key); if (r !== ACAD_STORE_MISS) return; }
+  if (acadIsAcademyScopeKey(env, key)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy scope is D1-only — a store miss or a missing D1 handle is a hard storage error, never a KV tail
   await env.LEADS.delete(key);
 }
 
@@ -18546,6 +18571,7 @@ async function acadKvList(env, opts) {
     const keys = await acadListKeys(env, (opts && opts.prefix) || '', (opts && opts.limit) || 1000);
     if (keys !== null) return { keys: keys, list_complete: true, cursor: undefined };
   }
+  if (acadIsAcademyPrefix(env, (opts && opts.prefix) || '')) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7: academy listings are D1-only
   return await env.LEADS.list(opts);
 }
 async function acadD1Names(env, db, prefix) {
@@ -18573,7 +18599,7 @@ async function acadD1Names(env, db, prefix) {
   if ('acmistakes:'.indexOf(prefix) === 0 || prefix.indexOf('acmistakes:') === 0 || prefix === '') push(await all('SELECT email FROM mistakes_rollup', function (r) { return 'acmistakes:' + r.email; }));
   if ('acready:'.indexOf(prefix) === 0 || prefix.indexOf('acready:') === 0 || prefix === '') push(await all('SELECT email FROM readiness', function (r) { return 'acready:' + r.email; }));
   if ('acquiz:'.indexOf(prefix) === 0 || prefix.indexOf('acquiz:') === 0 || prefix === '') push(await all('SELECT email, attempt_id FROM quiz_sessions WHERE ' + LIVE, function (r) { return 'acquiz:' + r.email + ':' + r.attempt_id; }));
-  if ('acfinish:'.indexOf(prefix) === 0 || prefix.indexOf('acfinish:') === 0 || prefix === '') { try { push(await all('SELECT email, attempt_id FROM finish_records WHERE ' + LIVE, function (r) { return 'acfinish:' + r.email + ':' + r.attempt_id; })); } catch (e) { if (!/no such table: finish_records/.test(String((e && e.message) || e))) throw e; } } // Pack R7-B1 hardening: schema-not-applied -> no D1 names (KV listing still merged by listAllKeys)
+  if ('acfinish:'.indexOf(prefix) === 0 || prefix.indexOf('acfinish:') === 0 || prefix === '') push(await all('SELECT email, attempt_id FROM finish_records WHERE ' + LIVE, function (r) { return 'acfinish:' + r.email + ':' + r.attempt_id; })); // KV-POSTURE-RETIRE round 2 (verdict (d)): the R7-B1 schema-not-applied swallow is REMOVED — a missing finish_records table throws here exactly as it does in acadStoreGet/Put/Delete, so listing-based purge/reset surfaces the schema accident instead of silently skipping finish records (the fail-open step 5 meant to close). Callers that list fail-soft (purge/reset) already convert a list throw into their partial marker.
   if ('acsec:'.indexOf(prefix) === 0 || prefix.indexOf('acsec:') === 0 || prefix === '') {
     push(await all('SELECT day, email FROM acsec_daily WHERE booklet_gets IS NOT NULL AND ' + LIVE, function (r) { return 'acsec:count:' + r.day + ':' + r.email; }));
     push(await all('SELECT day, email FROM acsec_daily WHERE flag_reasons_json IS NOT NULL AND ' + LIVE, function (r) { return 'acsec:flag:' + r.day + ':' + r.email; }));
@@ -18607,7 +18633,8 @@ async function acadAuditPut(env, valueStr) {
     const r = await acadStorePut(env, 'audit:' + Date.now() + ':' + randHex(6), valueStr, 730 * 86400);
     if (r !== ACAD_STORE_MISS) return;
   }
-  await env.LEADS.put('audit:' + Date.now() + ':' + randHex(6), valueStr, { expirationTtl: 730 * 86400 });
+  if (scopeOf(env) === 'academy') throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: academy audit is D1-only
+  await env.LEADS.put('audit:' + Date.now() + ':' + randHex(6), valueStr, { expirationTtl: 730 * 86400 }); // site scope: unchanged — the site deployment's own audit path, not the academy posture
 }
 
 /* ---- kv-drain replay write: in D1 mode the drained envelope lands
@@ -18616,7 +18643,8 @@ async function acadAuditPut(env, valueStr) {
 async function acadDrainPut(env, key, value, ttlSeconds) {
   if (acadD1(env)) { const r = await acadStorePut(env, key, value, ttlSeconds); if (r !== ACAD_STORE_MISS) return; }
   const o = (typeof ttlSeconds === 'number' && ttlSeconds > 0) ? { expirationTtl: ttlSeconds } : undefined;
-  await env.LEADS.put(key, value, o);
+  if (scopeOf(env) === 'academy') throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 7 (boundary 22): the drain's academy replay target is D1-only
+  await env.LEADS.put(key, value, o); // non-academy scope: the drain remains the cap-day merge tool, unchanged
 }
 
 /* ---- tutor usage counters: atomic upsert in D1 mode -----------------
@@ -18837,8 +18865,8 @@ async function acadSessionDeleteForEmail(env, ne, exceptKey) {
    unexpired -> duplicate; expired -> conditional delete gated on
    the row's OWN claimed_at + expires_at, then ONE retry insert;
    still 0 -> duplicate. Any throw -> 'error' (fail-closed: the
-   webhook answers 500 claim_failed and Stripe retries). KV mode
-   is the U-41 claim-verify shape (see the inline notes). */
+   webhook answers 500 claim_failed and Stripe retries).
+   KV-POSTURE-RETIRE step 2: there is no KV leg — D1 is the only store.
 async function acadStripeClaim(env, claimKey, sessId) {
   const claimedAt = new Date().toISOString();
   const token = randHex(8);
@@ -18862,21 +18890,10 @@ async function acadStripeClaim(env, claimKey, sessId) {
       return { result: 'duplicate' };
     } catch (e) { return { result: 'error' }; }
   }
-  // KV mode — U-41 claim-verify, verbatim in effect:
-  // (1) FAIL-CLOSED pre-read: a store error aborts (claim_failed),
-  //     never proceeds unclaimed; a non-null read is the fast
-  //     duplicate path.
-  let existingClaim = null;
-  try { existingClaim = await acadKvGet(env, claimKey); } catch (e) { return { result: 'error' }; }
-  if (existingClaim !== null && existingClaim !== undefined) return { result: 'duplicate' };
-  // (2) UNCONDITIONAL claim put carrying a unique ownership token.
-  try { await acadKvPut(env, claimKey, JSON.stringify({ at: claimedAt, session: sessVal, token: token }), 90 * 86400); } catch (e) { return { result: 'error' }; }
-  // (3) Pause, then verify ownership by re-read.
-  await wsafRmwPause(400);
-  let verifyClaim = null;
-  try { verifyClaim = await acadKvGet(env, claimKey, { type: 'json' }); } catch (e) { return { result: 'error' }; } // verify error: fail-closed abort — do NOT enrol, do NOT delete (the claim may be ours; its 90-day TTL is the backstop)
-  if (!verifyClaim || verifyClaim.token !== token) return { result: 'duplicate' }; // a twin owns this event
-  return { result: 'claimed', claimedAt: claimedAt, token: token };
+  // KV-POSTURE-RETIRE step 2: the KV claim-verify leg is retired; D1 is
+  // the only store. No D1 handle -> the fail-closed shape above ('error':
+  // the webhook answers 500 claim_failed and Stripe retries).
+  return { result: 'error' };
 }
 /* Pack R12-01 (R11-01): OWNERSHIP-AWARE claim release — deletes the
    claim ONLY when the stored claim is still OURS (D1: conditional
@@ -18894,10 +18911,8 @@ async function acadStripeClaimRelease(env, claimKey, claim) {
   // classifier (500-class, Stripe retries) and any other fault
   // throws acad_stripe_release_failed. Ownership shapes are
   // unchanged: the D1 DELETE stays gated on the row's OWN
-  // claimed_at, and in KV posture the release stays token-gated
-  // and best-effort (the standing claim-verify class shape — no
-  // exactly-one claim is made for the KV leg; guarantees hold
-  // only in D1 posture).
+   // claimed_at. KV-POSTURE-RETIRE step 2: the KV release leg is
+   // retired — D1 is the only store, so the D1 shape is the only shape.
   const db = acadD1(env);
   if (db) {
     const p = acadParseKey(claimKey);
@@ -18910,12 +18925,8 @@ async function acadStripeClaimRelease(env, claimKey, claim) {
     if (acadStoreCapError(relErr)) throw relErr;
     throw new Error('acad_stripe_release_failed');
   }
-  let relErr = null;
-  for (let rrR = 0; rrR < 9; rrR++) {
-    if (rrR) await wsafRmwPause(25 + (rrR - 1) * 25);
-    try { const cur = await acadKvGet(env, claimKey, { type: 'json' }); if (!cur) return; if (!(claim.token && cur.token === claim.token)) return; await acadKvDelete(env, claimKey); return; } catch (e) { relErr = e; }
-  }
-  if (acadStoreCapError(relErr)) throw relErr;
+  // KV-POSTURE-RETIRE step 2: the KV token-gated release leg is retired;
+  // D1 is the only store. No D1 handle -> the exhaustion shape above.
   throw new Error('acad_stripe_release_failed');
 }
 async function acadSetpwClaim(env, tkey) {
@@ -18925,7 +18936,7 @@ async function acadSetpwClaim(env, tkey) {
     if (!p || p.fam !== 'setpw') return false;
     try { const r = await db.prepare('DELETE FROM setpw_tokens WHERE token_hash = ?').bind(p.hash).run(); return !!(r && r.meta && Number(r.meta.changes) === 1); } catch (e) { if (acadStoreCapError(e)) throw e; return false; } // Pack R20-05 (R19-05): a cap-shaped fault is NOT an invalid token — rethrow so the classifier's honest 503 class surfaces (the EXISTING acadStoreCapError, no parallel classifier); a generic fault keeps false exactly
   }
-  try { const v = await env.LEADS.get(tkey); if (v === null || v === undefined) return false; await env.LEADS.delete(tkey); return true; } catch (e) { return false; }
+  return false; // KV-POSTURE-RETIRE step 2: the KV get+delete leg is retired; D1 is the only store — no D1 handle consumes nothing.
 }
 /* Pack R12-02 (R11-02): CONDITIONAL remember-me session renewal.
    Returns 'renewed' | 'gone' | 'present'. D1 mode is ONE UPDATE
@@ -18936,10 +18947,8 @@ async function acadSetpwClaim(env, tkey) {
    happened; the caller answers ok, renewed:false, ORIGINAL exp),
    absent -> 'gone'; a re-read fault also answers 'present' (never
    falsely bounce an entitled student; nothing is written either
-   way on the error path). KV mode re-reads the key first (null ->
-   'gone') and then puts the FRESH record — KV has no CAS (the
-   standing no-CAS acceptance); the resurrection window narrows
-   to re-read -> put. */
+   way on the error path). KV-POSTURE-RETIRE step 2: there is no KV
+   leg — D1 is the only store, and no D1 handle answers 'present'. */
 async function acadSessionRenew(env, sessKey, newExpMs, renewedDay) {
   const db = acadD1(env);
   if (db) {
@@ -18952,11 +18961,7 @@ async function acadSessionRenew(env, sessKey, newExpMs, renewedDay) {
       try { const rec = await acadKvGet(env, sessKey, { type: 'json' }); return rec ? 'present' : 'gone'; } catch (e2) { return 'present'; }
     }
   }
-  const cur = await acadKvGet(env, sessKey, { type: 'json' });
-  if (!cur) return 'gone';
-  cur.exp = newExpMs; cur.renewedDay = renewedDay;
-  await acadKvPut(env, sessKey, JSON.stringify(cur), Math.floor(ACAD_SESSION_REMEMBER_MS / 1000));
-  return 'renewed';
+  return 'present'; // KV-POSTURE-RETIRE step 2: the KV re-read/put leg is retired; D1 is the only store — no D1 handle takes the function's own safe default (no write; the caller answers ok, renewed:false, original exp).
 }
 async function acadSetpwDeleteForEmail(env, ne) {
   const db = acadD1(env);
@@ -18966,8 +18971,8 @@ async function acadSetpwDeleteForEmail(env, ne) {
 
 /* ---- booklets: binaries in R2, index in D1 ----------------------------
    R2 key: booklets/<kind>/<id>/<lang>.pdf in the ACADEMY_VIDEO bucket.
-   In KV mode both helpers are the exact raw KV calls the seed/serve
-   routes used to make. acadBookletGetB64 returns the base64 string
+   KV-POSTURE-RETIRE step 6: there is no KV mode — a Put that cannot
+   take the D1/R2 branch throws booklet_store_unavailable.
    (the serve path's contract) or null. */
 function acadBookletR2Key(kind, id, lang) { return 'booklets/' + kind + '/' + id + '/' + lang + '.pdf'; }
 async function acadBookletPut(env, key, b64) {
@@ -18985,7 +18990,7 @@ async function acadBookletPut(env, key, b64) {
       return;
     }
   }
-  await env.LEADS.put(key, b64);
+  throw new Error('booklet_store_unavailable'); // KV-POSTURE-RETIRE step 6 (trigger T4-P): the fall-through is retired — a missing/not-a-bucket ACADEMY_VIDEO binding, an unparseable key or a closed gate refuses the write instead of writing a KV copy acadBookletGetB64 could never serve
 }
 async function acadBookletGetB64(env, key) {
   if (acadD1(env)) {
@@ -19001,7 +19006,7 @@ async function acadBookletGetB64(env, key) {
     }
     return null;
   }
-  return await env.LEADS.get(key);
+  return null; // KV-POSTURE-RETIRE step 6: no KV read-back — mirrors the D1 branch's own null under the same conditions
 }
 /* ACADEMY-D1-LAYER-END */
 
@@ -19458,12 +19463,9 @@ async function academyGet(env, email) {
    makes it 0 and the loop recomputes from the fresh row, so a
    block can never be overwritten by an extend (extend never names
    the status fields) and concurrent extends serialize honestly.
-   KV mode has no CAS and a guard/verify loop cannot see a
-   competitor landing between the guard read and the put, so KV
-   mutations serialize on a per-student CLAIM-VERIFY LOCK (the
-   U-41 shape, 'acadminlock:<ne>', 60 s TTL backstop): the holder
-   re-reads, computes, puts and verifies alone; a contender spins
-   bounded and then answers conflict — never a false success.
+   KV-POSTURE-RETIRE step 1: the former KV claim-verify lock leg
+   (acadminlock:) is retired — D1 is the only store, and a call with
+   no D1 handle fails closed with storage_unavailable.
    Returns {ok:true, prev, rec} | {error:'not_found'|'conflict'|…} —
    the caller audits ONLY on ok, with the landed mutation's prev. */
 async function acadAdminStudentMutate(env, email, compute) {
@@ -19498,36 +19500,10 @@ async function acadAdminStudentMutate(env, email, compute) {
     }
     return { error: 'conflict' };
   }
-  const lockKey = 'acadminlock:' + ne;
-  const myTok = randHex(8);
-  let locked = false;
-  for (let a = 0; a < 12 && !locked; a++) {
-    let cur = null, lerr = false;
-    try { cur = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { lerr = true; }
-    if (lerr) return { error: 'conflict' };
-    if (cur) { await wsafRmwPause(450); continue; }
-    try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 60); } catch (e) { return { error: 'conflict' }; }
-    await wsafRmwPause(400);
-    let ver = null;
-    try { ver = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { return { error: 'conflict' }; } // verify error: fail closed — do NOT mutate unlocked (the possibly-ours lock expires in 60 s)
-    if (ver && ver.token === myTok) locked = true;
-  }
-  if (!locked) return { error: 'conflict' };
-  try {
-    const fresh = await academyGet(env, email);
-    if (!fresh) return { error: 'not_found' };
-    const res = compute(fresh);
-    if (!res || res.error) return res || { error: 'conflict' };
-    const rec = Object.assign({}, fresh, res.fields);
-    await academyPut(env, rec);
-    const verify = await academyGet(env, email);
-    let ok = !!verify;
-    if (ok) for (const k of Object.keys(res.fields)) { if (JSON.stringify(verify[k]) !== JSON.stringify(res.fields[k])) { ok = false; break; } }
-    if (!ok) return { error: 'conflict' };
-    return { ok: true, prev: fresh, rec: verify };
-  } finally {
-    try { const curL = await acadRawGet(env, lockKey, { type: 'json' }); if (curL && curL.token === myTok) await acadRawDelete(env, lockKey); } catch (e) {}
-  }
+  // KV-POSTURE-RETIRE step 1: the KV claim-verify lock leg is retired;
+  // D1 is the only store. No D1 handle -> fail closed (the D1 leg's own
+  // retryable shape), never a best-effort lock write.
+  return { error: 'storage_unavailable' };
 }
 async function academyPut(env, rec) {
   rec.updatedAt = new Date().toISOString();
@@ -19861,42 +19837,8 @@ function r3DeepEq(a, b) {
   for (const k of ka) { if (!Object.prototype.hasOwnProperty.call(b, k)) return false; if (!r3DeepEq(a[k], b[k])) return false; }
   return true;
 }
-async function r3SyncCommit(env, key, computeMerged, absorbs, stored0) {
-  // ACADEMY-D1-WRITE-FIX (2026-12-01): extra puts ONLY on a genuine
-  // contention signal. The old loop re-put whenever absorbs() failed —
-  // including when the verify read merely showed the PRE-put value
-  // (stored0) because of read staleness, which is not contention and
-  // multiplied full puts (each one a whole-bank rewrite in D1). New
-  // protocol: after the put + settle + verify read, absorption returns
-  // as before (happy path = exactly 1 put). If the fresh read is null
-  // or deep-equals stored0, NO competing writer is visible — the read
-  // is stale, not contended — so take ONE extra delayed verify read
-  // (~350 ms); if it absorbs, return; if it STILL shows stored0/null,
-  // return merged anyway: acadKvPut throws on a store error, so a put
-  // that returned is durable, and re-putting the identical merged
-  // value could not change the outcome. ONLY when fresh demonstrably
-  // DIFFERS from stored0 AND does not absorb merged (a competing write
-  // landed) do we recompute merged against fresh and put again,
-  // re-applying the same verify rules, capped at the old worst case
-  // of 4 total puts. Merge algebra is unchanged.
-  let merged = computeMerged(stored0);
-  let base = stored0;
-  for (let puts = 1; ; puts++) {
-    await acadKvPut(env, key, JSON.stringify(merged));
-    await r3Sleep(150);
-    let fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
-    if (absorbs(fresh, merged)) return merged;
-    if (fresh === null || r3DeepEq(fresh, base)) {
-      await r3Sleep(350);
-      fresh = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
-      if (absorbs(fresh, merged)) return merged;
-      if (fresh === null || r3DeepEq(fresh, base)) return merged;
-    }
-    if (puts >= 4) return merged;
-    base = fresh;
-    merged = computeMerged(fresh);
-  }
-}
+/* KV-POSTURE-RETIRE step 6: the legacy whole-doc r3SyncCommit protocol
+   is retired — both sync-commit wrappers are D1-only (below). */
 
 /* ---- ACADEMY-P3-SYNC-FIX (2026-12-01): sync-commit dispatchers.
    On the D1 store, the progress commit is a CAS loop over
@@ -19904,9 +19846,9 @@ async function r3SyncCommit(env, key, computeMerged, absorbs, stored0) {
    merge was computed from, so a concurrent sync's contribution can
    never be silently overwritten; after every conflict the merge
    re-runs against the fresh base. The mistakes commit is the
-   store-level union merge (acadStoreMergeMistakes). Off D1 (the KV
-   deployments) the progress commit reduces to the legacy
-   r3SyncCommit protocol, unchanged. If the CAS loop ever exhausts
+   store-level union merge (acadStoreMergeMistakes). KV-POSTURE-RETIRE
+   step 6: there is no off-D1 form — a !db call or a mid-D1 MISS throws
+   acad_store_unavailable, the caller's retryable storage error.
    its rounds (reads still not converged — beyond any real D1 lag),
    it returns the merge UNWRITTEN rather than falling back to an
    unconditional put: the client's next full-state sync heals its own
@@ -19945,77 +19887,12 @@ async function acadQuizRecordAnswer(env, akey, att0, qid, chosen) {
     // Row exists but the conditional update did not land (store
     // shape changed under us): fall through to the generic loop.
   }
-  // Pack R13-03 (R12-03): KV-mode exactly-one via a per-answer CLAIM
-  // key — the U-41 claim-verify shape (the R12 Stripe claim's KV
-  // leg) at answer scale. Pre-R13 the KV leg below was a
-  // read-merge-put-verify loop whose verify could not see a
-  // competitor who read the SAME base and put AFTER the verify:
-  // both recorders returned recorded:true with different choices
-  // and the store kept only the last. Now the FIRST recorder claims
-  // 'acans:<email>:<attempt>:<qid>' (one put, 24 h TTL — the
-  // attempt doc's own TTL); only the claim holder falls through to
-  // the doc loop, so exactly one writer ever records this qid.
-  // A competitor whose verify shows a foreign token stands down
-  // with recorded:false and the CLAIM's choice in its att (the
-  // handler grades it on the first answer — the same answer finish
-  // will grade from the doc the holder is writing). A standing
-  // claim whose doc write never landed (holder died mid-flight) is
-  // REPAIRED by the next caller: the claimed choice is merged into
-  // the doc, still recorded:false — the first answer stands.
-  // Write budget (KV cap = 1,000 successful writes/day
-  // account-wide): a sequential first answer costs exactly ONE
-  // extra put (the claim) over pre-R13 — 2 puts per answer total;
-  // a replay costs ZERO extra puts (the doc pre-check returns
-  // first); a concurrent pair costs 2 claim puts + the winner's
-  // doc puts. No deletes, no polling writes: the claim is bounded
-  // at 1 put per recorder attempt, so the fix is affordable in
-  // rollback posture and no reasoned acceptance is needed.
-  if (!db && p && p.fam === 'quiz' && /^[A-Za-z0-9._-]+$/.test(qid)) {
-    const claimKey = 'acans:' + p.email + ':' + p.attempt + ':' + qid;
-    let claim0 = null, claimErr = false;
-    try { claim0 = await acadRawGet(env, claimKey, { type: 'json' }); } catch (e) { claimErr = true; }
-    if (claimErr) return { recorded: false, att: att0, conflict: true }; // fail closed: never record unclaimed
-    const docNow = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
-    if (docNow && docNow.answers && docNow.answers[qid] !== undefined) return { recorded: false, att: docNow };
-    if (claim0 && typeof claim0.chosen === 'string') {
-      // Standing claim: the first answer stands. The holder may
-      // still be in flight (its doc write follows its claim by
-      // ~one pause), so first WAIT bounded for the doc to show the
-      // claimed answer — no writes while waiting.
-      for (let wr = 0; wr < 20; wr++) {
-        const wd = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
-        if (wd && wd.answers && wd.answers[qid] !== undefined) return { recorded: false, att: wd };
-        await r3Sleep(100);
-      }
-      // The holder died mid-flight: complete its doc write with the
-      // CLAIMED choice (repair), then answer recorded:false.
-      for (let rr = 0; rr < 8; rr++) {
-        const ddoc = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
-        if (ddoc && ddoc.answers && ddoc.answers[qid] !== undefined) return { recorded: false, att: ddoc };
-        const baseD = ddoc || att0;
-        const nextD = Object.assign({}, baseD, { answers: Object.assign({}, (baseD && baseD.answers) || {}, { [qid]: claim0.chosen }), answerAt: Object.assign({}, (baseD && baseD.answerAt) || {}, { [qid]: (typeof claim0.at === 'number' ? claim0.at : Date.now()) }) });
-        await acadRawPut(env, akey, JSON.stringify(nextD), 86400);
-        const vD = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
-        if (vD && vD.answers && vD.answers[qid] === claim0.chosen) return { recorded: false, att: vD };
-        await r3Sleep(25 + rr * 25);
-      }
-      return { recorded: false, att: Object.assign({}, att0, { answers: Object.assign({}, att0.answers || {}, { [qid]: claim0.chosen }) }), conflict: true };
-    }
-    // The ownership token + pause deliberately use only this
-    // function's pre-existing dependency set (r3Sleep, Math.random)
-    // — no new free-function deps for sliced-function harnesses.
-    const myToken = 't' + Date.now().toString(36) + Math.floor(Math.random() * 1e12).toString(36) + Math.floor(Math.random() * 1e12).toString(36); const myAt = Date.now();
-    try { await acadRawPut(env, claimKey, JSON.stringify({ chosen: chosen, token: myToken, at: myAt }), 86400); } catch (e) { return { recorded: false, att: att0, conflict: true }; }
-    await r3Sleep(400);
-    let verifyC = null;
-    try { verifyC = await acadRawGet(env, claimKey, { type: 'json' }); } catch (e) { return { recorded: false, att: att0, conflict: true }; } // verify error: fail closed — the claim may be ours; its TTL is the backstop and a retry repairs/reads it
-    if (!verifyC || verifyC.token !== myToken) {
-      if (verifyC && typeof verifyC.chosen === 'string') return { recorded: false, att: Object.assign({}, att0, { answers: Object.assign({}, att0.answers || {}, { [qid]: verifyC.chosen }), answerAt: Object.assign({}, att0.answerAt || {}, { [qid]: (typeof verifyC.at === 'number' ? verifyC.at : Date.now()) }) }) };
-      return { recorded: false, att: att0, conflict: true };
-    }
-    // Claim held: fall through to the generic loop below — it now
-    // has exactly ONE writer for this qid.
-  }
+  // KV-POSTURE-RETIRE step 3: the KV per-answer claim block (acans:,
+  // R13-03) is retired — the D1 conditional-update leg above is the
+  // only recorder. No D1 handle -> fail closed with the claim leg's
+  // own shape; the generic loop below runs only with a D1 handle
+  // (its facades route to D1).
+  if (!db) return { recorded: false, att: att0, conflict: true };
   let cur = att0;
   for (let round = 0; round < 8; round++) {
     // Pack R10-06 (R9C-06): re-read the store FRESH before every put
@@ -20046,7 +19923,7 @@ async function acadQuizRecordAnswer(env, akey, att0, qid, chosen) {
   return { recorded: false, att: cur, conflict: true };
 }
 async function r3ProgSyncCommit(env, key, computeMerged, absorbs, stored0) {
-  if (!acadD1(env)) return r3SyncCommit(env, key, computeMerged, absorbs, stored0);
+  if (!acadD1(env)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: no legacy route
   let baseStr = await acadKvGet(env, key).catch(function () { return null; });
   if (typeof baseStr !== 'string') baseStr = null;
   let merged = null;
@@ -20069,7 +19946,7 @@ async function r3ProgSyncCommit(env, key, computeMerged, absorbs, stored0) {
       }
       return merged;
     }
-    if (ok === ACAD_STORE_MISS) return r3SyncCommit(env, key, computeMerged, absorbs, stored0);
+    if (ok === ACAD_STORE_MISS) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: a mid-D1 MISS surfaces, never demotes
     if (round < 39) {
       await r3Sleep(Math.min(50 + round * 25, 300) + (round * 13) % 40);
       const fresh = await acadKvGet(env, key).catch(function () { return null; });
@@ -20083,7 +19960,7 @@ async function r3MistSyncCommit(env, key, computeMerged, absorbs, stored0, incIt
     const r = await acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResolvedEver);
     if (r !== ACAD_STORE_MISS) return r;
   }
-  return r3SyncCommit(env, key, computeMerged, absorbs, stored0);
+  throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: no legacy route — !db and mid-D1 MISS both surface as the caller's retryable storage error
 }
 async function academyClearEngineKeys(env, ne) {
   // §4.6 as amended by Scan Line 3 N2 (2026-11-11): reset clears the
@@ -20106,19 +19983,8 @@ async function academyClearEngineKeys(env, ne) {
     keys.push(ak.name);
     await acadKvDelete(env, ak.name);
   }
-  // Pack R15-03 (R14-03): the reset also sweeps the acans:
-  // per-answer claim family. The claim is attempt state (minted
-  // per quiz attempt + question by acadQuizRecordAnswer's KV leg)
-  // and this cascade already clears attempt history (every
-  // acattempt: record above) — leaving a standing claim behind
-  // would let a post-reset replay of the same attempt stand on a
-  // pre-reset recorded choice. KV-resident in both store modes:
-  // the listing and the deletes fall through to KV exactly as the
-  // acattempt: leg's do in KV posture. Fail-soft, same posture.
-  for (const ak of await listAllKeys(env, 'acans:' + ne + ':').catch(() => [])) {
-    keys.push(ak.name);
-    await acadKvDelete(env, ak.name);
-  }
+  // KV-POSTURE-RETIRE step 3: the acans: sweep leg is retired with the
+  // claim block — the prefix can no longer be written.
   return { count: keys.length, keys: keys };
 }
 
@@ -20257,7 +20123,7 @@ async function acadDiagFallbackNote(env) {
   // ONE unique key; tutorUsageCount aggregates them for this
   // counter, so no note can overwrite another.
   if (acadD1(env)) { try { await tutorUsageBump(env, 'tutor:usage:' + todayVancouver() + ':prov:diagbridge'); } catch (e) {} return; }
-  try { await env.LEADS.put('tutor:usage:' + todayVancouver() + ':prov:diagbridge:note:' + randHex(16), JSON.stringify({ count: 1 }), { expirationTtl: 3 * 86400 }); } catch (e) {}
+  // KV-POSTURE-RETIRE step 6: the unique-note KV writer is retired — no D1 handle writes no note (this function is fail-soft by contract: a counter failure never blocks the fallback lead write).
 }
 async function acadSessionRecord(env, request) {
   const h = request.headers.get('Authorization') || '';
@@ -20521,7 +20387,9 @@ async function acadMintSetPwToken(env, ne) {
   // 1,000 keys, so revocation past the cap silently missed live
   // sessions / tokens (R-03 N5). Uncapped listAllKeysC drains by cursor
   // on the KV leg and returns the full name set on the D1 facade leg.
-  if (!(await acadSetpwDeleteForEmail(env, ne))) for (const k of (await listAllKeysC(env, 'acsetpw:')).keys) {
+  const setpwDelOk = await acadSetpwDeleteForEmail(env, ne);
+  if (!setpwDelOk && acadD1(env)) throw new Error('acad_setpw_delete_failed'); // KV-POSTURE-RETIRE step 4: the helper's false on a D1 fault is NOT the !db false — fail closed instead of demoting to the scan-and-delete protocol
+  if (!setpwDelOk) for (const k of (await listAllKeysC(env, 'acsetpw:')).keys) {
     const rec = await acadRawGet(env, k.name, { type: 'json' }).catch(() => null);
     if (rec && normEmail(rec.email || '') === ne) await acadRawDelete(env, k.name);
   }
@@ -20663,28 +20531,10 @@ async function acadSnapshotAppendD1(env, ne, cur) {
   // carries readiness:null, and the next healthy snapshot
   // recomputes from the same records.
   if (cur.mocksKnown === false || cur.inputsKnown === false) return null; // Pack R10-09 (R9C-09): ANY unknown input skips persistence (the mocksKnown precedent, completed) — no poisoned snapshot is written; the assessment still counts, the response carries readiness:null, and the next healthy append recomputes from the same records
-  if (acadD1(env)) { const rD = await acadSnapshotAppendD1(env, ne, cur); if (rD && rD.__r14Landed) { const recL = await acadKvGet(env, 'acready:' + ne, { type: 'json' }).catch(() => null); return recL || null; } if (rD) return rD; } // Pack R11-08 (R10-08): D1 mode appends atomically (single-statement idx allocation + table-derived rollup) — the whole-doc RMW below is the KV-mode path and the D1 error fallthrough only // Pack R14-02 (R13-03): a landed-but-rollup-failed append returns the standing record (or null) and NEVER reaches the RMW re-push below — the snapshot already persisted exactly once; the next healthy append re-derives the rollup from the table
+  if (acadD1(env)) { const rD = await acadSnapshotAppendD1(env, ne, cur); if (rD && rD.__r14Landed) { const recL = await acadKvGet(env, 'acready:' + ne, { type: 'json' }).catch(() => null); return recL || null; } if (rD) return rD; } // Pack R11-08 (R10-08): D1 mode appends atomically (single-statement idx allocation + table-derived rollup) — KV-POSTURE-RETIRE step 6: the former whole-doc RMW fallthrough is retired — a faulted D1 append falls to the D1 store form below, then null // Pack R14-02 (R13-03): a landed-but-rollup-failed append returns the standing record (or null) and NEVER reaches the RMW re-push below — the snapshot already persisted exactly once; the next healthy append re-derives the rollup from the table
   const key = 'acready:' + ne;
   const entry = { score: cur.score, at: Date.now() };
   const updatedAt = new Date().toISOString();
-  /* Pack R8-SW03: the pre-fix body was a bare get->append->put RMW —
-     two finishes for one student landing in parallel each appended
-     to their own read copy and the second put erased the first's
-     snapshot (and its gate contribution). D1 leg (the academy's
-     live mode): the atomic acadStoreSnapshotAppend above. KV leg:
-     the proven r3 write-verify-retry protocol — put, settle, verify
-     the stored history ABSORBS our merged history (multiset
-     inclusion, so a competitor's snapshot that landed meanwhile is
-     kept, not treated as failure); a verify read that merely shows
-     the pre-put base is read staleness, not contention, and earns
-     ONE delayed re-read before returning (acadKvPut throws on a
-     store error, so a returned put is durable); only a verify read
-     that demonstrably differs from the base AND does not absorb
-     ours is contention — re-merge against it (never re-pushing our
-     entry when the fresh copy already carries it beyond the
-     original read's count) and put again, capped at 4 puts.
-     Sequential behaviour is byte-identical to the pre-fix body:
-     one put of the same JSON, built in the same key order. */
   if (acadD1(env)) {
     const claimed = await acadStoreSnapshotAppend(env, ne, entry, cur.components, updatedAt);
     if (claimed !== null) {
@@ -20693,110 +20543,7 @@ async function acadSnapshotAppendD1(env, ne, cur) {
       return { history: [entry], score: cur.score, components: cur.components, updatedAt: updatedAt, gate: { threshold: 78, sustained: false } };
     }
   }
-  const countEntry = function (hist, e) { let n = 0; for (const h of hist) if (h && h.score === e.score && h.at === e.at) n++; return n; };
-  const absorbs = function (freshHist, mergedHist) {
-    if (!Array.isArray(freshHist)) return false;
-    const counts = new Map();
-    for (const h of freshHist) { if (!h) continue; const k = h.score + '|' + h.at; counts.set(k, (counts.get(k) || 0) + 1); }
-    for (const h of mergedHist) { if (!h) continue; const k = h.score + '|' + h.at; const c = counts.get(k) || 0; if (c <= 0) return false; counts.set(k, c - 1); }
-    return true;
-  };
-  const build = function (baseRec, origCount) {
-    const rec = (baseRec && typeof baseRec === 'object') ? Object.assign({}, baseRec) : { history: [] };
-    rec.history = Array.isArray(rec.history) ? rec.history.slice() : [];
-    if (countEntry(rec.history, entry) <= origCount) rec.history.push(entry);
-    if (rec.history.length > 30) rec.history = rec.history.slice(-30);
-    rec.score = cur.score; rec.components = cur.components; rec.updatedAt = updatedAt;
-    const recent = rec.history.slice(-3);
-    rec.gate = { threshold: 78, sustained: recent.length >= 3 && recent.every(function (h) { return h.score >= 78; }) };
-    return rec;
-  };
-  // Pack R25-02 (R24-02), R32 REBASE re-expression onto the
-  // R8-SW03 leg (R25-FIX-LINE.md): a FAULTED base read fails
-  // CLOSED — pre-fix the catch-to-null made a fault
-  // indistinguishable from an absent record, the candidate
-  // was built on an EMPTY history and PUT over the standing
-  // readiness doc, deleting its standing history entries
-  // with a single read fault (fault-as-absence, the R22-01
-  // shape; proven on cand-r24m by the fix line probe P1/P2).
-  // The base read is retried bounded (8 attempts, the pack
-  // leg’s round count); a completed read returning null
-  // remains a legitimate empty history (first-write
-  // behaviour). If every attempt faults, NO PUT is
-  // authorised: the append returns the SW03 build of an
-  // empty base WITHOUT writing (the pack leg’s exhaustion
-  // shape), the standing doc byte-untouched. This leg is
-  // also the D1-mode error fallthrough, so the same
-  // fail-closed read closes that path too.
-  let baseRec = null, baseRecOk = false;
-  for (let baseTry = 0; baseTry < 8 && !baseRecOk; baseTry++) {
-    try { const br = await acadKvGet(env, key, { type: 'json' }); baseRec = (br && typeof br === 'object') ? br : null; baseRecOk = true; } catch (e) { if (baseTry < 7) await r3Sleep(25 + baseTry * 25); }
-  }
-  if (!baseRecOk) return build(null, 0);
-  const origCount = countEntry(baseRec && Array.isArray(baseRec.history) ? baseRec.history : [], entry);
-  let merged = build(baseRec, origCount);
-  // Pack R25-01 (R24-01), R32 REBASE re-expression onto the
-  // R8-SW03 leg (R25-FIX-LINE.md): the verifies now carry ok
-  // flags. Pre-fix a FAULTED verify was catch-to-null and
-  // fell into the staleness branch, whose re-read could
-  // settle the append on the pre-put base while a rival’s
-  // stale PUT had in fact overwritten the candidate — the
-  // snapshot lost behind a standing-looking return (fix-line
-  // probe P3); a COMPLETED null verify settled the same way
-  // (probe P4). Now a faulted verify FAILS the round (the
-  // loop re-reads the base and re-merges, bounded by the
-  // SW03 4-put cap); only a completed verify that ABSORBS
-  // the merged history settles, and only after a 350 ms
-  // settle re-verify that also completes and absorbs (the
-  // pack leg’s snapVerify2 discipline, expressed with
-  // SW03’s absorbs/countEntry helpers); a completed null
-  // verify settles ONLY via the pre-put-base equality case
-  // (base itself null — the pack leg’s completed-verify
-  // equality branch); the SW03 staleness branch (a completed
-  // verify equal to the pre-put base earns ONE delayed
-  // re-read, then settles) now fires only on COMPLETED
-  // reads. SW03 helpers, the 4-put bound and the no-CAS
-  // residual are unchanged.
-  for (let puts = 1; ; puts++) {
-    if (puts > 1) {
-      let nb = null, nbOk = false;
-      try { nb = await acadKvGet(env, key, { type: 'json' }); nbOk = true; } catch (e) {}
-      if (!nbOk) { if (puts >= 4) return merged; await r3Sleep(25 + puts * 25); continue; }
-      baseRec = (nb && typeof nb === 'object') ? nb : null;
-      if (baseRec && countEntry(Array.isArray(baseRec.history) ? baseRec.history : [], entry) > origCount) return baseRec;
-      merged = build(baseRec, origCount);
-    }
-    await acadKvPut(env, key, JSON.stringify(merged));
-    await r3Sleep(60);
-    let fresh = null, freshOk = false;
-    try { fresh = await acadKvGet(env, key, { type: 'json' }); freshOk = true; } catch (e) {}
-    if (!freshOk) { if (puts >= 4) return merged; continue; }
-    if (fresh && absorbs(fresh.history, merged.history) && countEntry(fresh.history || [], entry) > origCount) {
-      await r3Sleep(350);
-      let fresh2 = null, fresh2Ok = false;
-      try { fresh2 = await acadKvGet(env, key, { type: 'json' }); fresh2Ok = true; } catch (e) {}
-      if (fresh2Ok && fresh2 && absorbs(fresh2.history, merged.history) && countEntry(fresh2.history || [], entry) > origCount) return fresh2;
-      if (puts >= 4) return merged;
-      continue;
-    }
-    if (fresh === null && baseRec === null) return merged;
-    if (fresh === null) { if (puts >= 4) return merged; continue; }
-    if (r3DeepEq(fresh, baseRec)) {
-      await r3Sleep(200);
-      let freshR = null, freshROk = false;
-      try { freshR = await acadKvGet(env, key, { type: 'json' }); freshROk = true; } catch (e) {}
-      if (!freshROk) { if (puts >= 4) return merged; continue; }
-      if (freshR && absorbs(freshR.history, merged.history) && countEntry(freshR.history || [], entry) > origCount) return merged;
-      if (freshR === null || r3DeepEq(freshR, baseRec)) return merged;
-      if (puts >= 4) return merged;
-      baseRec = freshR;
-      merged = build(baseRec, origCount);
-      continue;
-    }
-    if (puts >= 4) return merged;
-    baseRec = fresh;
-    merged = build(baseRec, origCount);
-  }
+  return null; // KV-POSTURE-RETIRE step 6: the whole-doc RMW leg is retired — a D1 fault (or no D1 handle) appends nothing; null is the shape every caller already handles (readiness:null, the assessment still counts)
 }
 
 // ---- full student-data purge (Scan Line 3 N1) ----
@@ -20830,10 +20577,15 @@ async function acadPurgeStudentData(env, ne) {
   // record families the R7 reset cascade clears but this cascade
   // never did — acquiz: attempt sessions (the student's recorded
   // answers) and acfinish: result records (the full per-question
-  // result) — in BOTH stores: the listings ride the merged
-  // listAllKeys (acfinish: merges D1 finish_records names with the
-  // legacy KV names) and the deletes ride acadRawDelete (the R7-B1
-  // dual delete for acfinish:). Fail-soft per family, the
+  // result). KV-POSTURE-RETIRE step 5 correction: the listings
+  // ride listAllKeys, whose acfinish: names are D1-only since
+  // step 5 (the D1+KV merge and the R7-B1 dual delete are
+  // retired), and the deletes ride acadRawDelete into D1. A
+  // legacy KV acfinish: copy is NOT deleted here — it is the
+  // step-5 sweep's verified-copy-then-delete responsibility at
+  // the deploy gate, and every in-worker KV finish write carries
+  // a 24 h TTL, so an unswept copy expires within 24 h.
+  // Fail-soft per family, the
   // academyClearEngineKeys acattempt: posture: a list error cannot
   // abort the purge halfway, and records it could not list are
   // reported by their absence from the returned key list. Both
@@ -20842,7 +20594,6 @@ async function acadPurgeStudentData(env, ne) {
   // replay its own pre-purge finish result verbatim.
   for (const qk of await listAllKeys(env, 'acquiz:' + ne + ':').catch(() => { purgePartial = true; return []; })) { await pDel(async function () { await acadRawDelete(env, qk.name); }); keys.push(qk.name); } // Pack R10-10: list fault AND delete fault both mark partial; neither aborts the remaining legs
   for (const fk of await listAllKeys(env, 'acfinish:' + ne + ':').catch(() => { purgePartial = true; return []; })) { await pDel(async function () { await acadRawDelete(env, fk.name); }); keys.push(fk.name); } // Pack R10-10: same guard as the acquiz leg
-  for (const ak of await listAllKeys(env, 'acans:' + ne + ':').catch(() => { purgePartial = true; return []; })) { await pDel(async function () { await acadRawDelete(env, ak.name); }); keys.push(ak.name); } // Pack R15-03 (R14-03): the per-answer claim family (acadQuizRecordAnswer's KV leg, R13) joins the purge — pre-R15 a purged student's recorded choices survived the purge for the claim's <=24 h TTL while every sibling family was swept; same fail-soft posture as the acquiz/acfinish legs above
   let revoked = 0;
   try { revoked = await acadRevokeSessions(env, ne, null); } catch (e) { purgePartial = true; }
   return { keys: keys, sessionsRevoked: revoked, purgePartial: purgePartial }; // Pack R10-10 (R9C-10): the partial marker rides the result — both callers surface it (audit line + response), so a half-run privacy purge is never silent
@@ -21750,6 +21501,7 @@ async function tutorThreadPut(env, ne, thread, enrolment) {
     const msgs0 = inMsgs.slice(-TUTOR_THREAD_CAP);
     const rec0 = { messages: msgs0, updatedAt: new Date().toISOString() };
     if (inState) rec0.state = inState;
+    if (!acadD1(env)) throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: no D1 handle — fail closed
     try { await acadRawPut(env, key, JSON.stringify(rec0), ttl); } catch (e) {}
     return msgs0;
   }
@@ -21806,47 +21558,9 @@ async function tutorThreadPut(env, ne, thread, enrolment) {
       const fresh = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
       if (fresh && Array.isArray(fresh.messages)) return fresh.messages.slice(-TUTOR_THREAD_CAP);
       return inMsgs.slice(-TUTOR_THREAD_CAP);
-    } catch (e) { /* fall through to the bounded merge loop below */ }
+    } catch (e) { throw e; } // KV-POSTURE-RETIRE step 6: a D1 fault surfaces as the tutor route's storage error — no demotion to the merge loop
   }
-  // KV mode (and the D1 fallback): bounded read-merge-put-verify —
-  // the R10-06 quiz-recorder discipline at thread scale. Each round
-  // re-reads the freshest record, merges ONLY this turn's delta
-  // onto it, puts, and verifies the merged record landed whole; a
-  // competitor landing mid-round is seen by the next round's
-  // re-read and its contribution is preserved, never overwritten.
-  function r13MsgCounts(list) { const mm = new Map(); for (const m of list) { const k = JSON.stringify(m); mm.set(k, (mm.get(k) || 0) + 1); } return mm; }
-  function r13Covers(have, need) { const mm = r13MsgCounts(have); for (const m of need) { const k = JSON.stringify(m); const c = mm.get(k) || 0; if (c < 1) return false; mm.set(k, c - 1); } return true; }
-  let mergedMsgs = inMsgs.slice(-TUTOR_THREAD_CAP);
-  for (let round = 0; round < 8; round++) {
-    let fresh = null;
-    try { fresh = await acadRawGet(env, key, { type: 'json' }); } catch (e) {}
-    const freshMsgs = (fresh && Array.isArray(fresh.messages)) ? fresh.messages : [];
-    const freshState = (fresh && fresh.state && typeof fresh.state === 'object') ? fresh.state : null;
-    // Delta messages already present in the fresh record beyond the
-    // base multiset (e.g. our own previous round's put) are not
-    // appended twice.
-    const rem = r13MsgCounts(freshMsgs);
-    for (const m of baseMsgs) { const k = JSON.stringify(m); const c = rem.get(k) || 0; if (c > 0) rem.set(k, c - 1); }
-    const toAdd = [];
-    for (const m of deltaMsgs) { const k = JSON.stringify(m); const c = rem.get(k) || 0; if (c > 0) rem.set(k, c - 1); else toAdd.push(m); }
-    mergedMsgs = freshMsgs.concat(toAdd).slice(-TUTOR_THREAD_CAP);
-    let mergedState = freshState ? Object.assign({}, freshState) : null;
-    if (changed.length) { if (!mergedState) mergedState = {}; for (const [k, v] of changed) { if (v === undefined) delete mergedState[k]; else mergedState[k] = v; } }
-    if (JSON.stringify(mergedMsgs) === JSON.stringify(freshMsgs) && JSON.stringify(mergedState || null) === JSON.stringify(freshState || null)) return mergedMsgs; // delta already fully landed (or nothing to add): no put spent
-    const rec = { messages: mergedMsgs, updatedAt: new Date().toISOString() };
-    if (mergedState && (Object.keys(mergedState).length || freshState)) rec.state = mergedState;
-    try { await acadRawPut(env, key, JSON.stringify(rec), ttl); } catch (e) {}
-    let verify = null;
-    try { verify = await acadRawGet(env, key, { type: 'json' }); } catch (e) {}
-    if (verify && Array.isArray(verify.messages) && r13Covers(verify.messages, freshMsgs) && r13Covers(verify.messages, deltaMsgs)) {
-      let stateOk = true;
-      const vState = (verify.state && typeof verify.state === 'object') ? verify.state : {};
-      for (const [k, v] of changed) { if (v === undefined) { if (Object.prototype.hasOwnProperty.call(vState, k)) { stateOk = false; break; } } else if (JSON.stringify(vState[k]) !== JSON.stringify(v)) { stateOk = false; break; } }
-      if (stateOk) return verify.messages.slice(-TUTOR_THREAD_CAP);
-    }
-    await r3Sleep(25 + round * 25);
-  }
-  return mergedMsgs;
+  throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: the bounded merge loop is retired — the D1 atomic statement is the only form
 }/* Pack R10-03 (R9C-03): atomic tutor reservation pair. Pre-R10
    reserveUnit bumped the student and global counters in two
    sequential tutorUsageBump calls: a fault on the first still
@@ -21878,8 +21592,7 @@ async function acadCounterRefundPair(env, keyS, keyG) {
 }
 async function tutorUsageRefund(env, key) {
   if (acadD1(env)) { const p = acadCounterParse(key); if (!p) return; await acadD1(env).prepare('UPDATE tutor_counters SET count = MAX(0, count - 1) WHERE kind = ? AND day = ? AND scope = ?').bind(p.kind, p.day, p.scope).run(); return; }
-  const n = await tutorUsageCount(env, key);
-  if (n > 0) { try { await env.LEADS.put(key, JSON.stringify({ count: n - 1 }), { expirationTtl: 3 * 86400 }); } catch (e) {} }
+  // KV-POSTURE-RETIRE step 6: the direct env.LEADS.put leg is retired (it bypassed every facade) — no D1 handle refunds nothing.
 }
 async function acadTutorReservePair(env, sKey, gKey, capS, capG) {
   if (acadD1(env)) {
@@ -21890,17 +21603,11 @@ async function acadTutorReservePair(env, sKey, gKey, capS, capG) {
     try { await acadCounterRefundPair(env, sKey, gKey); } catch (e) {} // denial consumes NOTHING — both units returned in one statement
     return { s: pair.s, g: pair.g, admitted: false };
   }
-  const nS = await tutorUsageBump(env, sKey);
-  if (!nS) return null; // first bump faulted: the global bump is NOT evaluated (pre-R10 it leaked a global unit here)
-  const nG = await tutorUsageBump(env, gKey);
-  if (!nG) { try { await tutorUsageRefund(env, sKey); } catch (e) {} return null; }
-  if (nS <= capS && nG <= capG) return { s: nS, g: nG, admitted: true };
-  try { await tutorUsageRefund(env, sKey); await tutorUsageRefund(env, gKey); } catch (e) {}
-  return { s: nS, g: nG, admitted: false };
+  return null; // KV-POSTURE-RETIRE step 6: the KV leg is retired — no D1 handle refuses the reservation (the D1 branch already fails closed)
 }
 async function tutorUsageCount(env, key) {
   if (acadD1(env)) { try { const nD = await acadCounterGet(env, key); return (typeof nD === 'number' && nD > 0) ? nD : 0; } catch (e) { return 0; } }
-  try { const v = await env.LEADS.get(key, { type: 'json' }); let n = v && Number.isInteger(v.count) && v.count > 0 ? v.count : 0; if (/:prov:diagbridge$/.test(key)) { try { const lp = await env.LEADS.list({ prefix: key + ':note:' }); if (lp && Array.isArray(lp.keys)) n += lp.keys.length; } catch (e) {} } return n; } catch (e) { return 0; } // Pack R11-05 (R10-05): the diagbridge counter also counts its unique per-note keys (KV mode writes those instead of an RMW bump)
+  return 0; // KV-POSTURE-RETIRE step 6 (with item 14): the KV read and the :note: aggregation are retired — no writer can create those keys; no D1 handle counts 0
 }
 async function tutorUsageBump(env, key) {
   // Scan L1-L2 — DOCUMENTED ACCEPTANCE (QC Round 3 §11, Build A2 record):
@@ -21913,9 +21620,7 @@ async function tutorUsageBump(env, key) {
   // bump student+global+provider keys) to one hot record without
   // eliminating the cross-key race anyway.
   if (acadD1(env)) { try { return await acadCounterBump(env, key); } catch (e) { return 0; } }
-  const n = (await tutorUsageCount(env, key)) + 1;
-  try { await env.LEADS.put(key, JSON.stringify({ count: n }), { expirationTtl: 3 * 86400 }); } catch (e) {}
-  return n;
+  return 0; // KV-POSTURE-RETIRE step 6: the direct env.LEADS.put leg is retired (it bypassed every facade) — 0 is this function's own D1-error shape
 }
 function tutorStripMisconception(text) {
   // The model's hidden final line {"concept":"…"} is parsed + removed;
@@ -21948,48 +21653,7 @@ async function tutorRecordMisconception(env, ne, concept, lessonId) {
       await db.prepare("UPDATE tutor_misconceptions SET items_json = (SELECT json_group_array(json(v)) FROM (SELECT v, k FROM (SELECT value AS v, key AS k FROM json_each(items_json) ORDER BY k DESC LIMIT " + TUTOR_MISCON_CAP + ") ORDER BY k ASC)) WHERE email = ? AND json_array_length(items_json) > " + TUTOR_MISCON_CAP).bind(p.email).run();
       return;
     }
-    // KV mode: bounded read-merge-put-verify — append only the new
-    // item onto the freshest record each round. Pack R14-03 (QC-2):
-    // the verify now covers the WHOLE merged record (the pre-put
-    // items plus the new item, as a multiset) — pre-R14 it checked
-    // only its OWN item, so a concurrent append was silently lost
-    // 5/5 at realistic 2/5/20 ms put latencies. A settle re-verify
-    // (350 ms, the r3 §1.6 shape) follows a passing verify: a
-    // competitor landing inside the settle window is seen and
-    // re-merged next round instead of overwritten. Residual,
-    // honestly: a competitor whose read predates every write here
-    // and whose put lands after the final verify still wins the
-    // last write — the documented no-CAS KV class (register
-    // language in the R14 BUILD-REPORT). Put arithmetic: happy
-    // path exactly 1 put (unchanged); contention rounds add at
-    // most 7 further puts; the verifies are reads (not capped).
-    function r14MisCovers(have, need) { const mm = new Map(); for (const x of have) { const k = JSON.stringify(x); mm.set(k, (mm.get(k) || 0) + 1); } for (const x of need) { const k = JSON.stringify(x); const c = mm.get(k) || 0; if (c < 1) return false; mm.set(k, c - 1); } return true; }
-    for (let round = 0; round < 8; round++) {
-      const cur = (await acadRawGet(env, key, { type: 'json' })) || { items: [] };
-      const items = Array.isArray(cur.items) ? cur.items : [];
-      if (items.some(function (x) { return JSON.stringify(x) === itemJson; })) return;
-      const next = { items: items.concat([item]).slice(-TUTOR_MISCON_CAP) };
-      await acadRawPut(env, key, JSON.stringify(next));
-      const verify = await acadRawGet(env, key, { type: 'json' }).catch(() => null);
-      if (verify && Array.isArray(verify.items) && r14MisCovers(verify.items, next.items)) {
-        await r3Sleep(350);
-        // Pack R25-01 (R24-01): a FAULTED settle verify2 fails
-        // the round — pre-R25 the catch-to-null made a fault
-        // indistinguishable from an absent record and BOTH were
-        // treated as SETTLED, so a rival's stale-base PUT inside
-        // the 350 ms settle window silently dropped this item
-        // behind a normal return (the R23-01 shape, closed in
-        // the finish legs by R24-02). A completed verify2
-        // returning null does not settle either: after a covered
-        // verify, an absent record means the candidate was
-        // deleted inside the window. Only a completed verify2
-        // that COVERS the merged record settles.
-        let verify2 = null, verify2Ok = false;
-        try { verify2 = await acadRawGet(env, key, { type: 'json' }); verify2Ok = true; } catch (e) {}
-        if (verify2Ok && verify2 && Array.isArray(verify2.items) && r14MisCovers(verify2.items, next.items)) return;
-      }
-      await r3Sleep(25 + round * 25);
-    }
+    // KV-POSTURE-RETIRE step 6: the KV read-merge-put-verify loop is retired — no D1 handle drops the record, exactly as a D1 throw already does (outer catch).
   } catch (e) {}
 }async function tutorCallGroq(prov, turns) {
   const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -22693,51 +22357,9 @@ async function acadHarvestMistakes(env, ne, baseDoc, nowMs, mutate) {
       const doc = await tutorLoadMistakes(env, ne).catch(() => work);
       return { doc: doc, result: result };
     }
-    // The store declined (non-mistakes key parse): fall through to
-    // the bounded KV loop below.
+    throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: a store decline surfaces as a storage error — the bounded KV loop fallthrough is retired
   }
-  let lastDoc = work, lastResult = result;
-  for (let round = 0; round < 8; round++) {
-    // Pack R22-03 (R21-03): a FAULTED fresh read fails the round
-    // CLOSED — pre-R22 the catch-to-null made a fault
-    // indistinguishable from an empty bank, the mutation was
-    // re-applied to an empty doc and PUT over the standing one,
-    // deleting both standing items and rewinding totalEver
-    // (fault-as-absence, outside the §8 class wording). A
-    // completed read returning null remains a legitimate empty
-    // doc. In KV posture this leg stays best-effort class shape.
-    let fresh = null, freshReadOk = false;
-    try { fresh = await acadKvGet(env, key, { type: 'json' }); freshReadOk = true; } catch (e) {}
-    if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
-    const freshDoc = (fresh && Array.isArray(fresh.items)) ? fresh : { items: [], totalEver: 0, resolvedEver: 0 };
-    const cand = clone(freshDoc);
-    const res = mutate(cand);
-    lastResult = res;
-    if (res && res.abort) return { aborted: true, doc: freshDoc, result: res };
-    if (JSON.stringify(cand) === JSON.stringify(freshDoc)) return { doc: freshDoc, result: res };
-    lastDoc = cand;
-    try { await acadKvPut(env, key, JSON.stringify(cand)); } catch (e) {}
-    const verify = await acadKvGet(env, key, { type: 'json' }).catch(() => null);
-    if (verify && Array.isArray(verify.items) && r14MistAbsorbs(verify, cand)) {
-      await r3Sleep(350);
-      // Pack R25-01 (R24-01): a FAULTED settle verify2 fails the
-      // round and a completed null verify2 does not settle
-      // either — pre-R25 the if (!verify2) return {doc: cand}
-      // settled on both and handed the caller the UNLANDED
-      // candidate as if standing, so a rival's stale-base PUT
-      // inside the settle window silently lost this harvest
-      // behind a standing-looking return (the R23-01 shape).
-      // Only a completed verify2 that ABSORBS the candidate
-      // returns it as standing.
-      let verify2 = null, verify2Ok = false;
-      try { verify2 = await acadKvGet(env, key, { type: 'json' }); verify2Ok = true; } catch (e) {}
-      if (verify2Ok && verify2 && Array.isArray(verify2.items) && r14MistAbsorbs(verify2, cand)) return { doc: verify2, result: res };
-      // A competitor landed inside the settle window and its record
-      // does not absorb this harvest: re-merge against it next round.
-    }
-    await r3Sleep(25 + round * 25);
-  }
-  return { doc: lastDoc, result: lastResult };
+  throw new Error('acad_store_unavailable'); // KV-POSTURE-RETIRE step 6: no D1 handle — fail closed (the KV loop is retired)
 }
 async function tutorLoadMistakes(env, ne, probe) {
   try { const m = await acadKvGet(env, 'acmistakes:' + ne, { type: 'json' }); if (m && Array.isArray(m.items)) { if ((m.totalEver || 0) < m.items.length) m.totalEver = m.items.length; return m; } } catch (e) { if (probe) probe.failed = true; } // Pack R10-09 (R9C-09): optional probe out-param — a store FAULT is now distinguishable from an empty mistake bank by callers that persist derived state (acadReadinessCompute); all other callers pass no probe and are unchanged
@@ -23029,43 +22651,6 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
       if (ok) { attemptDone = true; break; }
       await r3Sleep(Math.min(25 + round * 25, 200));
     }
-  } else {
-    for (let round = 0; round < 8 && !attemptDone; round++) {
-      // Pack R23-01 (R22-01): a FAULTED fresh read fails the round
-      // CLOSED — pre-R23 the catch-to-null made a fault
-      // indistinguishable from an empty record, the candidate was
-      // built from that empty base and whole-record PUT over the
-      // standing one, deleting a previously counted attempt (the
-      // count rewound 2 -> 1) while the leg's own cover-verify
-      // passed trivially against itself (fault-as-absence, the
-      // R21-03 shape). A completed read returning null remains a
-      // legitimate empty record. In KV posture this leg stays the
-      // standing best-effort class shape.
-      let fresh = null, freshReadOk = false;
-      try { fresh = await acadKvGet(env, arecKey, { type: 'json' }); freshReadOk = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
-      if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
-      if (hasEntry(fresh)) { alreadyCounted = true; attemptDone = true; break; }
-      const cand = buildArec(fresh);
-      await acadKvPut(env, arecKey, JSON.stringify(cand)); // a thrown put propagates, as the pre-R15 whole-doc put did
-      const verify = await acadKvGet(env, arecKey, { type: 'json' }).catch(() => null);
-      if (verify && r15HistoryCovers(verify, cand)) {
-        await r3Sleep(350);
-        // Pack R24-02 (R23-01): a FAULTED verify2 read fails the
-        // round — pre-R24 the catch-to-null made a fault
-        // indistinguishable from an absent record and BOTH were
-        // treated as SETTLED, so a rival's stale-base PUT inside
-        // the 350 ms settle window silently dropped this
-        // attempt's increment behind a successful finish. A
-        // completed verify2 returning null does not settle
-        // either: after a covered verify, an absent record means
-        // the candidate was deleted inside the window. Only a
-        // completed verify2 that COVERS the candidate settles.
-        let verify2 = null, verify2Ok = false;
-        try { verify2 = await acadKvGet(env, arecKey, { type: 'json' }); verify2Ok = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
-        if (verify2Ok && verify2 && r15HistoryCovers(verify2, cand)) { attemptDone = true; break; }
-      }
-      await r3Sleep(25 + round * 25);
-    }
   }
   // ---- progress record: CAS / bounded-merge discipline ----
   let progApplied = false, progDone = false;
@@ -23100,38 +22685,6 @@ async function acadFinishCounters(env, ne, lessonId, attemptId, entry, score, no
         progApplied = true; progDone = true; break;
       }
       await r3Sleep(Math.min(50 + round * 25, 300));
-    }
-  }
-  if (!progDone) {
-    for (let round = 0; round < 8 && !progDone; round++) {
-      // Pack R23-01 (R22-01): same fail-closed rule on the
-      // progress leg — pre-R23 a faulted fresh read was treated
-      // as an empty progress doc and the candidate built from it
-      // was whole-record PUT, erasing another lesson's standing
-      // progress (fault-as-absence). A faulted read is now a
-      // failed round (re-read next round); a completed null read
-      // keeps first-write behaviour. In KV posture this leg stays
-      // the standing best-effort class shape.
-      let fresh = null, freshReadOk = false;
-      try { fresh = await acadKvGet(env, progKey, { type: 'json' }); freshReadOk = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
-      if (!freshReadOk) { await r3Sleep(25 + round * 25); continue; }
-      const cand = buildProg(fresh);
-      if (!cand) { progApplied = true; progDone = true; break; }
-      await acadKvPut(env, progKey, JSON.stringify(cand)); // a thrown put propagates, as the pre-R15 whole-doc put did
-      const verify = await acadKvGet(env, progKey, { type: 'json' }).catch(() => null);
-      if (verify && r15ProgCovers(verify, cand, lessonId, attemptId)) {
-        await r3Sleep(350);
-        // Pack R24-02 (R23-01): same verify2 discipline on the
-        // progress leg — a faulted verify2 fails the round and a
-        // completed null verify2 does not settle; only a
-        // completed verify2 covering the candidate settles, so a
-        // rival PUT inside the settle window can no longer drop
-        // this increment behind a progApplied:true success.
-        let verify2 = null, verify2Ok = false;
-        try { verify2 = await acadKvGet(env, progKey, { type: 'json' }); verify2Ok = true; } catch (e) { fcFaulted = true; fcLastErr = e; }
-        if (verify2Ok && verify2 && r15ProgCovers(verify2, cand, lessonId, attemptId)) { progApplied = true; progDone = true; break; }
-      }
-      await r3Sleep(25 + round * 25);
     }
   }
   // Pack R24-04 (R23-04): exhaustion under faulted reads
@@ -23507,19 +23060,15 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
   // status/block fields and pw are preserved by construction. D1
   // leg: field-scoped json_set update gated on the exact
   // profile_json the fields were computed from (changes === 1 is
-  // the ticket; a lost CAS recomputes from the fresh row). KV leg:
-  // the per-student claim-verify lock (acadminlock:<ne>, the
-  // mutate's own lock) — re-read, compute, put, verify, alone in
-  // D1; best-effort in KV.
+   // KV-POSTURE-RETIRE step 1: the former KV claim-verify lock leg
+   // is retired — the D1 leg above is the only leg.
   // The create is INSERT-IF-ABSENT (D1: INSERT ... ON CONFLICT DO
-  // NOTHING, changes === 1 the ticket; KV: the same lock's
-  // re-read) with an EXTEND fallback when a concurrent first
-  // purchase won the create — two concurrent first purchases grant
-  // both purchases, exactly as sequential delivery does in D1
-  // posture; in KV rollback posture that equivalence rides the
-  // best-effort claim-verify lock and is not guaranteed (§8 class
-  // language). A write
-  // that cannot land answers 500 enrol_conflict: the webhook
+  // NOTHING, changes === 1 the ticket) with an EXTEND fallback
+  // when a concurrent first purchase won the create — two
+  // concurrent first purchases grant both purchases, exactly as
+  // sequential delivery does in D1 posture (the only posture —
+  // KV-POSTURE-RETIRE step 1). A write that cannot land answers
+  // 500 enrol_conflict: the webhook
   // releases the event claim and Stripe retries — never a false
   // enrolled success. academyAddMonths and the month arithmetic
   // are untouched (sweep-proven sound).
@@ -23579,44 +23128,10 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
       }
       return { kind: 'conflict' };
     }
-    const lockKey = 'acadminlock:' + ne;
-    const myTok = randHex(8);
-    let locked = false;
-    for (let a = 0; a < 12 && !locked; a++) {
-      let cur = null, lerr = false;
-      try { cur = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { lerr = true; }
-      if (lerr) return { kind: 'conflict' };
-      if (cur) { await wsafRmwPause(450); continue; }
-      try { await acadRawPut(env, lockKey, JSON.stringify({ token: myTok, at: Date.now() }), 60); } catch (e) { return { kind: 'conflict' }; }
-      await wsafRmwPause(400);
-      let ver = null;
-      try { ver = await acadRawGet(env, lockKey, { type: 'json' }); } catch (e) { return { kind: 'conflict' }; } // verify error: fail closed — do NOT write unlocked
-      if (ver && ver.token === myTok) locked = true;
-    }
-    if (!locked) return { kind: 'conflict' };
-    try {
-      const fresh = await academyGet(env, email);
-      if (!fresh) {
-        if (!recIfCreate) return { kind: 'not_found' };
-        await acadKvPut(env, 'academy:' + ne, JSON.stringify(recIfCreate));
-        await wsafRmwPause(400); // the U-41 claim-verify pause (acadStripeClaim's shape): a just-landed KV put is not yet visible to a read under propagation lag — verify only once it can be seen; a still-unseen record answers conflict (Stripe retries), never a false success
-        const verifyC = await academyGet(env, email);
-        if (!verifyC) return { kind: 'conflict' };
-        if (verifyC.expiresAt !== recIfCreate.expiresAt || verifyC.createdAt !== recIfCreate.createdAt) return { kind: 'existed' }; // a non-lock writer's create stands in our place — the caller extends it
-        return { kind: 'created', rec: recIfCreate };
-      }
-      const fields = enrolFields(fresh);
-      const rec = Object.assign({}, fresh, fields);
-      await academyPut(env, rec);
-      await wsafRmwPause(400); // the U-41 claim-verify pause, as in the create leg above
-      const verify = await academyGet(env, email);
-      let ok = !!verify;
-      if (ok) for (const k of Object.keys(fields)) { if (JSON.stringify(verify[k]) !== JSON.stringify(fields[k])) { ok = false; break; } }
-      if (!ok) return { kind: 'conflict' };
-      return { kind: 'extended', prev: fresh, rec: verify };
-    } finally {
-      try { const curL = await acadRawGet(env, lockKey, { type: 'json' }); if (curL && curL.token === myTok) await acadRawDelete(env, lockKey); } catch (e) {}
-    }
+    // KV-POSTURE-RETIRE step 1: the KV claim-verify lock leg is retired;
+    // D1 is the only store. No D1 handle -> storage_unavailable (the
+    // caller answers the retryable 503), never a lock write.
+    return { kind: 'storage_unavailable' };
   };
   const existing = await academyGet(env, email);
   const recIfCreate = existing ? null : { email: email, name: custName, product: tier.product, status: 'active', accessMonths: tier.accessMonths, activatedAt: nowIso, expiresAt: academyAddMonths(nowIso, tier.accessMonths), source: 'stripe', createdBy: 'stripe', createdAt: nowIso, updatedAt: nowIso, blockedAt: null, blockReason: null, note: null };
@@ -33588,8 +33103,9 @@ async function handleRequest(request, env, ctx) {
           // reported honestly as resetPartial:true on the 200 (the
           // client can retry the reset; the retry re-runs the
           // overwrites + the whole cascade). NOTE the acfinish: leg
-          // rides the R7-B1 merged listing + dual delete, so finish
-          // records are cleared from BOTH stores (D1 + legacy KV).
+          // rides the step-5 D1-only listing + acadRawDelete, so
+          // finish records are cleared from D1; a legacy KV copy is
+          // the step-5 sweep's responsibility (24 h TTL bound).
           // Pack R7-Delta Q3: every cascade step is retried ONCE
           // before the partial marker is earned — all steps are
           // idempotent deletes, so a transient store fault (the cap
@@ -33607,19 +33123,6 @@ async function handleRequest(request, env, ctx) {
           await r7Del(() => acadKvDelete(env, 'tutor:miscon:' + g.ne));
           for (const qk of await r7List('acquiz:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, qk.name)); }
           for (const fk of await r7List('acfinish:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, fk.name)); }
-          // Pack R18-02 (R17-02): the cascade also sweeps the acans:
-          // per-answer claim family — both sibling cascades
-          // (academyClearEngineKeys, acadPurgeStudentData) have
-          // swept it since R15-03 (R14-03), on the recorded
-          // reasoning that a standing claim lets a post-reset
-          // re-answer stand on a pre-reset recorded choice (the
-          // recorder refuses the new choice recorded:false and its
-          // repair leg re-writes the claimed choice into a fresh
-          // attempt doc). Pre-R18 this hand-rolled cascade stopped
-          // at acfinish:, so a student's own reset left the claim
-          // standing for its <=24 h TTL (KV posture — the only
-          // posture that mints claims). Same r7 fail-soft shape.
-          for (const ank of await r7List('acans:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, ank.name)); }
         }
         /* GW-FIX-1 M4: the progress + mistakes commit sections run
            inside ONE try. A D1 .run()/.prepare() failure (the
@@ -38362,11 +37865,9 @@ async function handleRequest(request, env, ctx) {
         // was check-then-put with no CAS/claim, so two concurrent
         // creates both answered 201 and the last put silently
         // overwrote the other's product/expiry. D1: INSERT ... ON
-        // CONFLICT DO NOTHING, changes === 1 is the ticket. KV: the
-        // per-student claim-verify lock (acadminlock:<ne>, the
-        // mutate's own lock) — re-read, put, verify (BEST-EFFORT
-        // under staggered KV propagation, per the standing register
-        // language; exact in D1).
+        // CONFLICT DO NOTHING, changes === 1 is the ticket.
+        // KV-POSTURE-RETIRE step 1: the former KV claim-verify lock
+        // leg is retired — D1 is the only store.
         const crtNe = normEmail(email);
         let crtWon = false, crtFault = false;
         const crtDb = acadD1(env);
@@ -38384,33 +37885,9 @@ async function handleRequest(request, env, ctx) {
           } catch (e) { crtFault = true; }
           if (crtFault) { const crtChk = await academyGet(env, email).catch(() => null); if (!crtChk) return json({ ok: false, error: 'create_conflict' }, 500, origin); }
         } else {
-          const crtLockKey = 'acadminlock:' + crtNe;
-          const crtTok = randHex(8);
-          let crtLocked = false;
-          for (let crtA = 0; crtA < 12 && !crtLocked; crtA++) {
-            let crtCur = null, crtErr = false;
-            try { crtCur = await acadRawGet(env, crtLockKey, { type: 'json' }); } catch (e) { crtErr = true; }
-            if (crtErr) { crtFault = true; break; }
-            if (crtCur) { await wsafRmwPause(450); continue; }
-            try { await acadRawPut(env, crtLockKey, JSON.stringify({ token: crtTok, at: Date.now() }), 60); } catch (e) { crtFault = true; break; }
-            await wsafRmwPause(400);
-            let crtVer = null;
-            try { crtVer = await acadRawGet(env, crtLockKey, { type: 'json' }); } catch (e) { crtFault = true; break; }
-            if (crtVer && crtVer.token === crtTok) crtLocked = true;
-          }
-          if (!crtLocked && !crtFault) crtFault = true;
-          if (crtLocked) {
-            try {
-              const crtFresh = await academyGet(env, email);
-              if (!crtFresh) {
-                await acadKvPut(env, 'academy:' + crtNe, JSON.stringify(rec));
-                const crtVerify = await academyGet(env, email);
-                if (crtVerify && crtVerify.createdAt === rec.createdAt && crtVerify.expiresAt === rec.expiresAt && crtVerify.product === rec.product) crtWon = true; else crtFault = true;
-              }
-            } catch (e) { crtFault = true; }
-            finally { try { const crtCurL = await acadRawGet(env, crtLockKey, { type: 'json' }); if (crtCurL && crtCurL.token === crtTok) await acadRawDelete(env, crtLockKey); } catch (e) {} }
-          }
-          if (crtFault && !crtWon) return json({ ok: false, error: 'create_conflict' }, 500, origin);
+          // KV-POSTURE-RETIRE step 1: the KV claim-verify lock leg is
+          // retired — D1 is the only store; no D1 handle fails closed.
+          return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
         }
         if (!crtWon) return json({ ok: false, error: 'already_exists' }, 409, origin);
         // Audit target = the NORMALIZED identity (the KV key suffix) —
@@ -42572,7 +42049,7 @@ async function handleRequest(request, env, ctx) {
       // throw keeps the exact bare-500 below, and non-academy routes
       // are untouched. A failed finish claim put lands here with
       // nothing written, so the student's retry is exactly-once safe.
-      try { const pthR6 = new URL(request.url).pathname; if (scopeIsAcademyPath(pthR6) && acadStoreCapError(e)) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); } catch (e3) {}
+      try { const pthR6 = new URL(request.url).pathname; if (scopeIsAcademyPath(pthR6) && (acadStoreCapError(e) || acadIsStoreUnavailable(e))) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); } catch (e3) {}
       return json({ ok: false, error: 'server' }, 500, origin);
     }
 }
@@ -42592,7 +42069,7 @@ export default {
        only, as documented in wsafIsStaging. */
     try { if (env && typeof env === 'object') env.__wsafHost = hostOf(request); } catch (e) {}
     let resp;
-    try { resp = await handleRequest(request, env, ctx); } catch (e) { console.error(e); let capR6 = false; try { capR6 = scopeIsAcademyPath(new URL(request.url).pathname) && acadStoreCapError(e); } catch (e4) {} resp = capR6 ? new Response(JSON.stringify({ ok: false, error: 'storage_unavailable', retryable: true }), { status: 503, headers: { 'Content-Type': 'application/json' } }) : new Response(JSON.stringify({ ok: false, error: 'server' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); } // Pack R6-LIVE-02: preamble cap throws on academy paths get the same honest 503 // a preamble throw must not surface as a raw platform error (cycle 30, Claude M8)
+    try { resp = await handleRequest(request, env, ctx); } catch (e) { console.error(e); let capR6 = false; try { capR6 = scopeIsAcademyPath(new URL(request.url).pathname) && (acadStoreCapError(e) || acadIsStoreUnavailable(e)); } catch (e4) {} resp = capR6 ? new Response(JSON.stringify({ ok: false, error: 'storage_unavailable', retryable: true }), { status: 503, headers: { 'Content-Type': 'application/json' } }) : new Response(JSON.stringify({ ok: false, error: 'server' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); } // Pack R6-LIVE-02: preamble cap throws on academy paths get the same honest 503 // a preamble throw must not surface as a raw platform error (cycle 30, Claude M8)
     /* Pack W-SAFETY (C-12) + W-SAFETY-FIX (D2): complete the
        idempotency record the gate opened for this request — 'done'
        is stored ONLY for a genuine success: a 2xx status AND a body
