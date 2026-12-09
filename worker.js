@@ -20412,10 +20412,26 @@ async function acadPurgeStudentData(env, ne) {
 // tutorGradeBankAnswer is the tutor-practice hybrid and is
 // deliberately NOT used here — parity with the client engine is
 // the contract.
-function acadQuizMistakeWrite(mk, q, chosen, nowMs) {
+function acadQuizMistakeWrite(mk, q, chosen, nowMs, harvestAttemptId) {
+  // GW04-FIX-1 (GW-04 M4): when harvestAttemptId is given, the
+  // harvest is exactly-once per attempt — an OPEN item already
+  // stamped with this attempt id was harvested by this same finish
+  // (winner or an earlier repair run) and is left untouched (no
+  // second stage/dueAt reset); the stamp rides
+  // r3SanitizeMistakeItem's Object.assign pass-through, so it
+  // survives the mistake-doc merge/sanitise round-trips. Without
+  // the parameter, the doc mutation is exactly as before.
   const ex = mk.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
-  if (ex) { ex.stage = 0; ex.streak = 0; ex.chosen = chosen; ex.at = nowMs; ex.dueAt = nowMs + TUTOR_DAY_MS; }
-  else { mk.items.push({ qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, trap: q.trap || null, chosen: chosen, at: nowMs, stage: 0, dueAt: nowMs + TUTOR_SPACING_DAYS[0] * TUTOR_DAY_MS, streak: 0, resolved: false, resolvedAt: null, reviews: 0 }); mk.totalEver = (mk.totalEver || 0) + 1; }
+  if (ex) {
+    if (harvestAttemptId && ex.finishHarvest === harvestAttemptId) return false;
+    ex.stage = 0; ex.streak = 0; ex.chosen = chosen; ex.at = nowMs; ex.dueAt = nowMs + TUTOR_DAY_MS;
+    if (harvestAttemptId) ex.finishHarvest = harvestAttemptId;
+    return true;
+  }
+  const newMkItem = { qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, trap: q.trap || null, chosen: chosen, at: nowMs, stage: 0, dueAt: nowMs + TUTOR_SPACING_DAYS[0] * TUTOR_DAY_MS, streak: 0, resolved: false, resolvedAt: null, reviews: 0 };
+  if (harvestAttemptId) newMkItem.finishHarvest = harvestAttemptId;
+  mk.items.push(newMkItem); mk.totalEver = (mk.totalEver || 0) + 1;
+  return true;
 }
 function acadGradePayload(q, chosen) {
   return { correct: chosen === q.correct, correctKey: q.correct, explain: q.explain || '', options: (q.options || []).map(function (o) { return { key: o.key, text: o.text, why: o.why || '', isCorrect: o.key === q.correct }; }) };
@@ -22110,7 +22126,7 @@ function tutorQuestionPayload(q) {
        harvest CALL (a finish batch is one call for all its items).
    mutate(doc) returns {abort:true} to veto the write entirely
    (review/answer's no-open-mistake 409 keeps costing zero puts). */
-async function acadStoreLadderMistake(env, key, qid, nowMs) {
+async function acadStoreLadderMistake(env, key, qid, nowMs, extraFields) { // GW04-FIX-2 (GW04F-01 N1): optional extraFields — non-column item fields that changed alongside the ladder step (F8's _gradeKey stamp is the live case) are folded into item_json by the SAME UPDATE below; pre-fix they were silently dropped, so the stamp never persisted in D1 posture
   const db = acadD1(env);
   if (!db) return ACAD_STORE_MISS;
   const p = acadParseKey(key);
@@ -22130,7 +22146,11 @@ async function acadStoreLadderMistake(env, key, qid, nowMs) {
   // this step is moot, not lost: the ladder's goal state stands.
   const stageDays = "CASE MIN(COALESCE(stage,0)+1,4) WHEN 1 THEN 3 WHEN 2 THEN 7 WHEN 3 THEN 14 ELSE 30 END";
   try {
-    const row = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)+1, streak = COALESCE(streak,0)+1, resolved = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN 1 ELSE COALESCE(resolved,0) END, resolved_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE resolved_at_ms END, stage = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN stage ELSE MIN(COALESCE(stage,0)+1,4) END, due_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN due_at_ms ELSE ? + (" + stageDays + ") * 86400000 END, item_json = json_set(json_set(json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)+1), '$.streak', COALESCE(streak,0)+1), '$.resolved', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json('true') ELSE json('false') END), '$.resolvedAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE json_extract(item_json, '$.resolvedAt') END), '$.stage', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.stage') ELSE MIN(COALESCE(stage,0)+1,4) END), '$.dueAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.dueAt') ELSE ? + (" + stageDays + ") * 86400000 END) WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 0 RETURNING streak, resolved").bind(nowMs, nowMs, nowMs, nowMs, p.email, qid).first();
+    const xKeys = (extraFields && typeof extraFields === 'object') ? Object.keys(extraFields).filter(function (k) { return /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k); }) : []; // GW04-FIX-2 (GW04F-01 N1): identifier-safe extra field names only
+    let ijx = "json_set(json_set(json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)+1), '$.streak', COALESCE(streak,0)+1), '$.resolved', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json('true') ELSE json('false') END), '$.resolvedAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE json_extract(item_json, '$.resolvedAt') END), '$.stage', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.stage') ELSE MIN(COALESCE(stage,0)+1,4) END), '$.dueAt', CASE WHEN COALESCE(streak,0)+1 >= 2 THEN json_extract(item_json, '$.dueAt') ELSE ? + (" + stageDays + ") * 86400000 END)";
+    const xBinds = [];
+    for (const xk of xKeys) { ijx = "json_set(" + ijx + ", '$." + xk + "', json(?))"; xBinds.push(JSON.stringify(extraFields[xk])); }
+    const row = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)+1, streak = COALESCE(streak,0)+1, resolved = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN 1 ELSE COALESCE(resolved,0) END, resolved_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN ? ELSE resolved_at_ms END, stage = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN stage ELSE MIN(COALESCE(stage,0)+1,4) END, due_at_ms = CASE WHEN COALESCE(streak,0)+1 >= 2 THEN due_at_ms ELSE ? + (" + stageDays + ") * 86400000 END, item_json = " + ijx + " WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 0 RETURNING streak, resolved").bind(nowMs, nowMs, nowMs, nowMs, ...xBinds, p.email, qid).first();
     if (!row) return 'gone';
     if (Number(row.resolved) === 1 && Number(row.streak) >= 2) {
       // Pack R19-03 (R18-03): the rollup increment is RETRIED
@@ -22153,7 +22173,9 @@ async function acadStoreLadderMistake(env, key, qid, nowMs) {
       // can no longer persist past this call in the single-fault shape; if the compensation itself fault-exhausts, the call still reports 'retry' and the shape can persist (double-fault — BUILD-REPORT §3 residual (ii)).
       for (let ca = 0; ca < 3; ca++) {
         try {
-          const cr = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)-1, streak = COALESCE(streak,0)-1, resolved = 0, resolved_at_ms = NULL, item_json = json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)-1), '$.streak', COALESCE(streak,0)-1), '$.resolved', json('false')), '$.resolvedAt', json('null')) WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 1 AND resolved_at_ms IS ?").bind(p.email, qid, nowMs).run();
+          let crx = "json_set(json_set(json_set(json_set(item_json, '$.reviews', COALESCE(reviews,0)-1), '$.streak', COALESCE(streak,0)-1), '$.resolved', json('false')), '$.resolvedAt', json('null'))";
+          for (const xk of xKeys) crx = "json_remove(" + crx + ", '$." + xk + "')"; // GW04-FIX-2 (GW04F-01 N1): a compensated (re-opened) step removes the extra fields its own statement wrote
+          const cr = await db.prepare("UPDATE mistake_items SET reviews = COALESCE(reviews,0)-1, streak = COALESCE(streak,0)-1, resolved = 0, resolved_at_ms = NULL, item_json = " + crx + " WHERE email = ? AND qid = ? AND COALESCE(resolved,0) = 1 AND resolved_at_ms IS ?").bind(p.email, qid, nowMs).run();
           if (cr && cr.meta && Number(cr.meta.changes) === 1) return 'retry';
         } catch (e) {}
       }
@@ -22185,18 +22207,44 @@ async function acadHarvestMistakes(env, ne, baseDoc, nowMs, mutate) {
   if (acadD1(env)) {
     const baseByQid = new Map();
     for (const b of base.items) { if (!b || typeof b.qid !== 'string') continue; const cur = baseByQid.get(b.qid); if (!cur || (cur.resolved && !b.resolved)) baseByQid.set(b.qid, b); }
-    const mergeItems = []; const ladderQids = [];
+    const mergeItems = []; const ladderQids = []; const ladderExtras = {}; // GW04-FIX-2 (GW04F-01 N1): qid -> extra non-column fields riding that item's ladder statement
     for (const w of work.items) {
       if (!w || typeof w.qid !== 'string') continue;
       const b = baseByQid.get(w.qid);
       if (!b) { mergeItems.push(w); continue; }
       if (JSON.stringify(b) === JSON.stringify(w)) continue;
       const isLadder = !b.resolved && (Number(w.reviews) || 0) === (Number(b.reviews) || 0) + 1 && (Number(w.streak) || 0) === (Number(b.streak) || 0) + 1 && !!w.resolved === ((Number(w.streak) || 0) >= 2);
-      if (isLadder) ladderQids.push(w.qid); else mergeItems.push(w);
+      if (!isLadder) { mergeItems.push(w); continue; }
+      // GW04-FIX-2 (GW04F-01 N1): a ladder-shaped item can ALSO carry
+      // changed fields the ladder statement does not own — F8's
+      // _gradeKey stamp is the live case (pre-fix, the ladder wrote
+      // only its own fields and the stamp was silently dropped, so
+      // in D1 posture it never persisted and a same-key re-grade
+      // re-applied the step). Extra fields with NO mirror column
+      // (acadMistCols projects only the named fields; everything
+      // else lives solely in item_json) ride the SAME ladder UPDATE
+      // via acadStoreLadderMistake's extraFields. An extra diff on
+      // a column-backed field (or a deleted field) routes the item
+      // to the merge instead — the full write keeps the columns and
+      // item_json consistent; no current caller produces that shape
+      // alongside a ladder step.
+      const colFields = { qid: 1, lessonId: 1, moduleId: 1, concept: 1, trap: 1, chosen: 1, at: 1, stage: 1, dueAt: 1, streak: 1, resolved: 1, resolvedAt: 1, reviews: 1 };
+      const ladderOwned = { reviews: 1, streak: 1, resolved: 1, resolvedAt: 1, stage: 1, dueAt: 1 };
+      const extra = {}; let extraToMerge = false;
+      const allKeys = {}; Object.keys(b).forEach(function (k) { allKeys[k] = 1; }); Object.keys(w).forEach(function (k) { allKeys[k] = 1; });
+      for (const k of Object.keys(allKeys)) {
+        if (ladderOwned[k]) continue;
+        if (JSON.stringify(b[k]) === JSON.stringify(w[k])) continue;
+        if (colFields[k] || w[k] === undefined || !/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(k)) { extraToMerge = true; break; }
+        extra[k] = w[k];
+      }
+      if (extraToMerge) { mergeItems.push(w); continue; }
+      ladderQids.push(w.qid);
+      if (Object.keys(extra).length) ladderExtras[w.qid] = extra;
     }
     let usedStore = false;
     if (mergeItems.length) { const r = await acadStoreMergeMistakes(env, key, mergeItems, work.totalEver, work.resolvedEver); if (r !== ACAD_STORE_MISS) usedStore = true; }
-    for (const qid of ladderQids) { const r = await acadStoreLadderMistake(env, key, qid, nowMs); if (r !== ACAD_STORE_MISS) usedStore = true; }
+    for (const qid of ladderQids) { const r = await acadStoreLadderMistake(env, key, qid, nowMs, ladderExtras[qid] || null); if (r !== ACAD_STORE_MISS) usedStore = true; }
     if (usedStore || (!mergeItems.length && !ladderQids.length)) {
       const doc = await tutorLoadMistakes(env, ne).catch(() => work);
       return { doc: doc, result: result };
@@ -22251,7 +22299,7 @@ async function tutorLoadMistakes(env, ne, probe) {
   try { const m = await acadKvGet(env, 'acmistakes:' + ne, { type: 'json' }); if (m && Array.isArray(m.items)) { if ((m.totalEver || 0) < m.items.length) m.totalEver = m.items.length; return m; } } catch (e) { if (probe) probe.failed = true; } // Pack R10-09 (R9C-09): optional probe out-param — a store FAULT is now distinguishable from an empty mistake bank by callers that persist derived state (acadReadinessCompute); all other callers pass no probe and are unchanged
   return { items: [], totalEver: 0, resolvedEver: 0 };
 }
-async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs, deferMistakeWrite) {
+async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs, deferMistakeWrite, gradeKey) { // GW04-FIX-1 (GW-04 Low 6): optional gradeKey — see applyGrade
   // Grades against the BANK KEY and writes the outcome with the quiz
   // engine's EXACT semantics (academy-platform/src/engine.js):
   // wrong → recordMistake (an open item resets to stage 0 / due
@@ -22274,13 +22322,15 @@ async function tutorGradeBankAnswer(env, ne, q, chosen, nowMs, deferMistakeWrite
   const applyGrade = function (doc) {
     if (!correct) {
       const ex = doc.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
-      if (ex) { ex.stage = 0; ex.streak = 0; ex.chosen = chosen; ex.at = nowMs; ex.dueAt = nowMs + TUTOR_DAY_MS; ex.reviews = (ex.reviews || 0) + 1; }
-      else { doc.items.push({ qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, trap: q.trap || null, chosen: chosen, at: nowMs, stage: 0, dueAt: nowMs + TUTOR_SPACING_DAYS[0] * TUTOR_DAY_MS, streak: 0, resolved: false, resolvedAt: null, reviews: 0 }); doc.totalEver = (doc.totalEver || 0) + 1; }
+      if (ex) { if (gradeKey && ex._gradeKey === gradeKey) return { changed: false }; ex.stage = 0; ex.streak = 0; ex.chosen = chosen; ex.at = nowMs; ex.dueAt = nowMs + TUTOR_DAY_MS; ex.reviews = (ex.reviews || 0) + 1; if (gradeKey) ex._gradeKey = gradeKey; } // GW04-FIX-1 (GW-04 Low 6): a re-grade carrying the same gradeKey no-ops instead of double-applying
+      else { const newGradeItem = { qid: q.id, lessonId: q.lessonId, moduleId: q.moduleId, concept: q.concept, trap: q.trap || null, chosen: chosen, at: nowMs, stage: 0, dueAt: nowMs + TUTOR_SPACING_DAYS[0] * TUTOR_DAY_MS, streak: 0, resolved: false, resolvedAt: null, reviews: 0 }; if (gradeKey) newGradeItem._gradeKey = gradeKey; doc.items.push(newGradeItem); doc.totalEver = (doc.totalEver || 0) + 1; }
       return { changed: true };
     }
     const ex = doc.items.find(function (i) { return i && i.qid === q.id && !i.resolved; });
     if (!ex) return { changed: false };
+    if (gradeKey && ex._gradeKey === gradeKey) return { changed: false }; // GW04-FIX-1 (GW-04 Low 6)
     ex.reviews = (ex.reviews || 0) + 1;
+    if (gradeKey) ex._gradeKey = gradeKey;
     ex.streak = (ex.streak || 0) + 1;
     if (ex.streak >= 2) { ex.resolved = true; ex.resolvedAt = nowMs; doc.resolvedEver = (doc.resolvedEver || 0) + 1; }
     else { ex.stage = Math.min((ex.stage || 0) + 1, TUTOR_SPACING_DAYS.length - 1); ex.dueAt = nowMs + TUTOR_SPACING_DAYS[ex.stage] * TUTOR_DAY_MS; }
@@ -33583,6 +33633,7 @@ async function handleRequest(request, env, ctx) {
           const attLive = await acadRawGet(env, akey, { type: 'json' }).catch(() => null);
           const haveAtt = !!(attLive && Array.isArray(attLive.servedIds));
           const lessonIdR = stored.lessonId || (haveAtt ? attLive.lessonId : null);
+          if (typeof lessonIdR !== 'string' || !ACADEMY_VIDEO_LESSON_RE.test(lessonIdR)) { console.error(JSON.stringify({ event: 'acad_finish_repair_no_lesson', haveAtt: haveAtt })); return null; } // GW04-FIX-1 (GW-04 M1): never apply counters under a missing/invalid lesson id — it would key acattempt:<ne>:null and write a phantom lessons['null'] progress entry; returning null leaves the record non-final and the route answers its retryable 409 finish_in_progress
           const servedR = Array.isArray(stored.servedIds) ? stored.servedIds : (haveAtt ? attLive.servedIds : []);
           const answersR = stored.answers || (haveAtt ? (attLive.answers || {}) : {});
           // Mistake harvest work list, re-derived under the winner's
@@ -33598,11 +33649,13 @@ async function handleRequest(request, env, ctx) {
           // were never harvested anywhere else (no item, so they are
           // harvested here). Documented fallback for the no-attempt
           // case in BUILD-REPORT (R5).
+          let harvestSkips = 0; // GW04-FIX-1 (GW-04 Low 3): bank-load skips in the derivation below are counted, never silent
           const wrongQs = [];
           if (haveAtt) {
             for (const qid of attLive.servedIds) {
-              const qq = await tutorBankQuestion(env, attLive.lang || 'en', qid);
-              if (!qq) continue;
+              let qq = await tutorBankQuestion(env, 'en', qid); // GW04-FIX-1 (GW-04 Low 2): bank reads are always English (QUIZ-EN-ONLY) — matches the no-attempt branch below
+              if (!qq) qq = await tutorBankQuestion(env, 'en', qid); // GW04-FIX-2 (GW04F-01 N6): ONE retry before the skip counts — tutorBankQuestion returns null on ANY error, so a transient read failure must not lose this harvest for good (the repair completes final:true and deletes the attempt; only the skip log would remain)
+              if (!qq) { harvestSkips++; continue; }
               const chosen = attLive.answers && attLive.answers[qid] !== undefined ? attLive.answers[qid] : null;
               if (chosen === null) wrongQs.push({ qq: qq, chosen: null, cond: false });
               else if (chosen !== qq.correct && attLive.mock) wrongQs.push({ qq: qq, chosen: chosen, cond: false });
@@ -33612,11 +33665,13 @@ async function handleRequest(request, env, ctx) {
               if (!fb || !fb.qid) continue;
               const isUn = fb.chosen === null || fb.chosen === undefined;
               if (!isUn && fb.correct !== false) continue;
-              const qq = await tutorBankQuestion(env, 'en', fb.qid);
-              if (!qq) continue;
+              let qq = await tutorBankQuestion(env, 'en', fb.qid);
+              if (!qq) qq = await tutorBankQuestion(env, 'en', fb.qid); // GW04-FIX-2 (GW04F-01 N6): one retry before the skip counts — the same transient-null class as the haveAtt branch above
+              if (!qq) { harvestSkips++; continue; }
               wrongQs.push({ qq: qq, chosen: isUn ? null : fb.chosen, cond: !isUn });
             }
           }
+          if (harvestSkips > 0) console.error(JSON.stringify({ event: 'acad_finish_repair_harvest_skips', skips: harvestSkips })); // GW04-FIX-1 (GW-04 Low 3): the skips are counted + logged; the repair still COMPLETES — its stored feedback is authoritative by R7-05's recorded design (the winner refuses 503 bank_incomplete instead)
           // Pack R15-01 (R14-01): the repair counter block rides
           // acadFinishCounters, exactly as the winner block does —
           // pre-R15 it repeated the same two bare whole-doc RMWs
@@ -33634,7 +33689,7 @@ async function handleRequest(request, env, ctx) {
               await acadHarvestMistakes(env, g.ne, mkR, nowR, function (doc) { // Pack R14-01 (R13-01): repair-path harvest rides the merge discipline (one call for the batch)
                 for (const w of wrongQs) {
                   if (w.cond && doc.items.some(function (i) { return i && i.qid === w.qq.id && !i.resolved; })) continue;
-                  acadQuizMistakeWrite(doc, w.qq, w.chosen, nowR); touchedR = true;
+                  if (acadQuizMistakeWrite(doc, w.qq, w.chosen, nowR, attemptId)) touchedR = true; // GW04-FIX-1 (GW-04 M4): the return value drives touchedR, so a fully-stamped re-run reports no change
                 }
                 return { changed: touchedR };
               });
@@ -33643,18 +33698,41 @@ async function handleRequest(request, env, ctx) {
           if (haveAtt) await acadRawDelete(env, akey);
           const readyR = await acadSnapshotAppend(env, g.ne).catch(function () { return null; });
           const finalResultR = Object.assign({}, stored, { readiness: readyR ? { score: readyR.score, components: readyR.components, history: readyR.history, gate: readyR.gate } : null });
-          try { await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: repToken, at: Date.now(), final: true, result: finalResultR }), 86400); } catch (e) {}
+          try { await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: repToken, at: Date.now(), final: true, result: finalResultR }), 86400); } catch (e) { console.error(JSON.stringify({ event: 'acad_finish_final_write_failed', path: 'repair' })); } // GW04-FIX-1 (GW-04 Low 1): a failed final write is logged PII-free, never swallowed; the result is still returned (the record stays non-final and a later call repairs again)
           return finalResultR;
         };
         const r5RepairFinish = async function (rec0) {
           let rec = rec0;
-          const settleUntil = Math.min((rec && typeof rec.at === 'number' ? rec.at : Date.now()) + 2000, r6WaitDeadline); // R6-DELTA D-QC3
+          // GW04-FIX-1 (GW-04 M5): a record carrying a FOREIGN
+          // repairToken younger than ~10 s means another repairer is
+          // live — join its loser poll instead of electing over it.
+          // GW04-FIX-1 (GW-04 Low 4): the settle window is also
+          // capped at now + 2500, so a future-dated/corrupt rec.at
+          // cannot stretch the settle poll to the shared deadline.
+          const freshForeignRepair = function (r) { const ageF = (r && typeof r.repairAt === 'number') ? Date.now() - r.repairAt : -Infinity; return !!(r && r.repairToken && ageF >= -2000 && ageF < 10000); }; // GW04-FIX-2 (GW04F-01 N3): the age is lower-bounded at -2000 (GW04F-02 deploy-gate condition, Low 3: the repair election put is claim-verify, not a compare-and-set on the repair token, so a 2 s clock-skew tolerance applies; the approved round used 0, and its -1 sentinel for a non-numeric repairAt moves to -Infinity so corrupt records still read as not fresh) — a future-dated repairAt (clock skew or a corrupt record) made the raw age negative, which the pre-fix test read as fresh, so every caller waited out the poll without ever electing
+          const joinRepairPoll = async function () {
+            // R6-LIVE-01: r6PollResult (20 s backoff + D1-history
+            // extension) replaces the flat 60 x 100 ms poll.
+            const pollR = await r6PollResult(20000, true);
+            if (pollR.result) return pollR.result;
+            return pollR.lastDone ? pollR.lastDone.result : null;
+          };
+          const settleUntil = Math.min((rec && typeof rec.at === 'number' ? rec.at : Date.now()) + 2000, Date.now() + 2500, r6WaitDeadline); // GW04-FIX-1 (Low 4) cap; R6-DELTA D-QC3 shared deadline retained
           while (Date.now() < settleUntil) {
             const cur = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
             if (r3Done(cur) && cur.final) return cur.result;
+            if (freshForeignRepair(cur)) return await joinRepairPoll(); // GW04-FIX-1 (M5): never race a live repairer
             if (r3Done(cur)) rec = cur;
             await new Promise(function (res) { setTimeout(res, 100); });
           }
+          // GW04-FIX-1 (GW-04 M5): one fresh re-read immediately
+          // before the election put — the record may have turned
+          // final, or gained a live foreign repairer, since the
+          // settle loop's last read; never blindly overwrite either.
+          const preElect = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
+          if (r3Done(preElect) && preElect.final) return preElect.result;
+          if (freshForeignRepair(preElect)) return await joinRepairPoll();
+          if (r3Done(preElect)) rec = preElect;
           const repToken = 'rep-' + Date.now().toString(36) + '-' + randHex(8);
           const repAt = Date.now();
           await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: rec.token || null, at: rec.at || repAt, final: false, result: rec.result, repairToken: repToken, repairAt: repAt }), 86400);
@@ -33668,13 +33746,7 @@ async function handleRequest(request, env, ctx) {
               else if (typeof confirm.repairAt === 'number' && confirm.repairAt > repAt) break;
             }
           }
-          if (!iAmRepairer) {
-            // R6-LIVE-01: r6PollResult (20 s backoff + D1-history
-            // extension) replaces the flat 60 x 100 ms poll.
-            const pollR = await r6PollResult(20000, true);
-            if (pollR.result) return pollR.result;
-            return pollR.lastDone ? pollR.lastDone.result : null;
-          }
+          if (!iAmRepairer) return await joinRepairPoll();
           return await r5ApplyCounters(rec.result, repToken);
         };
         let fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
@@ -33813,7 +33885,7 @@ async function handleRequest(request, env, ctx) {
         // onFirstCount) only when this attempt was not already
         // counted — the pre-R15 alreadyCounted guard's semantics.
         await acadFinishCounters(env, g.ne, att.lessonId, attemptId, { attemptId: attemptId, at: nowF, servedIds: att.servedIds, answers: att.answers || {}, score: score, total: total, correctCount: correctCount, route: route, timing: timing }, score, nowF, async function () {
-          if (wrongQs.length) { const mkB = await tutorLoadMistakes(env, g.ne); await acadHarvestMistakes(env, g.ne, mkB, nowF, function (doc) { for (const w of wrongQs) acadQuizMistakeWrite(doc, w.qq, w.chosen, nowF); return { changed: true }; }); } // Pack R14-01 (R13-01): the whole finish batch is ONE merge-disciplined harvest
+          if (wrongQs.length) { const mkB = await tutorLoadMistakes(env, g.ne); await acadHarvestMistakes(env, g.ne, mkB, nowF, function (doc) { for (const w of wrongQs) acadQuizMistakeWrite(doc, w.qq, w.chosen, nowF, attemptId); /* GW04-FIX-1 (GW-04 M4): stamp the harvest with this attempt id (block comment: code follows on this line) */ return { changed: true }; }); } // Pack R14-01 (R13-01): the whole finish batch is ONE merge-disciplined harvest
         });
         await acadRawDelete(env, akey);
         // Pack Line1FixA (F2): the readiness snapshot is
@@ -33824,7 +33896,7 @@ async function handleRequest(request, env, ctx) {
         // successful snapshot recomputes it from the same records.
         const ready = await acadSnapshotAppend(env, g.ne).catch(function () { return null; });
         const finalResult = Object.assign({}, resultBase, { readiness: ready ? { score: ready.score, components: ready.components, history: ready.history, gate: ready.gate } : null });
-        try { await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: myToken, at: Date.now(), final: true, result: finalResult }), 86400); } catch (e) {}
+        try { await acadRawPut(env, rkey, JSON.stringify({ state: 'done', token: myToken, at: Date.now(), final: true, result: finalResult }), 86400); } catch (e) { console.error(JSON.stringify({ event: 'acad_finish_final_write_failed', path: 'winner' })); } // GW04-FIX-1 (GW-04 Low 1, same-class extension): the winner's identical silent catch gets the same PII-free log
         return json(finalResult, 200, origin);
       }
       if (path === '/api/academy/review/answer' && request.method === 'POST') {
@@ -34011,9 +34083,28 @@ async function handleRequest(request, env, ctx) {
         const thread = await tutorThreadGet(env, g.ne);
         if (!thread.state || typeof thread.state !== 'object') thread.state = {};
         const quiz = { target: target, asked: 0, score: 0, streak: 0, difficulty: difficulty, served: [], currentQid: null, lang: 'en', uiLang: lang, startedAt: new Date().toISOString() };
-        const first = tutorQuizPick(tiersObj, g.ne, quiz);
+        let first = tutorQuizPick(tiersObj, g.ne, quiz);
         if (!first) return json({ ok: false, error: 'no_questions' }, 404, origin);
-        const q = await tutorBankQuestion(env, 'en', first); // R5-W2-02: fetch BEFORE persisting — a missing record 503s with NO orphan quiz state stored.
+        // GW04-FIX-1 (GW-04 Low 5): ban-and-re-pick (bounded: at
+        // most 8 bans per call) — the deterministic pick returns
+        // the same qid on every retry, so one broken bank record
+        // was a permanent 503 for this student; an unfetchable
+        // pick is now banned for this call and the next candidate
+        // is tried. Nothing is persisted on either failure, as
+        // before (R5-W2-02 fetch-before-persist).
+        let q = await tutorBankQuestion(env, 'en', first); // R5-W2-02: fetch BEFORE persisting — a missing record 503s with NO orphan quiz state stored.
+        if (!q) q = await tutorBankQuestion(env, 'en', first); // GW04-FIX-2 (GW04F-01 N2): ONE retry of the same qid before any ban — tutorBankQuestion returns null on ANY error (its index/module reads swallow faults to null), so a transient failure is indistinguishable from a missing record and must not ban a healthy question
+        const bannedStart = [];
+        while (!q && bannedStart.length < 8) {
+          bannedStart.push(first);
+          console.error(JSON.stringify({ event: 'tutor_quiz_bank_ban', route: 'start', qid: first })); // GW04-FIX-2 (GW04F-01 N2): every ban is logged with its qid, never silent
+          const probeQuizStart = Object.assign({}, quiz, { served: quiz.served.concat(bannedStart) });
+          const nextFirst = tutorQuizPick(tiersObj, g.ne, probeQuizStart);
+          if (!nextFirst) break;
+          first = nextFirst;
+          q = await tutorBankQuestion(env, 'en', first);
+          if (!q) q = await tutorBankQuestion(env, 'en', first); // GW04-FIX-2 (GW04F-01 N2): the same one-retry rule for every re-picked candidate
+        }
         if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         quiz.currentQid = first; quiz.served.push(first);
         thread.state.quiz = quiz;
@@ -34039,7 +34130,7 @@ async function handleRequest(request, env, ctx) {
         if (!quiz || quiz.currentQid !== qid) return json({ ok: false, error: 'no_active_quiz_question' }, 409, origin);
         const q = await tutorBankQuestion(env, 'en', qid); // GV-FIX-3 (QUIZ-EN-ONLY): bank reads are always English; the student UI/feedback language is kept separately (uiLang).
         if (!q) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
-        const grade = await tutorGradeBankAnswer(env, g.ne, q, chosen, Date.now(), true); // R5-W2-02: mistake write DEFERRED (grade._pendingMk) until the next-question fetch succeeds — a bank_incomplete 503 leaves no grade side-effect, so the retry re-grades cleanly.
+        const grade = await tutorGradeBankAnswer(env, g.ne, q, chosen, Date.now(), true, 'gk:' + String(quiz.startedAt || '') + ':' + quiz.asked + ':' + qid + ':' + chosen); // GW04-FIX-1 (GW-04 Low 6): attempt-scoped gradeKey derived ONLY from stored-thread-stable values (quiz.startedAt, the pre-increment quiz.asked, qid, chosen) — a retry after a thread-put failure recomputes the same key, so the re-grade no-ops while the route still advances // R5-W2-02: mistake write DEFERRED (grade._pendingMk) until the next-question fetch succeeds — a bank_incomplete 503 leaves no grade side-effect, so the retry re-grades cleanly.
         quiz.asked++;
         if (grade.correct) { quiz.score++; quiz.streak++; if (quiz.streak >= 2) { quiz.difficulty = Math.min(3, quiz.difficulty + 1); quiz.streak = 0; } }
         else { quiz.streak = 0; quiz.difficulty = Math.max(1, quiz.difficulty - 1); }
@@ -34056,8 +34147,36 @@ async function handleRequest(request, env, ctx) {
         }
         const snapQ2 = await tutorStudentSnapshot(env, g.ne);
         const tiersObj2 = await tutorQuizTiers(env, 'en', g.ne, snapQ2);
-        const nextQid = tiersObj2 ? tutorQuizPick(tiersObj2, g.ne, quiz) : null;
-        if (!nextQid) {
+        // GW04-FIX-1 (GW-04 Low 5): ban-and-re-pick — the pick is
+        // deterministic, so a qid whose bank fetch returns null
+        // would be re-picked on every retry and 503 this student
+        // forever. Resolve pick+fetch (bounded: at most 8 bans per
+        // call) BEFORE branching: an unfetchable pick is banned for
+        // this call and the next candidate is tried; when nothing
+        // fetchable remains, the quiz ends early below with its
+        // progress kept (the pre-fix code 503'd permanently instead).
+        // GW04-FIX-2 (GW04F-01 N2) splits that last case: when any
+        // candidate was banned along the way, the failure may be a
+        // transient bank fault rather than an exhausted pool, so
+        // the route answers the retryable 503 with the thread
+        // untouched instead of persisting an early end; each
+        // candidate also gets ONE retry before its ban, and every
+        // ban is logged with its qid.
+        let nextQid = tiersObj2 ? tutorQuizPick(tiersObj2, g.ne, quiz) : null;
+        let nq = null;
+        const bannedNext = [];
+        while (nextQid && !nq) {
+          nq = await tutorBankQuestion(env, 'en', nextQid); // fetch BEFORE the thread put — a null here never reaches the stored thread as an advance
+          if (!nq) nq = await tutorBankQuestion(env, 'en', nextQid); // GW04-FIX-2 (GW04F-01 N2): ONE retry of the same qid before any ban — a transient null must not ban a healthy question
+          if (nq) break;
+          if (bannedNext.length >= 8) { nextQid = null; break; }
+          bannedNext.push(nextQid);
+          console.error(JSON.stringify({ event: 'tutor_quiz_bank_ban', route: 'answer', qid: nextQid })); // GW04-FIX-2 (GW04F-01 N2): every ban is logged with its qid, never silent
+          const probeQuiz2 = Object.assign({}, quiz, { served: (quiz.served || []).concat(bannedNext) });
+          nextQid = tiersObj2 ? tutorQuizPick(tiersObj2, g.ne, probeQuiz2) : null;
+        }
+        if ((!nextQid || !nq) && bannedNext.length) return json({ ok: false, error: 'bank_incomplete' }, 503, origin); // GW04-FIX-2 (GW04F-01 N2): candidates EXISTED but none could be fetched (at least one ban, nothing landed) — restore the pre-F7 contract for exactly this case: a retryable 503 with the thread untouched (no pendingMk persist, no thread put). Genuine exhaustion (no pick at all, zero bans) still ends the quiz below.
+        if (!nextQid || !nq) {
           if (grade._pendingMk) { try { await acadHarvestMistakes(env, g.ne, grade._mkBase || { items: [], totalEver: 0, resolvedEver: 0 }, Date.now(), function (doc) { doc.items = JSON.parse(JSON.stringify(grade._pendingMk.items)); doc.totalEver = grade._pendingMk.totalEver; doc.resolvedEver = grade._pendingMk.resolvedEver; return { changed: true }; }); } catch (e) {} } // Pack R14-01 (R13-01): the deferred write rides the merge discipline against its pre-grade base — pre-R14 it whole-doc put the deferred doc
           const summary = { asked: quiz.asked, score: quiz.score, target: quiz.target, pct: Math.round(quiz.score / Math.max(1, quiz.asked) * 100), endedEarly: true };
           thread.state.quiz = null;
@@ -34069,8 +34188,6 @@ async function handleRequest(request, env, ctx) {
         quiz.currentQid = nextQid; quiz.served.push(nextQid);
         thread.state.quiz = quiz;
         thread.messages.push({ role: 'assistant', text: fbText, at: new Date().toISOString(), citations: [q.lessonId], kind: 'quiz' });
-        const nq = await tutorBankQuestion(env, 'en', nextQid); // R5-W2-02: fetch BEFORE the thread put — on null, 503 with the stored thread byte-identical (no advance, no feedback message), so a retry works.
-        if (!nq) return json({ ok: false, error: 'bank_incomplete' }, 503, origin);
         if (grade._pendingMk) { try { await acadHarvestMistakes(env, g.ne, grade._mkBase || { items: [], totalEver: 0, resolvedEver: 0 }, Date.now(), function (doc) { doc.items = JSON.parse(JSON.stringify(grade._pendingMk.items)); doc.totalEver = grade._pendingMk.totalEver; doc.resolvedEver = grade._pendingMk.resolvedEver; return { changed: true }; }); } catch (e) {} } // Pack R14-01 (R13-01): the deferred write rides the merge discipline against its pre-grade base — pre-R14 it whole-doc put the deferred doc
         await tutorThreadPut(env, g.ne, thread, g.ent.enrolment);
         return json({ ok: true, correct: grade.correct, correctKey: grade.correctKey, explain: grade.explain, options: grade.options, done: false, next: tutorQuestionPayload(nq), progress: { asked: quiz.asked, score: quiz.score, target: quiz.target } }, 200, origin);
