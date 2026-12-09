@@ -6222,7 +6222,30 @@ async function ebBrainDoorProvision(env, consumer, rotate) {
       return { status: 200, body: { ok: true, consumer: consumer, secret: secret, mintedAt: mintedAt } };
     }
   }
-  return { status: 409, body: { ok: false, error: 'in_flight' } };
+  /* GW-FIX-1 M6: exhaustion does NOT prove our put never landed —
+     KV verify reads can lag behind a landed write, stranding a
+     secret the caller never saw; and under rotate, a loser's retry
+     can overwrite a winner's already-returned secret (last-writer-
+     wins — the winner's 200 is then stale, an exposure this code
+     now states instead of hiding). One FINAL fresh re-read before
+     declaring in_flight: if it shows OUR secret, the provision did
+     land and is reported honestly as success; if it shows a
+     DIFFERENT secret for this consumer, a concurrent writer won —
+     say so explicitly; only a still-absent/unreadable entry keeps
+     the in_flight shape, now flagged landedUnverifiedPossible so
+     the operator knows a rotate may be needed to recover. A full
+     fix (never stranding a landed secret) needs a storage-level
+     CAS the KV posture does not offer — documented, not faked. */
+  await wsafRmwPause(400);
+  const bdFinal = await brainDoorCfg(env);
+  const bdFinalEntry = (bdFinal && bdFinal.consumers) ? bdFinal.consumers[consumer] : null;
+  if (bdFinalEntry && bdFinalEntry.secret === secret) {
+    try { await ebEmit(env, 'braindoor.provision', { consumer: consumer, rotate: !!rotate }, { source: 'brain-door' }); } catch (e) {}
+    return { status: 200, body: { ok: true, consumer: consumer, secret: secret, mintedAt: mintedAt, verifiedLate: true } };
+  }
+  try { console.error(JSON.stringify({ event: 'gw_braindoor_unverified', consumer: consumer, rotate: !!rotate, superseded: !!(bdFinalEntry && bdFinalEntry.secret) })); } catch (e) {}
+  if (bdFinalEntry && typeof bdFinalEntry.secret === 'string' && bdFinalEntry.secret) return { status: 409, body: { ok: false, error: 'provision_superseded', consumer: consumer } };
+  return { status: 409, body: { ok: false, error: 'in_flight', landedUnverifiedPossible: true } };
   } finally { await wsafGuardRelease(env, 'provision:braindoor', bdLock); }
 }
 /* GET /api/admin/eb/braindoor/status handler (owner session):
@@ -6718,7 +6741,7 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
   const calBeforeViewings = items.length;
   try {
     const keys = await listAllKeys(env, 'viewing:', 1000);
-    coverage.viewings = { scanned: keys.length, capped: keys.length >= 1000 }; // Pack R3-W1 (R3-W-08): the scan's 1000-key cap was hit
+    coverage.viewings = { scanned: keys.length, capped: keys.length >= 1000 }; // Pack R3-W1 (R3-W-08): the scan's 1000-key cap was hit. GW-FIX-1 L7 disposition: scanned counts RAW keys including viewing:<id>:aibrief side keys, so capped can flip at ~500 real viewings — CONSERVATIVE BY DESIGN and kept: listAllKeys truncates on raw keys, so the scan genuinely may be incomplete at that point; the count is a raw-key count, not a viewing count.
     for (const k of keys) {
       const name = String((k && k.name) || k);
       const id = name.slice('viewing:'.length);
@@ -6731,7 +6754,7 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       if (!inWin(start)) continue;
       items.push({ start: new Date(start).toISOString(), end: new Date(start + EB4_POINT_SPAN_MS).toISOString(), kind: 'booking', title: 'Viewing — ' + String(v.name || v.email || id) + (v.listingId ? ' · ' + v.listingId : ''), ref: 'viewing:' + (v.id || id), leadRef: null, email: v.email || '' });
     }
-  } catch (e) {}
+  } catch (e) { coverage.viewings = { scanned: 0, capped: false, error: true }; } // GW-FIX-1 M8: a failed scan is an ERROR, never a clean empty day (was: catch {} fell through to {scanned:0,capped:false})
   counts.viewings = items.length - calBeforeViewings; if (!coverage.viewings) coverage.viewings = { scanned: 0, capped: false };
   /* tasks (task:) */
   const calBeforeTasks = items.length;
@@ -6748,7 +6771,7 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       if (!inWin(start)) continue;
       items.push({ start: new Date(start).toISOString(), end: null, kind: 'task', title: String(t.text || 'Task'), ref: 'task:' + (t.id || name.slice('task:'.length)), leadRef: t.ref || null, email: t.email || '' });
     }
-  } catch (e) {}
+  } catch (e) { coverage.tasks = { scanned: 0, capped: false, error: true }; } // GW-FIX-1 M8
   counts.tasks = items.length - calBeforeTasks; if (!coverage.tasks) coverage.tasks = { scanned: 0, capped: false };
   /* promises (eb:promise:, open with dueAt) */
   const calBeforePromises = items.length;
@@ -6764,7 +6787,7 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       if (!inWin(start)) continue;
       items.push({ start: new Date(start).toISOString(), end: null, kind: 'promise', title: String(r.quote || 'Promise'), ref: 'promise:' + r.id, leadRef: r.leadRef || null, email: '' });
     }
-  } catch (e) {}
+  } catch (e) { coverage.promises = { scanned: 0, capped: false, error: true }; } // GW-FIX-1 M8
   counts.promises = items.length - calBeforePromises; if (!coverage.promises) coverage.promises = { scanned: 0, capped: false };
   items.sort(function (a, b) { return String(a.start).localeCompare(String(b.start)) || String(a.ref).localeCompare(String(b.ref)); });
   /* conflict detection: overlapping [start, end) pairs; point items
@@ -6799,7 +6822,7 @@ async function eb4Calendar(env, fromISO, toISO, opts) {
       }
     }
   }
-  return { ok: true, generatedAt: new Date().toISOString(), from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), items: items, conflicts: conflicts, truncated: !!(coverage.viewings.capped || coverage.tasks.capped || coverage.promises.capped), counts: counts, coverage: coverage }; // Pack R3-W1 (R3-W-08): additive coverage fields; items/conflicts computation unchanged
+  return { ok: true, generatedAt: new Date().toISOString(), from: new Date(fromMs).toISOString(), to: new Date(toMs).toISOString(), items: items, conflicts: conflicts, truncated: !!(coverage.viewings.capped || coverage.tasks.capped || coverage.promises.capped || coverage.viewings.error || coverage.tasks.error || coverage.promises.error), partial: !!(coverage.viewings.error || coverage.tasks.error || coverage.promises.error), counts: counts, coverage: coverage }; // GW-FIX-1 M8: a failed scan reports truncated+partial, never clean-empty (additive fields on top of Pack R3-W1 R3-W-08)
 }
 /* --- Facts assembly (Part 1, deterministic — NO model) ---
    Windows (documented): morning = since yesterday 17:00 Vancouver;
@@ -6916,8 +6939,8 @@ async function eb4BriefFacts(env, kind, opts) {
     const cal = await eb4Calendar(env, new Date(dayStart).toISOString(), new Date(dayEnd).toISOString(), { examMode: exam });
     let calItems = cal.items;
     if (exam) calItems = calItems.filter(function (it) { return it.kind === 'booking'; });
-    facts.calendar = { items: calItems.slice(0, 10), conflicts: cal.conflicts, source: 'eb4Calendar() — viewing:/task:/eb:promise: merge' };
-  } catch (e) { facts.calendar = { items: [], conflicts: [], source: 'eb4Calendar() — read failed' }; }
+    facts.calendar = { items: calItems.slice(0, 10), conflicts: cal.conflicts, partial: cal.partial === true, coverage: cal.coverage || null, source: 'eb4Calendar() — viewing:/task:/eb:promise: merge' + (cal.partial ? ' — PARTIAL: at least one source failed to scan, so a short or empty items list does NOT prove a free day' : '') }; // GW-FIX-2 (GW-01 M8 Low): surface the M8 partial/coverage — this caller previously dropped them, so a failed scan still read as a clean, complete day to the brain (the /api/admin/eb/calendar caller returns cal verbatim and already carries both fields)
+  } catch (e) { facts.calendar = { items: [], conflicts: [], partial: true, failed: true, source: 'eb4Calendar() — read failed' }; } // GW-FIX-3 (GWFIX-02 L1): the failure fallback carries the same partial signal as the success path — an empty items list here is a FAILED read, never a clean empty day
   if (exam) {
     const wd = eb4VanParts(nowMs).weekday;
     facts.studyBlock = { window: 'Mon–Thu 19:00–21:00 Vancouver', todayIsStudyDay: ['Mon', 'Tue', 'Wed', 'Thu'].indexOf(wd) !== -1, source: 'owner study plan (Mon–Thu 19:00–21:00) + examMode' };
@@ -17418,6 +17441,15 @@ function acadD1(env) {
   return (db && typeof db.prepare === 'function') ? db : null;
 }
 function acadD1Exp(ttlSeconds) { return (typeof ttlSeconds === 'number' && ttlSeconds > 0) ? Date.now() + Math.round(ttlSeconds * 1000) : null; }
+/* GW-FIX-3 (GWFIX-02 H1): the finish-claim time base. expires_at
+   values are acadD1Exp() outputs = epoch MILLISECONDS (Date.now()
+   + ttlSeconds * 1000), and acadExpired(row, now) is always called
+   with a millisecond now (Date.now() at its call sites). The
+   expired-row claim leg in acadFinishClaimAtomic therefore binds
+   a millisecond now too — via THIS helper, so the leg's unit is
+   tied to the store's unit by construction rather than by a raw
+   Date.now() at the call site. (Unit proof: CENSUS-3.md, H1.) */
+function acadD1Now() { return Date.now(); }
 function acadJParse(s) { if (typeof s !== 'string') return null; try { return JSON.parse(s); } catch (e) { return null; } }
 function acadExpired(row, now) { return !!row && row.expires_at !== null && row.expires_at !== undefined && Number(row.expires_at) <= now; }
 
@@ -17946,6 +17978,246 @@ async function acadStoreDelete(env, key) {
    concurrent writer's contribution, and neither outcome depends on a
    post-write read being fresh. Non-D1 deployments return
    ACAD_STORE_MISS and keep the legacy protocol byte-for-byte. */
+/* ================= Pack GW-FIX-1 (Claude reviews GW-01/GW-02) =================
+   gwIncompleteError: the typed, PII-free signal GW-01 M2 requires —
+   a sync commit that exhausts its rounds WITHOUT persisting must
+   never return a success-shaped merged doc. Callers (the progress-
+   sync handler) turn this into a non-ok 503 response.
+   GW-FIX-2 (GW-01 M2 Low): renamed from gwUncommittedError /
+   GW_UNCOMMITTED / sync_uncommitted — "uncommitted" overclaimed:
+   in acadStoreMergeMistakes, per-item writes from earlier rounds
+   may already have landed when exhaustion hits. The commit is
+   INCOMPLETE, not rolled back; partial:true records exactly that,
+   and both merges are idempotent, so the client's retry converges.
+   (No consumer outside this file reads the old names — verified by
+   full-tree grep; the academy client branches only on HTTP status.) */
+/* GW-FIX-3 (GWFIX-02 M2): what the gw_*_failed log lines may carry
+   as `msg`. The GWFIX-01 verdict asked for a message field for
+   diagnostics; the GWFIX-02 verdict showed free text is not
+   provably PII-free (a store key embeds the student email —
+   acfinish:<email>:<attempt> — and V8 JSON.parse messages carry
+   source snippets). So the message is included ONLY for the
+   enumerable system classes these paths can actually throw, whose
+   texts are platform-generated and carry no bound values: D1
+   errors (D1_ERROR: ..., including the wrapped 'no such table:
+   <name>' form), bare schema errors (no such table: <name> —
+   table names only), KV daily-cap errors, and our own
+   gw_incomplete:<fn>. Even then it passes through brainRedactPii
+   (emails/phones scrubbed) before the 120-char cut, so a platform
+   message that ever did embed an address still cannot write one
+   to the log. GW-FIX-4 (GWFIX-03 verdict, Low 1): brainRedactPii's
+   address pattern is ASCII-only, so an address with a non-ASCII
+   local part, or one with an apostrophe (which that pattern trims
+   to a dangling fragment), could survive the scrub in part; the
+   message therefore FIRST passes a catch-all that replaces every
+   token containing '@' (tokens are split on whitespace and
+   colons) with [email], and brainRedactPii runs after it — its
+   phone scrub is unaffected, and any residual ASCII shape is
+   still covered. Anything else collapses to `err` (the error's name)
+   plus the pre-existing code/cap fields: name and code are class
+   vocabulary, never values. Diagnostics are preserved where they
+   exist in practice — cap exhaustion and schema absence, the
+   failure classes these paths produce, keep their full message. */
+function gwLogMsg(e) {
+  const m = String((e && e.message) || e || '');
+  if (!m) return '';
+  if (/^D1_ERROR\b/.test(m) || /^no such table: [A-Za-z0-9_.]+$/.test(m) || /^KV (get|put|delete|list)\(\) limit exceeded/.test(m) || /^gw_incomplete:[A-Za-z0-9_]+$/.test(m)) return brainRedactPii(m.replace(/[^\s:]*@[^\s:]*/g, '[email]')).slice(0, 120);
+  return '';
+}
+function gwErrName(e) { return (e && e.name) ? String(e.name).slice(0, 40) : null; }
+function gwIncompleteError(fnName) {
+  const e = new Error('gw_incomplete:' + fnName);
+  e.code = 'GW_INCOMPLETE'; e.partial = true;
+  try { console.error(JSON.stringify({ event: 'gw_incomplete', fn: fnName })); } catch (e2) {}
+  return e;
+}
+/* GW-01 H1: contact existence for crm/merge. A contact exists when
+   it has a cmeta record OR appears in any of the contact universes
+   buildContactsFresh builds from — idx:users (user: records),
+   idx:leads (lead: records, matched on their email field) or the
+   viewings index. cmeta is created lazily, so cmeta absence alone
+   must never 404 an ordinary duplicate pair. */
+async function gwContactExists(env, from, to, sRaw0, tRaw0) {
+  if (sRaw0 || tRaw0) return true;
+  /* GW-FIX-2 (GW-01 H1 Low): THREE-state outcome. true = found;
+     false = every leg searched cleanly and the pair is nowhere;
+     null = a leg ERRORED or the leads scan hit its cap, so "not
+     found" would be a guess — the caller answers a retryable 503
+     instead of reporting not_found during a KV outage (the legs
+     previously swallowed every error into false). The leads leg is
+     capped at 1000 record reads (the viewings leg already caps at
+     500); a truncated scan counts as partial, never as a clean
+     miss. A leads-by-email index would remove the scan entirely;
+     it belongs to an index/schema pack, not this fix round. */
+  /* GW-FIX-3 (GWFIX-02 M1): the GW-FIX-2 scan ORDER and fetch
+     shape were wrong (oldest-first, sequential) — see the note
+     inside the leads leg below; the three-state contract above
+     is unchanged. */
+  let gwPartial = false;
+  try { const uids = await idxGetMerged(env, 'users', 'user:'); if (uids && uids.some(function (uid) { return normEmail(uid) === from || normEmail(uid) === to; })) return true; } catch (e) { gwPartial = true; }
+  try {
+    const lids = await idxGetMerged(env, 'leads', 'lead:');
+    const lidList = lids || [];
+    if (lidList.length > 1000) gwPartial = true;
+    /* GW-FIX-3 (GWFIX-02 M1): scan NEWEST-first — idx arrays are
+       oldest-first (the codebase's PK4 note), so the window is the
+       list's TAIL, reversed. GW-FIX-2 scanned slice(0, 1000): the
+       OLDEST 1000, so a recent lead-only pair (the realistic
+       duplicate) was never reached once the index grew past the
+       cap — and 1000 sequential reads could hit the invocation's
+       subrequest wall long before the tail. The records are now
+       bulk-fetched in chunks of 100 (the PM5 pattern: one
+       subrequest per chunk, per-key fallback if the binding
+       declines a bulk get), so the full 1000-record window costs
+       at most 10 subrequests. Spill exactness: a lead whose
+       record lives ONLY in the spill overflow (manifest mode
+       'data') is invisible to a raw KV bulk get, so those ids —
+       and only those — are read through siteKvGet; when the
+       bridge state cannot be determined (bridge configured but
+       its manifest unavailable), the whole window falls back to
+       per-key siteKvGet, the pre-GW-FIX-3 path. A per-key failure
+       marks the leg partial, exactly as before. */
+    const scanIds = lidList.slice(-1000).reverse();
+    let spillData = null;
+    try {
+      const scfg = await siteSpillCfg(env);
+      if (!scfg) spillData = new Set();
+      else {
+        const sman = await siteSpillManifest(env, 'lead', false);
+        if (sman && sman.entries) {
+          spillData = new Set();
+          const snow = Date.now();
+          for (const sid of Object.keys(sman.entries)) { const se = sman.entries[sid]; if (se && se.mode === 'data' && !(se.expMs && se.expMs <= snow)) spillData.add(sid); }
+        }
+      }
+    } catch (e) { spillData = null; }
+    if (spillData === null) {
+      for (const lid of scanIds) { const l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }); if (l && (normEmail(l.email || '') === from || normEmail(l.email || '') === to)) return true; }
+    } else {
+      for (let ci = 0; ci < scanIds.length; ci += 100) {
+        const chunk = scanIds.slice(ci, ci + 100);
+        const plain = chunk.filter(function (lid) { return !spillData.has(lid); });
+        let got = null;
+        if (plain.length) { try { const r = await env.LEADS.get(plain.map(function (lid) { return 'lead:' + lid; }), { type: 'json' }); if (r && typeof r.get === 'function') got = r; } catch (e) { got = null; } }
+        for (const lid of chunk) {
+          let l = null;
+          if (!got || spillData.has(lid)) { try { l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }); } catch (e) { gwPartial = true; continue; } }
+          else l = got.get('lead:' + lid) || null;
+          if (l && (normEmail(l.email || '') === from || normEmail(l.email || '') === to)) return true;
+        }
+      }
+    }
+  } catch (e) { gwPartial = true; }
+  try { const vrecs = await vidxMergedRecords(env, 500); if (Array.isArray(vrecs) && vrecs.some(function (v) { return v && (normEmail(v.email || '') === from || normEmail(v.email || '') === to); })) return true; } catch (e) { gwPartial = true; }
+  return gwPartial ? null : false;
+}
+/* GW-01 M7: the lead-PATCH attempt-0 pre-put re-read. Returns the
+   fresh base when the record changed since the caller's capture
+   (changed:true), the caller's own record when it did not. */
+async function gwLeadPatchReRead(env, key, raw0, hash0, fallbackRec) {
+  const raw = await siteKvGet(env, key);
+  if (raw === raw0) return { rec: fallbackRec, raw: raw, hash: hash0, changed: false };
+  let rec = null;
+  try { rec = raw ? JSON.parse(raw) : null; } catch (e) { rec = null; }
+  return { rec: rec, raw: raw, hash: raw ? await sha256hex(raw) : null, changed: true };
+}
+/* GW-02 M3: brief no-attempt poll for quiz/finish. Reads the result
+   record at most 5 times (~100 ms apart). The caller extends to the
+   full r6 poll ONLY when this returns sawClaim/lastDone (a claim or
+   done record was actually seen) — a genuinely absent attempt costs
+   ~5 reads, not the full window. readFn returns the parsed record
+   or null; doneFn decides the done shape (the handler's r3Done). */
+async function gwFinishBriefPoll(readFn, sleepFn, doneFn) {
+  let sawClaim = false, lastDone = null, reads = 0;
+  for (let i = 0; i < 5; i++) {
+    if (i > 0) await sleepFn(100);
+    reads++;
+    const pr = await readFn();
+    if (doneFn(pr)) return { result: pr.result, sawClaim: sawClaim, lastDone: lastDone, reads: reads };
+    if (pr && pr.state === 'claimed') sawClaim = true;
+    if (pr && pr.state === 'done') lastDone = pr;
+  }
+  return { result: null, sawClaim: sawClaim, lastDone: lastDone, reads: reads };
+}
+/* GW-02 M4: atomic finish claim on the EXISTING D1 finish_records
+   family (Pack R7-B1 — acfinish:* DOES have a D1 family in this
+   base). INSERT ... ON CONFLICT (email, attempt_id) DO NOTHING +
+   changes check: exactly one racer can insert the claim row, so
+   exactly one winner proceeds to the counter writes. Returns true
+   (claim won), false (a claim/result row already exists — caller
+   joins the loser poll and must NOT overwrite it), or
+   ACAD_STORE_MISS when D1/the table is unavailable (caller falls
+   back to the legacy settle-and-observe claim, unchanged). */
+async function acadFinishClaimAtomic(env, key, valueStr, ttlSeconds) {
+  const db = acadD1(env);
+  if (!db) return ACAD_STORE_MISS;
+  const p = acadParseKey(key);
+  if (!p || p.fam !== 'finish' || typeof valueStr !== 'string') return ACAD_STORE_MISS;
+  try {
+    /* GW-FIX-3 (GWFIX-02 L5): ambiguous-commit note — if this
+       .run() throws AFTER the row actually landed, our own claim
+       row exists and a retry of the same (email, attempt) loses
+       to it (insert conflict; the live-row expiry leg cannot
+       match) until the claim goes stale at the 120 s
+       freshForeignClaim window, when the takeover leg can
+       proceed. Accepted: the retry's loser poll observes the
+       standing claim and converges; a double win is impossible
+       because the insert is conflict-guarded. */
+    const r = await db.prepare('INSERT INTO finish_records (email, attempt_id, doc_json, expires_at) VALUES (?,?,?,?) ON CONFLICT (email, attempt_id) DO NOTHING').bind(p.email, p.attempt, valueStr, acadD1Exp(ttlSeconds)).run();
+    if (r && r.meta && r.meta.changes === 1) return true;
+    /* GW-FIX-2 (GW-02 M4 expiry Low): the insert also conflicts with
+       an EXPIRED-but-unpurged row. Readers filter such a row out
+       (acadExpired), so it is no claim at all — yet it blocked the
+       insert, and the parsed-read takeover never sees it. Claim the
+       dead row directly: this UPDATE lands only while the stored
+       row is still expired (expires_at in the past), so a live
+       winner's fresh row can never be taken by this leg. */
+    const r2 = await db.prepare('UPDATE finish_records SET doc_json = ?, expires_at = ? WHERE email = ? AND attempt_id = ? AND expires_at IS NOT NULL AND expires_at <= ?').bind(valueStr, acadD1Exp(ttlSeconds), p.email, p.attempt, acadD1Now()).run();
+    return !!(r2 && r2.meta && r2.meta.changes === 1);
+  } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; }
+}
+/* GW-02 M4 companion: atomic takeover of a STALE finish claim
+   (the legacy path could overwrite a claim older than the 120 s
+   freshForeignClaim window; the atomic insert alone would have
+   blocked that recovery for the row's TTL). CAS on the exact
+   stored doc_json: the takeover lands only on the stale claim the
+   caller actually read. Returns true/false/ACAD_STORE_MISS like
+   acadFinishClaimAtomic. */
+async function acadFinishClaimTakeover(env, key, expectedStr, newStr, ttlSeconds) {
+  const db = acadD1(env);
+  if (!db) return ACAD_STORE_MISS;
+  const p = acadParseKey(key);
+  if (!p || p.fam !== 'finish' || typeof expectedStr !== 'string' || typeof newStr !== 'string') return ACAD_STORE_MISS;
+  try {
+    const r = await db.prepare('UPDATE finish_records SET doc_json = ?, expires_at = ? WHERE email = ? AND attempt_id = ? AND doc_json = ?').bind(newStr, acadD1Exp(ttlSeconds), p.email, p.attempt, expectedStr).run();
+    return !!(r && r.meta && r.meta.changes === 1);
+  } catch (e) { if (/no such table: finish_records/.test(String((e && e.message) || e))) return ACAD_STORE_MISS; throw e; }
+}
+/* GW-01 L6: D1-bindable normalisation for the trap/chosen columns.
+   Writers can carry booleans/objects there (r3SanitizeMistakeItem
+   passes trap/chosen through untouched, and the bank's trap is a
+   string while a client sync can present anything) — D1 binding
+   throws on boolean/object values, so: strings pass, booleans and
+   numbers become bindable primitives, anything else is serialised.
+   GW-FIX-2 (GW-01 L6): NaN/Infinity are numbers but NOT bindable —
+   they coerce to null; strings are capped at 1000 chars at this
+   column boundary (item_json keeps the full item verbatim; the
+   trap/chosen columns are lookup copies). */
+/* GW-FIX-3 (GWFIX-02 L2): the 1000-char cut is code-point-safe —
+   a plain slice can split a surrogate pair and store a lone high
+   surrogate in the column; a dangling high surrogate at the cut
+   point is dropped (999 chars). Census (CENSUS-3.md, L2): the
+   trap/chosen columns are never read back — every mistake_items
+   SELECT projects item_json only — so the cap cannot break any
+   comparison against a full value; the columns are write-only
+   lookup copies, exactly as the GW-FIX-2 note above says. */
+function gwMistColVal(v) {
+  if (v === undefined || v === null) return null;
+  if (typeof v === 'number') return isFinite(v) ? v : null;
+  if (typeof v === 'string') { if (v.length <= 1000) return v; const gwCut = v.slice(0, 1000); return (gwCut.charCodeAt(999) >= 0xD800 && gwCut.charCodeAt(999) <= 0xDBFF) ? gwCut.slice(0, 999) : gwCut; }
+  if (typeof v === 'boolean') return v ? 1 : 0;
+  try { return JSON.stringify(v); } catch (e) { return null; }
+}
 async function acadStoreCasDoc(env, key, expectedStr, newStr) {
   const db = acadD1(env);
   if (!db) return ACAD_STORE_MISS;
@@ -17958,8 +18230,9 @@ async function acadStoreCasDoc(env, key, expectedStr, newStr) {
   const r2 = await db.prepare('UPDATE progress SET doc_json = ? WHERE email = ? AND doc_json = ?').bind(newStr, p.email, expectedStr).run();
   return !!(r2 && r2.meta && r2.meta.changes === 1);
 }
+/* GW-FIX-1 L6: trap/chosen normalised to D1-bindable values via gwMistColVal (was: bound raw). */
 function acadMistCols(it) {
-  return [it.qid || null, it.lessonId || null, it.moduleId || null, it.concept || null, (it.trap === undefined ? null : it.trap), (it.chosen === undefined ? null : it.chosen), (typeof it.at === 'number' ? it.at : null), (typeof it.stage === 'number' ? it.stage : null), (typeof it.dueAt === 'number' ? it.dueAt : null), (typeof it.streak === 'number' ? it.streak : null), (typeof it.resolved === 'boolean' ? (it.resolved ? 1 : 0) : null), (typeof it.resolvedAt === 'number' ? it.resolvedAt : null), (typeof it.reviews === 'number' ? it.reviews : null), JSON.stringify(it)];
+  return [it.qid || null, it.lessonId || null, it.moduleId || null, it.concept || null, gwMistColVal(it.trap), gwMistColVal(it.chosen), (typeof it.at === 'number' ? it.at : null), (typeof it.stage === 'number' ? it.stage : null), (typeof it.dueAt === 'number' ? it.dueAt : null), (typeof it.streak === 'number' ? it.streak : null), (typeof it.resolved === 'boolean' ? (it.resolved ? 1 : 0) : null), (typeof it.resolvedAt === 'number' ? it.resolvedAt : null), (typeof it.reviews === 'number' ? it.reviews : null), JSON.stringify(it)];
 }
 async function acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResolvedEver) {
   const db = acadD1(env);
@@ -17973,12 +18246,12 @@ async function acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResol
     const roll = await db.prepare('SELECT total_ever, resolved_ever FROM mistakes_rollup WHERE email = ?').bind(p.email).first();
     const res = await db.prepare('SELECT idx, item_json FROM mistake_items WHERE email = ? ORDER BY idx ASC').bind(p.email).all();
     const rows = (res && res.results) || [];
-    const curItems = rows.map(function (r) { return acadJParse(r.item_json); }).filter(function (x) { return !!x; });
+    const curByQid = new Map();
+    const curItems = [];
+    for (const r of rows) { const it = acadJParse(r.item_json); if (!it) continue; curItems.push(it); if (typeof it.qid === 'string' && !curByQid.has(it.qid)) curByQid.set(it.qid, { idx: r.idx, json: r.item_json }); } // GW-FIX-1 M3: parse inside the SAME loop that builds curByQid — a bad item_json row is skipped here, so rows and items can never misalign (was: rows.map().filter() + positional rows.forEach pairing)
     const curDoc = { items: curItems, totalEver: roll ? roll.total_ever : 0, resolvedEver: roll ? roll.resolved_ever : 0 };
     const merged = r3MergeMistakes(curDoc, incItems, incTotalEver, incResolvedEver);
     lastDoc = merged;
-    const curByQid = new Map();
-    rows.forEach(function (r, i) { const it = curItems[i]; if (it && typeof it.qid === 'string' && !curByQid.has(it.qid)) curByQid.set(it.qid, { idx: r.idx, json: r.item_json }); });
     let maxIdx = -1;
     for (const r of rows) if (r.idx > maxIdx) maxIdx = r.idx;
     let failed = false;
@@ -18053,7 +18326,7 @@ async function acadStoreMergeMistakes(env, key, incItems, incTotalEver, incResol
     if (!repair) return merged;
     await r3Sleep(30 + round * 30);
   }
-  return lastDoc;
+  throw gwIncompleteError('acadStoreMergeMistakes'); // GW-FIX-1 M2: rounds exhausted WITHOUT persisting — never return the success-shaped merged doc (was: return lastDoc); the sync handler surfaces this as a non-ok 503
 }
 
 /* ---- raw-site facade: D1 when the switch is on, else the exact KV
@@ -19632,7 +19905,7 @@ async function r3ProgSyncCommit(env, key, computeMerged, absorbs, stored0) {
       baseStr = (typeof fresh === 'string') ? fresh : null;
     }
   }
-  return merged;
+  throw gwIncompleteError('r3ProgSyncCommit'); // GW-FIX-1 M2: CAS rounds exhausted WITHOUT persisting — surface GW_INCOMPLETE instead of returning the unwritten merge (the handler answers a non-ok 503; the client's next sync re-merges idempotently)
 }
 async function r3MistSyncCommit(env, key, computeMerged, absorbs, stored0, incItems, incTotalEver, incResolvedEver) {
   if (acadD1(env)) {
@@ -33197,6 +33470,31 @@ async function handleRequest(request, env, ctx) {
           // posture that mints claims). Same r7 fail-soft shape.
           for (const ank of await r7List('acans:' + g.ne + ':')) { await r7Del(() => acadRawDelete(env, ank.name)); }
         }
+        /* GW-FIX-1 M4: the progress + mistakes commit sections run
+           inside ONE try. A D1 .run()/.prepare() failure (the
+           2026-12-01 cap-exhaustion class) or a GW_INCOMPLETE
+           exhaustion throw must surface as a clean non-ok 503 —
+           never an unhandled 500 from the outer catch, and never a
+           silent half-apply reported as ok. The response is honest
+           that a retry is safe: both commits are idempotent merges
+           (CAS / union), so a client retry converges.
+           GW-FIX-2 REBASE NOTE: on the cac96c2f base the Pack R8-02
+           reset cascade sits between isResetSync and this block; the
+           try opens HERE (immediately before the progress section)
+           so the cascade keeps its pre-existing live behaviour and
+           the try wraps exactly the two commit sections, as in
+           GW-FIX-1.
+           GW-FIX-2 M-E (scope census): the try body holds exactly
+           TWO top-level statements (the progress if and the mistakes
+           if) and ZERO const/let/var declarations at try level —
+           every declaration lives inside those if-blocks, scoped
+           exactly as before this try existed, so no identifier can
+           be hidden from the post-catch self-reset section by the
+           widened scope; gwSyncErr itself is declared BEFORE the
+           try, at handler level, by design. (Method + output:
+           the GW-FIX-2 census, packs/GW-FIX-1/CENSUS-2.md, M-E.) */
+        let gwSyncErr = null;
+        try {
         if (d.progress !== undefined && d.progress !== null) {
           const prog = d.progress;
           // Pack R3-P1 (R3-C-05): lessons must be a PLAIN object (an
@@ -33271,6 +33569,8 @@ async function handleRequest(request, env, ctx) {
             await r3MistSyncCommit(env, 'acmistakes:' + g.ne, computeMist, r3MistAbsorbs, storedMist0, incItems, mist.totalEver, mist.resolvedEver);
           }
         }
+        } catch (e) { gwSyncErr = e; }
+        if (gwSyncErr) { try { console.error(JSON.stringify({ event: 'gw_sync_failed', code: (gwSyncErr && gwSyncErr.code) || null, cap: acadStoreCapError(gwSyncErr), err: gwErrName(gwSyncErr), msg: gwLogMsg(gwSyncErr) })); } catch (e2) {} return json({ ok: false, error: acadStoreCapError(gwSyncErr) ? 'storage_unavailable' : ((gwSyncErr && gwSyncErr.code === 'GW_INCOMPLETE') ? 'sync_incomplete' : 'sync_failed'), retryable: true }, 503, origin); } // GW-FIX-1 M4+M2: PII-free log (no email in the log line) + clean surfaced 503
         // Pack R2-1 (R2-B-01) + Pack R3-P1 (R3-A-02/A-03): student
         // self-reset — ONLY a reset payload per §1.4 (the reset:true
         // marker, or the transitional fully-empty legacy shape)
@@ -33848,9 +34148,39 @@ async function handleRequest(request, env, ctx) {
           // D1 attempt history proves this attempt was counted, in
           // which case a 409 would be a lie — the result record is
           // merely still lagging in KV).
-          const pollM = await r6PollResult(20000, false);
-          if (pollM.result) return json(pollM.result, 200, origin);
-          if (pollM.sawClaim || pollM.counted) return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
+          /* GW-FIX-1 (GW-02 M3): BRIEF poll first — gwFinishBriefPoll
+             reads the result record at most 5 times (~100 ms apart).
+             The full r6 window runs ONLY when a claim or done record
+             was actually seen (sawClaim/lastDone), or the D1 attempt
+             history proves this attempt was already counted (the
+             counted leg is the same class of positive evidence: a
+             finisher demonstrably existed). A genuinely absent
+             attempt now costs ~5 reads and ~0.5 s, not the full
+             20 s window of store reads on every bad/replayed call.
+             Route auth (verify, GW-02): this branch is reached only
+             AFTER tutorAdmit (owner session OR a student session
+             bound to this email) + tutorGate entitlement above —
+             the finish route IS authenticated before this branch. */
+          /* GW-FIX-2 M-D (settled from source, no behaviour change):
+             the brief poll returns pr.result as soon as r3Done
+             matches, and r3Done does not check final — that MATCHES
+             the pre-GW-FIX-1 path it replaced: r6PollResult(20000,
+             false) returns pr.result for a done/final:false record
+             too (its gate is `pr.final || !finalOnly`, and this
+             branch always passed finalOnly=false; the finalOnly=true
+             callers are the repair-confirm and loser polls, which
+             keep their gate). A non-final result returned here is the
+             stored record the old code returned identically, and a
+             later call repairs it (R5-W2-01). Parity is the correct
+             close; no final check added. (CENSUS-2.md, M-D.) */
+          const briefM = await gwFinishBriefPoll(async function () { return await acadRawGet(env, rkey, { type: 'json' }).catch(function () { return null; }); }, r6Sleep, r3Done);
+          if (briefM.result) return json(briefM.result, 200, origin);
+          const briefCounted = briefM.sawClaim ? false : await r6AttemptCounted();
+          if (briefM.sawClaim || briefM.lastDone || briefCounted) {
+            const pollM = await r6PollResult(20000, false);
+            if (pollM.result) return json(pollM.result, 200, origin);
+            if (pollM.sawClaim || pollM.counted || briefM.sawClaim || briefCounted) return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
+          }
           return json({ ok: false, error: 'no_active_attempt' }, 409, origin);
         }
         // Grade PURELY first (bank reads only, no state writes): the
@@ -33907,9 +34237,77 @@ async function handleRequest(request, env, ctx) {
         fres = await acadRawGet(env, rkey, { type: 'json' }).catch(() => null);
         if (r3Done(fres)) { if (fres.final) return json(fres.result, 200, origin); const repResB = await r5RepairFinish(fres); if (repResB) return json(repResB, 200, origin); return json({ ok: false, error: 'finish_in_progress' }, 409, origin); }
         const freshForeignClaim = fres && fres.state === 'claimed' && fres.token && fres.token !== myToken && typeof fres.at === 'number' && (Date.now() - fres.at) < 120000;
+        let gwAtomicClaim = null; // GW-FIX-1 M4: true = atomic D1 claim won, false = atomic claim lost (do NOT overwrite), null = legacy path
         if (!freshForeignClaim) {
           const myClaimAt = Date.now();
-          await acadRawPut(env, rkey, JSON.stringify({ state: 'claimed', token: myToken, at: myClaimAt }), 86400);
+          /* GW-FIX-1 (GW-02 M4): ATOMIC claim first. The winner-path
+             counter writes are NOT all idempotent under two winners
+             (census proof in packs/GW-FIX-1/CENSUS.md: the readiness
+             snapshot append can land twice, and the whole-doc
+             counters rely on both winners building from the same
+             base). acadFinishClaimAtomic inserts the claim row into
+             the existing D1 finish_records family with ON CONFLICT
+             DO NOTHING — exactly one racer can win it. A loser
+             (false) must NOT overwrite the winner's claim with the
+             legacy put: it skips straight to the loser poll. Only
+             ACAD_STORE_MISS (KV deployment / schema not applied)
+             falls back to the legacy settle-and-observe put below,
+             byte-identical to the pre-fix claim. */
+          /* GW-FIX-2 M-A: NO blanket catch on the atomic claim. The
+             helper returns ACAD_STORE_MISS only for a genuine miss
+             (D1 off / finish family unmapped / schema not applied) —
+             that RETURN alone selects the legacy path below. A THROWN
+             error (D1 timeout, quota exhaustion — the 2026-12-01
+             cap-exhaustion shape) must not be converted into a miss:
+             GW-FIX-1's .catch did exactly that, silently re-entering
+             the legacy settle-and-observe race the atomic claim
+             exists to remove, with no log line. On a throw: PII-free
+             log + a retryable 503, mirroring the progress-sync M4
+             surfacing. */
+          try { gwAtomicClaim = await acadFinishClaimAtomic(env, rkey, JSON.stringify({ state: 'claimed', token: myToken, at: myClaimAt }), 86400); }
+          catch (e) { try { console.error(JSON.stringify({ event: 'gw_finish_claim_failed', cap: acadStoreCapError(e), err: gwErrName(e), msg: gwLogMsg(e) })); } catch (e2) {} return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); }
+          if (gwAtomicClaim === true) iAmWinner = true;
+          else if (gwAtomicClaim === false) {
+            /* GW-FIX-1 M4: a lost atomic claim normally means a live
+               winner — join the loser poll below. ONE exception,
+               preserving the legacy recovery: the existing row is a
+               STALE claim (at older than the same 120 s window
+               freshForeignClaim uses) — take it over atomically via
+               CAS on its exact stored doc; failure just means a
+               rival got there first and the loser poll decides. */
+            iAmWinner = false;
+            /* GW-FIX-2 M-B: read the claim RAW (no {type:'json'})
+               and parse it locally — the takeover CAS must compare
+               against the exact stored doc_json bytes. GW-FIX-1
+               passed JSON.stringify(curClaim), a re-serialisation
+               that matches only when the stored text round-trips
+               byte-for-byte (same key order, no extra fields); any
+               other stored shape (a legacy or migrated row, a future
+               field) made the takeover return changes === 0 forever,
+               and the crashed winner's claim then blocked re-finish
+               for the row's 24 h TTL — the liveness hole the takeover
+               exists to close. One raw read yields the parsed view
+               AND the exact bytes from the same read. (The takeover's
+               own .catch stays: a throw there degrades to the loser
+               poll — fail-safe, no legacy re-entry.) */
+            const curClaimRaw = await acadRawGet(env, rkey).catch(function () { return null; });
+            let curClaim = null;
+            try { curClaim = curClaimRaw ? JSON.parse(curClaimRaw) : null; } catch (e) { curClaim = null; }
+            if (curClaim && curClaim.state === 'claimed' && typeof curClaim.at === 'number' && (Date.now() - curClaim.at) >= 120000) {
+              const took = await acadFinishClaimTakeover(env, rkey, curClaimRaw, JSON.stringify({ state: 'claimed', token: myToken, at: myClaimAt }), 86400).catch(function () { return ACAD_STORE_MISS; });
+              if (took === true) { iAmWinner = true; gwAtomicClaim = true; }
+            }
+          }
+          else await acadRawPut(env, rkey, JSON.stringify({ state: 'claimed', token: myToken, at: myClaimAt }), 86400);
+          /* GW-FIX-2 (QC D-1): this guard tests the SENTINEL, not
+             null — acadFinishClaimAtomic returns ACAD_STORE_MISS (an
+             object) on the miss path and never null, so GW-FIX-1's
+             === null guard left this legacy confirm loop unreachable:
+             on a genuine miss the legacy put landed but no winner was
+             ever elected, and the only claimant fell through to the
+             loser poll and a 409 finish_in_progress. The loop must
+             run exactly when the atomic claim did NOT decide. */
+          if (gwAtomicClaim === ACAD_STORE_MISS) {
           // Pack R4-LIVE-02: confirm LOOP, not a single 250 ms read.
           // The result record lives in the acfinish: store (KV
           // pre-R7; D1 finish_records since Pack R7-B1 with dual-read
@@ -33937,6 +34335,7 @@ async function handleRequest(request, env, ctx) {
               else if (typeof confirm.at === 'number' && confirm.at > myClaimAt) break;
             }
           }
+          } // GW-FIX-1 M4: end of the legacy-only confirm loop (skipped when the atomic claim decided)
         }
         if (!iAmWinner) {
           // Loser / latecomer: poll for the winner's FINAL result and
@@ -34886,7 +35285,7 @@ async function handleRequest(request, env, ctx) {
           let lead = null;
           try { lead = leadRaw0 ? JSON.parse(leadRaw0) : null; } catch (e) { lead = null; }
           if (!lead) return json({ ok: false, error: 'not_found' }, 404, origin);
-          const leadHash0 = leadRaw0 ? await sha256hex(leadRaw0) : null;
+          let leadHash0 = leadRaw0 ? await sha256hex(leadRaw0) : null; // GW-FIX-1 M7: mutable — attempt 0's pre-put re-read rebases the capture when a concurrent write landed in the window
           let d = null;
           try { d = await request.json(); } catch (e) {}
           d = d || {};
@@ -34937,13 +35336,16 @@ async function handleRequest(request, env, ctx) {
           const emailSet = wantEmail !== undefined && patchNewNe !== null && patchNewNe !== normEmail(lead.email || '');
           const stageSet = wantStage !== undefined && wantStage !== lead.stage;
           const notesSet = wantNotes !== undefined;
-          const applyLeadMutation = function (rec) {
-            if (emailSet) rec.email = wantEmail;
+          const applyLeadMutation = function (rec, sets) {
+            if (sets.email) rec.email = wantEmail;
             // Pack A: stamp when the stage actually changed, so the
             // follow-up worklist (and later "going cold" views) can
-            // tell WHEN a lead entered its current stage.
-            if (stageSet) { rec.stage = wantStage; rec.stageAt = new Date().toISOString(); }
-            if (notesSet) rec.notes = wantNotes;
+            // tell WHEN a lead entered its current stage. GW-FIX-1
+            // L1: sets are computed per attempt against THAT
+            // attempt's fresh base, so a retry (or a parallel PATCH
+            // that already set the stage) never restamps stageAt.
+            if (sets.stage) { rec.stage = wantStage; rec.stageAt = new Date().toISOString(); }
+            if (sets.notes) rec.notes = wantNotes;
           };
           /* Bounded write-verify-retry (max 3 attempts): the R3-W1
              per-lead guard lock does not serialise truly-parallel
@@ -34962,8 +35364,26 @@ async function handleRequest(request, env, ctx) {
              the brain side-effects run exactly ONCE, after the final
              verified write only. Exhaustion -> 409 in_flight. */
           let finalLead = null;
+          let finalStageChanged = false; // GW-FIX-1 L1: set only by the attempt whose fresh base actually changed stage
+          let finalMoveFrom = null; // GW-FIX-1 L3: the leadix move source, recomputed from the successful attempt's fresh base
+          let attemptedMoveFrom = null; // GW-FIX-2 M-C: the base email captured by the FIRST attempt of THIS request that actually put an email change — survives a lagged verify, so the post-loop leadix move is not lost when a later attempt finds the email already in place
+          let attemptedStageStamp = null; // GW-FIX-2 M-C: the stageAt stamp the most recent putting attempt of THIS request wrote — a later base carrying stageAt === this stamp carries OUR stage change, not a twin's
           for (let lpAttempt = 0; lpAttempt < 3 && !finalLead; lpAttempt++) {
             let base = lead;
+            if (lpAttempt === 0) {
+              /* GW-FIX-1 M7: re-read + compare leadHash0 IMMEDIATELY
+                 before attempt 0's put. The capture above predates
+                 request.json(), the email-dup leadix reads and the
+                 backfill — a long window in which a concurrent
+                 whole-record writer could land and be clobbered
+                 undetectably. A changed hash rebases attempt 0 onto
+                 the fresh record (the twin's fields survive). */
+              const rr0 = await gwLeadPatchReRead(env, key, leadRaw0, leadHash0, lead);
+              if (rr0.changed) {
+                if (!rr0.rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+                lead = rr0.rec; leadHash0 = rr0.hash; base = rr0.rec;
+              }
+            }
             if (lpAttempt > 0) {
               await wsafRmwPause(wsafRmwJitter());
               const fRaw = await siteKvGet(env, key);
@@ -34989,22 +35409,50 @@ async function handleRequest(request, env, ctx) {
               }
               base = (fRaw && leadHash0 && (await sha256hex(fRaw)) === leadHash0) ? lead : fRec;
             }
+            /* GW-FIX-1 L1+L2: the effective sets for THIS attempt,
+               judged against this attempt's fresh base. A field the
+               base already carries at the wanted value is NOT set:
+               no stageAt restamp, no stage_changed emit, and when
+               nothing is set at all the whole-record put + 400 ms
+               pause are skipped entirely (the old code put + paused
+               + vacuously verified even a pure no-op PATCH). */
+            const aSets = { email: emailSet && normEmail(base.email || '') !== patchNewNe, stage: stageSet && base.stage !== wantStage, notes: notesSet && base.notes !== wantNotes };
+            if (!aSets.email && !aSets.stage && !aSets.notes) {
+              finalLead = base;
+              /* GW-FIX-2 M-C: a no-op attempt can mean OUR OWN earlier
+                 attempt's write already landed (its verify read lagged
+                 and scored it unverified). The base then carries OUR
+                 effect, not a twin's: recover the post-loop effects
+                 from the attempt records — the leadix move from
+                 attemptedMoveFrom, stage_changed when the base's
+                 stageAt is the stamp WE wrote. A twin's identical
+                 change carries the TWIN's stamp and leaves this
+                 request's attempt records null, so GW-FIX-1's L1/L3
+                 behaviour for genuinely foreign writes is unchanged.
+                 leadixMove itself is set add/remove — idempotent if
+                 the entry was already moved (CENSUS-2.md, M-C). */
+              if (attemptedMoveFrom !== null && emailSet && normEmail(base.email || '') === patchNewNe) finalMoveFrom = attemptedMoveFrom;
+              if (attemptedStageStamp !== null && stageSet && base.stage === wantStage && base.stageAt === attemptedStageStamp) finalStageChanged = true;
+              break;
+            }
             const rec = JSON.parse(JSON.stringify(base));
-            applyLeadMutation(rec);
+            applyLeadMutation(rec, aSets);
             await siteKvPut(env, key, JSON.stringify(rec));
+            if (aSets.email && attemptedMoveFrom === null) attemptedMoveFrom = base.email || ''; // GW-FIX-2 M-C: record OUR put BEFORE the verify — a lagged verify read must not erase that this request owns the email move
+            if (aSets.stage) attemptedStageStamp = rec.stageAt || null; // GW-FIX-2 M-C: the stamp this attempt just wrote (applyLeadMutation stamped it on rec)
             await wsafRmwPause(400);
             const vRaw = await siteKvGet(env, key);
             let vRec = null;
             try { vRec = vRaw ? JSON.parse(vRaw) : null; } catch (e) { vRec = null; }
             let verified = !!vRec;
-            if (verified && emailSet && normEmail(vRec.email || '') !== patchNewNe) verified = false;
-            if (verified && stageSet && vRec.stage !== wantStage) verified = false;
-            if (verified && notesSet && vRec.notes !== wantNotes) verified = false;
-            if (verified) finalLead = rec;
+            if (verified && aSets.email && normEmail(vRec.email || '') !== patchNewNe) verified = false;
+            if (verified && aSets.stage && vRec.stage !== wantStage) verified = false;
+            if (verified && aSets.notes && vRec.notes !== wantNotes) verified = false;
+            if (verified) { finalLead = rec; finalStageChanged = aSets.stage || (attemptedStageStamp !== null && stageSet && base.stage === wantStage && base.stageAt === attemptedStageStamp); finalMoveFrom = aSets.email ? (base.email || '') : ((attemptedMoveFrom !== null && emailSet && normEmail(base.email || '') === patchNewNe) ? attemptedMoveFrom : null); } // GW-FIX-2 M-C: an attempt that verifies on a base already carrying OUR earlier (lag-unverified) write recovers the move/stage effects from the attempt records, exactly like the no-op break
           }
           if (!finalLead) return json({ ok: false, error: 'in_flight' }, 409, origin);
-          if (leadixMoveFrom !== null) await leadixMove(env, m[1], leadixMoveFrom, finalLead.email); // Pack W2-fix (RD-11/D3)
-          if (stageSet) { // stageAt is stamped only on a real change (the old <5 s freshness test on a just-stamped stageAt)
+          if (finalMoveFrom !== null) await leadixMove(env, m[1], finalMoveFrom, finalLead.email); // GW-FIX-1 L3: move source from the successful attempt's fresh base (was: leadixMoveFrom captured from the original read — stale after a rebase; Pack W2-fix RD-11/D3 semantics otherwise unchanged)
+          if (finalStageChanged) { // GW-FIX-1 L1: stage_changed fires only when the winning attempt actually changed the stage vs its fresh base — two parallel PATCHes setting the same stage emit once, not twice
             /* Pack PNA-Fix (Stage A V1): the outcome log + memory
                refresh (an LLM call) used to run inline — a stage PATCH
                could hang ~30 s on the brain. They are side-effects of a
@@ -36665,7 +37113,9 @@ async function handleRequest(request, env, ctx) {
         let tMeta = {};
         if (tRaw0) { try { tMeta = JSON.parse(String(tRaw0)) || {}; } catch (e) { tMeta = {}; } }
         const tHash0 = tRaw0 ? await sha256hex(String(tRaw0)) : null;
-        if (!sRaw0 && !tRaw0) return json({ ok: false, error: 'not_found' }, 404, origin); // Pack R3-W1 (R3-W-09): BOTH cmeta records absent — nothing exists to merge; refuse here, after the existing single reads and before any write (the hash-compare discipline below is unchanged)
+        const gwExists = await gwContactExists(env, from, canonicalTo, sRaw0, tRaw0);
+        if (gwExists === null) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // GW-FIX-2 (GW-01 H1 Low): a leg errored or the scan capped — existence is UNKNOWN, so a retryable 503, never a guessed not_found
+        if (!gwExists) return json({ ok: false, error: 'not_found' }, 404, origin); // GW-FIX-1 H1 (was Pack R3-W1 R3-W-09): 404 only when NEITHER contact exists in ANY contact universe (cmeta, idx:users, idx:leads, viewings) — cmeta is created lazily, so two ordinary duplicate contacts with NO cmeta on either side must still merge (the old both-cmeta-absent guard 404'd exactly that normal case)
         /* Pack W2-fix3 (RC-07/D2): ALL task-record reads are hoisted
            into this input-gathering phase: allTasks() (the tasks index
            read plus every task: record read) runs HERE, before BOTH
@@ -39091,15 +39541,20 @@ async function handleRequest(request, env, ctx) {
            so re-read cfg:brain after a propagation pause: if the
            stored secret is positively NOT the one this request just
            wrote, a concurrent provision won the overwrite — report
-           409 already_provisioned instead of a false success (exactly
-           one winner). An absent/unreadable re-read proves no
+           409 already_provisioned instead of a false success.
+           GW-FIX-1 M1: exactly-one-winner is BEST-EFFORT under KV
+           (a twin put can still land after this verify); and the 409
+           below fires ONLY on a positively-different stored secret
+           — a stale verify read of the pre-put record (non-secret
+           fields only, secret undefined) is NOT a rival provision.
+           An absent/unreadable re-read proves no
            clobber (a rival provision would leave SOME secret stored),
            so the success below stands. The R3-W1 backup-before-write
            and audit above run exactly as before; only the reported
            status changes for the loser. */
         await wsafRmwPause(400);
         const brainVerify = await env.LEADS.get('cfg:brain', { type: 'json' }).catch(function () { return null; });
-        if (brainVerify && brainVerify.secret !== sec) return json({ ok: false, error: 'already_provisioned' }, 409, origin);
+        if (brainVerify && typeof brainVerify.secret === 'string' && brainVerify.secret && brainVerify.secret !== sec) return json({ ok: false, error: 'already_provisioned' }, 409, origin); // GW-FIX-1 M1: 409 only on a non-empty string secret different from ours (was: any truthy verify with secret !== sec — a stale pre-put read false-fired)
         return json({ ok: true }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:brain', brainLock); }
       }
@@ -39921,6 +40376,7 @@ async function handleRequest(request, env, ctx) {
         if (!cfgLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
         try {
         const cfgPrevS = await env.LEADS.get('cfg:' + key).catch(function () { return null; });
+        const cfgConfirmEmpty = url.searchParams.get('confirmEmpty') === '1'; // GW-FIX-1 (GW-02 Low :16-17): the deliberate-clear escape. SESSION-ONLY by construction: /api/admin/config is NOT in the scopedAuthed allowlist (verified in source — scopedAuthed's INGEST/SERVICE sets contain no config route), so only an owner session (authed()) can reach this handler at all; a service token can never present this flag.
         /* Pack R8-U13FIX2: for r2/b2 the effective record may live
            ONLY in the split part keys (no legacy record). The brick
            guards below key off cfgPrevS (the legacy raw read), so a
@@ -39928,7 +40384,7 @@ async function handleRequest(request, env, ctx) {
            past them; refuse that shape here against the merged view.
            A non-empty replace proceeds to the authoritative write
            below (legacy put + part deletes). */
-        if ((key === 'r2' || key === 'b2') && !cfgPrevS) { const cfgMergedPrev = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgMergedPrev && Object.keys(cfgMergedPrev).length > 0) { const cfgPostedKeys = Object.keys(d.value); const cfgAllEmpty = cfgPostedKeys.length === 0 || cfgPostedKeys.every(function (kE2) { const vE2 = d.value[kE2]; return vE2 === '' || vE2 === null || (Array.isArray(vE2) && vE2.length === 0) || (typeof vE2 === 'string' && vE2.trim() === '') || (vE2 !== null && typeof vE2 === 'object' && !Array.isArray(vE2) && Object.keys(vE2).length === 0); }); if (cfgAllEmpty) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } }
+        if ((key === 'r2' || key === 'b2') && !cfgPrevS) { const cfgMergedPrev = await academyMergedCfg(env, key).catch(function () { return null; }); if (cfgMergedPrev && Object.keys(cfgMergedPrev).length > 0) { const cfgPostedKeys = Object.keys(d.value); const cfgAllEmpty = cfgPostedKeys.length === 0 || cfgPostedKeys.every(function (kE2) { const vE2 = d.value[kE2]; return vE2 === '' || vE2 === null || (Array.isArray(vE2) && vE2.length === 0) || (typeof vE2 === 'string' && vE2.trim() === '') || (vE2 !== null && typeof vE2 === 'object' && !Array.isArray(vE2) && Object.keys(vE2).length === 0); }); if (cfgAllEmpty && !cfgConfirmEmpty) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } } // GW-FIX-1: !cfgConfirmEmpty added
         /* Pack W-SAFETY (C-01): brick guard — an empty-object {} body
            may not replace a NON-EMPTY existing record (that shape
            silently bricks the subsystem reading the record: Brain,
@@ -39936,7 +40392,7 @@ async function handleRequest(request, env, ctx) {
            documented two-step Clear posts exactly {} deliberately
            (CallsConfigPreserve below). Writing {} where nothing
            exists stays allowed. */
-        if (key !== 'calls' && Object.keys(d.value).length === 0 && cfgPrevS) { let prevObjC = null; try { prevObjC = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjC && typeof prevObjC === 'object' && Object.keys(prevObjC).length > 0) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); }
+        if (key !== 'calls' && Object.keys(d.value).length === 0 && cfgPrevS) { let prevObjC = null; try { prevObjC = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjC && typeof prevObjC === 'object' && Object.keys(prevObjC).length > 0 && !cfgConfirmEmpty) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } // GW-FIX-1: !cfgConfirmEmpty added
         /* Pack W-SAFETY-FIX (D6): extend the brick guard to the
            ALL-EMPTY shape — for non-exempt keys, a body in which
            EVERY top-level value is an empty string or null
@@ -39948,7 +40404,7 @@ async function handleRequest(request, env, ctx) {
            every accepted write. A body carrying at least one
            non-empty value (including 0/false, which are meaningful)
            is not an all-empty overwrite. */
-        if (key !== 'calls' && Object.keys(d.value).length > 0 && cfgPrevS) { const allEmpty = Object.keys(d.value).every(function (kE) { const vE = d.value[kE]; return vE === '' || vE === null || (Array.isArray(vE) && vE.length === 0) || (typeof vE === 'string' && vE.trim() === '') || (vE !== null && typeof vE === 'object' && !Array.isArray(vE) && Object.keys(vE).length === 0); }); /* Pack R3-W1 (R3-W-05): [] / {} / whitespace-only also count as empty; 0 and false remain meaningful */ if (allEmpty) { let prevObjD = null; try { prevObjD = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjD && typeof prevObjD === 'object' && Object.keys(prevObjD).length > 0) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } }
+        if (key !== 'calls' && Object.keys(d.value).length > 0 && cfgPrevS) { const allEmpty = Object.keys(d.value).every(function (kE) { const vE = d.value[kE]; return vE === '' || vE === null || (Array.isArray(vE) && vE.length === 0) || (typeof vE === 'string' && vE.trim() === '') || (vE !== null && typeof vE === 'object' && !Array.isArray(vE) && Object.keys(vE).length === 0); }); /* Pack R3-W1 (R3-W-05): [] / {} / whitespace-only also count as empty; 0 and false remain meaningful */ if (allEmpty) { let prevObjD = null; try { prevObjD = JSON.parse(cfgPrevS); } catch (e) {} if (prevObjD && typeof prevObjD === 'object' && Object.keys(prevObjD).length > 0 && !cfgConfirmEmpty) return json({ ok: false, error: 'empty_overwrite' }, 400, origin); } } // GW-FIX-1: !cfgConfirmEmpty added
         /* Pack W-SAFETY (B-04): a NEWLY provisioned scoped token is
            stored ONLY as its SHA-256 hash (tokenHash); scopedAuthed
            and bookletServiceOk dual-verify (hash first, legacy
@@ -39988,7 +40444,7 @@ async function handleRequest(request, env, ctx) {
            provision landing AFTER these deletes writes a fresh part
            that correctly overrides only its own field. */
         if (key === 'r2' || key === 'b2') { try { await env.LEADS.delete('cfg:' + key + ':keyId'); } catch (e) {} try { await env.LEADS.delete('cfg:' + key + ':appKey'); } catch (e) {} }
-        await acadAuditPut(env, JSON.stringify({ action: 'config_set', target: key, ip: ip, at: new Date().toISOString(), detail: { prevHash: cfgBk ? cfgBk.prevHash : null, prevLen: cfgBk ? cfgBk.prevLen : 0, backupKey: cfgBk ? cfgBk.backupKey : null } })); // Pack W-SAFETY (C-01): audit carries the previous value's hash/length + backup key
+        await acadAuditPut(env, JSON.stringify({ action: 'config_set', target: key, ip: ip, at: new Date().toISOString(), detail: { prevHash: cfgBk ? cfgBk.prevHash : null, prevLen: cfgBk ? cfgBk.prevLen : 0, backupKey: cfgBk ? cfgBk.backupKey : null, confirmEmpty: cfgConfirmEmpty } })); // Pack W-SAFETY (C-01): audit carries the previous value's hash/length + backup key; GW-FIX-2 (GW-02 Low :16-17): confirmEmpty records that this write was a DELIBERATE session-only clear past the empty-overwrite guards, distinguishable in the log from an ordinary set
         return json({ ok: true }, 200, origin);
         } finally { await wsafGuardRelease(env, 'config:' + key, cfgLock); }
       }
@@ -40783,7 +41239,8 @@ async function handleRequest(request, env, ctx) {
            their server receipt time (eb3VanYmd of 'at'), the shape
            runFullBackup writes. The verified path never reaches this
            check (its logEntry match already passed above). */
-        if (!stamp.verifiedAgainstLog) { let prevStamp = null; try { prevStamp = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) {} const prevStampDay = prevStamp ? (prevStamp.day || (prevStamp.at && isFinite(Date.parse(prevStamp.at)) ? eb3VanYmd(Date.parse(prevStamp.at)) : null)) : null; if (prevStamp && prevStampDay === serverDay) return json({ ok: false, error: 'stamp_unverifiable' }, 409, origin); }
+        if (!stamp.verifiedAgainstLog) { let prevStamp = null; let prevStampReadFailed = false; try { prevStamp = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) { prevStampReadFailed = true; } if (prevStampReadFailed) return json({ ok: false, error: 'stamp_unverifiable' }, 409, origin); // GW-FIX-1 (GW-02 Low :43): an UNREADABLE backup:last fails CLOSED — the old catch swallowed the throw into prevStamp=null and proceeded to overwrite (fail-open)
+        const prevStampDay = prevStamp ? (prevStamp.day || (prevStamp.at && isFinite(Date.parse(prevStamp.at)) ? eb3VanYmd(Date.parse(prevStamp.at)) : null)) : null; if (prevStamp && prevStampDay === serverDay) return json({ ok: false, error: 'stamp_unverifiable' }, 409, origin); }
         await env.LEADS.put('backup:last', JSON.stringify(stamp));
         return json({ ok: true, stamp: stamp }, 200, origin);
       }
