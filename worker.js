@@ -3354,7 +3354,7 @@ async function buildUsageSplit(env, reqCtx) {
           } else auErr = 'not_configured';
         } catch (e) { auErr = 'unreachable'; }
         if (au) {
-          if (au.tutor) acadM.push({ key: 'tutor_credits', label: 'Tutor chat credits', used: au.tutor.globalUsed, limit: au.tutor.globalCap, unit: 'credits', pct: pctOf(au.tutor.globalUsed, au.tutor.globalCap), resetText: 'Resets midnight Vancouver (Vancouver day)', resetKind: 'vancouver-day', fallback: 'Dual-provider chain (Groq + Gemini) with Workers AI behind it; per-student cap ' + au.tutor.perStudentCap + '/day.', state: 'ok', extra: { perProvider: au.tutor.perProvider || {}, perStudentCap: au.tutor.perStudentCap, voiceUsed: au.tutor.voiceUsed } });
+          if (au.tutor) { const tutorUnreadableS = !!(au.tutor.unreadable || au.tutor.globalUsed === null || au.tutor.globalUsed === undefined); acadM.push({ key: 'tutor_credits', label: 'Tutor chat credits', used: tutorUnreadableS ? null : au.tutor.globalUsed, limit: au.tutor.globalCap, unit: 'credits', pct: tutorUnreadableS ? null : pctOf(au.tutor.globalUsed, au.tutor.globalCap), resetText: 'Resets midnight Vancouver (Vancouver day)', resetKind: 'vancouver-day', fallback: 'Dual-provider chain (Groq + Gemini) with Workers AI behind it; per-student cap ' + au.tutor.perStudentCap + '/day.', state: tutorUnreadableS ? 'unreadable' : 'ok', note: tutorUnreadableS ? 'Tutor usage counters could not be read this time — shown as unreadable rather than a false zero.' : undefined, extra: { perProvider: au.tutor.perProvider || {}, perStudentCap: au.tutor.perStudentCap, voiceUsed: au.tutor.voiceUsed } }); } // R10-S6 (H4): an unreadable tutor leg renders state:'unreadable' with used:null, never ok:true zeros.
           if (typeof au.kvListsToday === 'number') acadM.push({ key: 'academy_kv_lists', label: 'ACADEMY KV list ops', used: au.kvListsToday, limit: 1000, unit: 'lists', pct: pctOf(au.kvListsToday, 1000), resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Reads are generous (100k/day); list calls are cached where it matters.', state: 'ok' });
           acadM.push({ key: 'academy_kv_writes', label: 'ACADEMY KV writes', used: null, limit: 1000, unit: 'writes', pct: null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Spillway to R2 (Pack KvSpillway) is LIVE — the video migration is complete and the spillway deployed on 2026-11-12 — so logins, sessions and progress saves keep working through a cap day, and the drain replays them after the reset.', state: 'provider-metered', note: 'No self-counter exists. This account hit the cap on 2026-11-12 (tutor seed + migration audit writes); student logins were blocked until the 17:00 Vancouver reset.' });
           if (au.r2) {
@@ -21884,8 +21884,8 @@ async function acadTutorReservePair(env, sKey, gKey, capS, capG) {
   return null; // KV-POSTURE-RETIRE step 6: the KV leg is retired — no D1 handle refuses the reservation (the D1 branch already fails closed)
 }
 async function tutorUsageCount(env, key) {
-  if (acadD1(env)) { try { const nD = await acadCounterGet(env, key); return (typeof nD === 'number' && nD > 0) ? nD : 0; } catch (e) { return 0; } }
-  return 0; // KV-POSTURE-RETIRE step 6 (with item 14): the KV read and the :note: aggregation are retired — no writer can create those keys; no D1 handle counts 0
+  if (acadD1(env)) { try { const nD = await acadCounterGet(env, key); return (typeof nD === 'number' && nD > 0) ? nD : 0; } catch (e) { return null; } } // R10-S6R (re-scoped H4): a THROWN read returns null (unreadable), never a fabricated 0 — a successful absent read (acadCounterGet -> 0) is still the legitimate zero. Callers must propagate the null.
+  return null; // R10-S6R: no D1 handle = the counter store is unavailable in the D1-only posture — acadCounterGet itself returns null for no handle, and every sibling academy facade treats a missing handle as acad_store_unavailable; an unread store is unreadable (null), never a fabricated 0. (KV-POSTURE-RETIRE step 6 retired the KV read and the :note: aggregation: no writer can create those keys — and no reader may invent their count.)
 }
 async function tutorUsageBump(env, key) {
   // Scan L1-L2 — DOCUMENTED ACCEPTANCE (QC Round 3 §11, Build A2 record):
@@ -31024,8 +31024,13 @@ async function handleRequest(request, env, ctx) {
         const capsU = tutorCaps(tcfgU);
         const tdayU = todayVancouver();
         const provU = {};
-        for (const p of ['groq', 'gemini', 'workers-ai']) provU[p] = await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':prov:' + p);
-        uout.tutor = { configured: tutorReady(tcfgU), day: tdayU, globalUsed: await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':_global'), globalCap: capsU.global, perStudentCap: capsU.perStudent, perProvider: provU, voiceUsed: await tutorUsageCount(env, 'tutor:voiceusage:' + tdayU + ':_global'), diagBridgeFallback: await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':prov:diagbridge') }; // Pack R9-01 (R8-05): diag-bridge fallback engagements today (Vancouver day), readable where the other usage counters are — the watchdog already polls this route
+        let tutorUnreadableU = false;
+        for (const p of ['groq', 'gemini', 'workers-ai']) { provU[p] = await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':prov:' + p); if (provU[p] === null) tutorUnreadableU = true; }
+        const globalUsedU = await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':_global'); if (globalUsedU === null) tutorUnreadableU = true;
+        const voiceUsedU = await tutorUsageCount(env, 'tutor:voiceusage:' + tdayU + ':_global'); if (voiceUsedU === null) tutorUnreadableU = true;
+        const diagUsedU = await tutorUsageCount(env, 'tutor:usage:' + tdayU + ':prov:diagbridge'); if (diagUsedU === null) tutorUnreadableU = true;
+        uout.tutor = { configured: tutorReady(tcfgU), day: tdayU, globalUsed: globalUsedU, globalCap: capsU.global, perStudentCap: capsU.perStudent, perProvider: provU, voiceUsed: voiceUsedU, diagBridgeFallback: diagUsedU }; // Pack R9-01 (R8-05): diag-bridge fallback engagements today (Vancouver day), readable where the other usage counters are — the watchdog already polls this route
+        if (tutorUnreadableU) uout.tutor.unreadable = true; // R10-S6 (H4): any faulted count marks the whole tutor leg unreadable (counts ride as null, never fabricated zeros) — the sibling legs in this payload (students/r2/kvListsToday) already answer null on fault; buildUsageSplit renders this leg state:'unreadable'.
       } catch (e) { uout.tutor = null; }
       try {
         const listedU = await listAllKeysC(env, 'academy:', 5000); const namesU = listedU.keys; // W-TRUTH D-23
@@ -33874,6 +33879,7 @@ async function handleRequest(request, env, ctx) {
         const caps = tutorCaps(cfg);
         const usedStudent = await tutorUsageCount(env, 'tutor:usage:' + day + ':' + ne);
         const usedGlobal = await tutorUsageCount(env, 'tutor:usage:' + day + ':_global');
+        if (usedStudent === null || usedGlobal === null) return json({ ok: false, error: 'budget_store_unavailable' }, 503, origin); // R10-S6 (H4): a count that could not be read is not an under-cap count — fail closed with the same shape the reserve-pair failure below uses.
         if (usedStudent >= caps.perStudent) return json({ ok: false, error: 'daily_cap', remainingToday: 0 }, 429, origin);
         if (usedGlobal >= caps.global) return json({ ok: false, error: 'global_cap', remainingToday: Math.max(0, caps.perStudent - usedStudent) }, 429, origin);
         const ret = await tutorRetrieve2(env, lang, message, lessonId || null);
@@ -34157,7 +34163,7 @@ async function handleRequest(request, env, ctx) {
         const cfg = await tutorCfg(env);
         const caps = tutorCaps(cfg);
         const usedStudent = await tutorUsageCount(env, 'tutor:usage:' + todayVancouver() + ':' + normEmail(email));
-        return json({ ok: true, messages: thread.messages, remainingToday: Math.max(0, caps.perStudent - usedStudent), configured: tutorReady(cfg), voiceEnabled: tutorVoiceCfg(cfg).enabled }, 200, origin);
+        return json({ ok: true, messages: thread.messages, remainingToday: usedStudent === null ? null : Math.max(0, caps.perStudent - usedStudent), configured: tutorReady(cfg), voiceEnabled: tutorVoiceCfg(cfg).enabled }, 200, origin); // R10-S6 (H4): an unreadable count yields remainingToday:null (unknown), never the full cap remainder.
       }
       if (path === '/api/academy/tutor/reset' && request.method === 'POST') {
         let d = null;
@@ -39987,18 +39993,20 @@ async function handleRequest(request, env, ctx) {
         const daysI = [];
         for (let i = 0; i < 7; i++) daysI.push(fmtDayI(new Date(Date.now() - i * 86400000)));
         let gapsTotalI = 0; const gapsByReasonI = {}; const recentGapsI = [];
+        const faultsI = []; let gapsFaultI = false; const markFaultI = function (dyF, legF) { faultsI.push(dyF + ':' + legF); if (legF === 'gaps') gapsFaultI = true; }; // R10-S6 (H4): every faulted leg records itself here; the response gains degraded:true + degradedLegs (the codebase's existing degraded-field convention) instead of silently summing the survivors.
         let fbUpI = 0, fbDownI = 0; const downExcerptsI = [];
         const verifyI = { drafts: 0, clean: 0, regenerated: 0, trimmed: 0, inconclusive: 0, skippedBudget: 0 };
         for (const dy of daysI) {
-          try { const gv = await acadRawGet(env, 'tutor:gaps:' + dy, { type: 'json' }); if (gv && Array.isArray(gv.items)) { gapsTotalI += gv.items.length; for (const it of gv.items) { const rsn = it.reason || 'not_covered'; gapsByReasonI[rsn] = (gapsByReasonI[rsn] || 0) + 1; recentGapsI.push({ q: it.q, lang: it.lang, lessonId: it.lessonId, reason: it.reason, at: it.at, day: dy }); } } } catch (e) {}
-          try { const fv = await acadRawGet(env, 'tutor:feedback:' + dy, { type: 'json' }); if (fv) { fbUpI += fv.up | 0; fbDownI += fv.down | 0; } } catch (e) {}
-          try { const dv = await acadRawGet(env, 'tutor:feedback-down:' + dy, { type: 'json' }); if (dv && Array.isArray(dv.items)) for (const it of dv.items) downExcerptsI.push({ excerpt: it.excerpt, lang: it.lang, at: it.at, day: dy }); } catch (e) {}
-          try { const vv = await acadRawGet(env, 'tutor:verify:' + dy, { type: 'json' }); if (vv) for (const k of Object.keys(verifyI)) verifyI[k] += vv[k] | 0; } catch (e) {}
+          try { const gv = await acadRawGet(env, 'tutor:gaps:' + dy, { type: 'json' }); if (gv && Array.isArray(gv.items)) { gapsTotalI += gv.items.length; for (const it of gv.items) { const rsn = it.reason || 'not_covered'; gapsByReasonI[rsn] = (gapsByReasonI[rsn] || 0) + 1; recentGapsI.push({ q: it.q, lang: it.lang, lessonId: it.lessonId, reason: it.reason, at: it.at, day: dy }); } } } catch (e) { markFaultI(dy, 'gaps'); }
+          try { const fv = await acadRawGet(env, 'tutor:feedback:' + dy, { type: 'json' }); if (fv) { fbUpI += fv.up | 0; fbDownI += fv.down | 0; } } catch (e) { markFaultI(dy, 'feedback'); }
+          try { const dv = await acadRawGet(env, 'tutor:feedback-down:' + dy, { type: 'json' }); if (dv && Array.isArray(dv.items)) for (const it of dv.items) downExcerptsI.push({ excerpt: it.excerpt, lang: it.lang, at: it.at, day: dy }); } catch (e) { markFaultI(dy, 'feedback-down'); }
+          try { const vv = await acadRawGet(env, 'tutor:verify:' + dy, { type: 'json' }); if (vv) for (const k of Object.keys(verifyI)) verifyI[k] += vv[k] | 0; } catch (e) { markFaultI(dy, 'verify'); }
         }
         recentGapsI.sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); });
         downExcerptsI.sort(function (a, b) { return String(b.at || '').localeCompare(String(a.at || '')); });
         const vcI = tutorVoiceCfg(await tutorCfg(env));
         const voiceUsedTodayI = await tutorUsageCount(env, 'tutor:voiceusage:' + todayVancouver() + ':_global');
+        if (voiceUsedTodayI === null) markFaultI(daysI[0], 'voice-usage'); // R10-S6 (H4)
         // Pack TutorCredits (2026-11-11): the chat-credit read Erfan
         // asked for («میزان کردیت چت اکادمی») — today's counted units
         // against the caps, split by serving provider, how many
@@ -40014,7 +40022,7 @@ async function handleRequest(request, env, ctx) {
         const capsI = tutorCaps(cfgI);
         const todayI = daysI[0];
         const perProviderI = {};
-        for (const kindI of ['groq', 'gemini', 'workers-ai']) { const nI = await tutorUsageCount(env, 'tutor:usage:' + todayI + ':prov:' + kindI); if (nI > 0) perProviderI[kindI] = nI; }
+        for (const kindI of ['groq', 'gemini', 'workers-ai']) { const nI = await tutorUsageCount(env, 'tutor:usage:' + todayI + ':prov:' + kindI); if (nI === null) markFaultI(todayI, 'provider-usage'); else if (nI > 0) perProviderI[kindI] = nI; } // R10-S6 (H4): null is unreadable, not zero.
         const usageByStudentI = {};
         try {
           let cursorI = undefined;
@@ -40023,27 +40031,32 @@ async function handleRequest(request, env, ctx) {
             for (const kI of (pageI.keys || [])) {
               const suffixI = kI.name.slice(('tutor:usage:' + todayI + ':').length);
               if (!suffixI || suffixI === '_global' || suffixI.indexOf('prov:') === 0) continue;
-              usageByStudentI[suffixI] = await tutorUsageCount(env, kI.name);
+              usageByStudentI[suffixI] = await tutorUsageCount(env, kI.name); if (usageByStudentI[suffixI] === null) markFaultI(todayI, 'student-usage'); // R10-S6 (H4)
             }
             cursorI = pageI.list_complete ? undefined : pageI.cursor;
           } while (cursorI);
-        } catch (e) {}
+        } catch (e) { markFaultI(todayI, 'student-usage-list'); }
         const topStudentsI = Object.keys(usageByStudentI).map(function (emI) { return { email: emI, units: usageByStudentI[emI] }; }).filter(function (xI) { return xI.units > 0; }).sort(function (aI, bI) { return bI.units - aI.units || (aI.email < bI.email ? -1 : 1); }).slice(0, 10);
         const verifyCallsOfI = function (vv) { return vv ? ((vv.clean | 0) + (vv.regenerated | 0) + (vv.trimmed | 0) + (vv.inconclusive | 0)) : 0; };
         const last7I = [];
         for (const dy7 of daysI) {
-          let vv7 = null; try { vv7 = await acadRawGet(env, 'tutor:verify:' + dy7, { type: 'json' }); } catch (e) {}
-          last7I.push({ day: dy7, globalUsed: await tutorUsageCount(env, 'tutor:usage:' + dy7 + ':_global'), verifyCalls: verifyCallsOfI(vv7) });
+          let vv7 = null, vv7Fault = false; try { vv7 = await acadRawGet(env, 'tutor:verify:' + dy7, { type: 'json' }); } catch (e) { vv7Fault = true; markFaultI(dy7, 'verify'); }
+          const g7 = await tutorUsageCount(env, 'tutor:usage:' + dy7 + ':_global'); if (g7 === null) markFaultI(dy7, 'global-usage');
+          last7I.push({ day: dy7, globalUsed: g7, verifyCalls: vv7Fault ? null : verifyCallsOfI(vv7) }); // R10-S6 (H4): a faulted verify read yields verifyCalls:null, a faulted counter yields globalUsed:null — neither is a fabricated zero.
         }
-        let verifyTodayRecI = null; try { verifyTodayRecI = await acadRawGet(env, 'tutor:verify:' + todayI, { type: 'json' }); } catch (e) {}
+        let verifyTodayRecI = null, verifyTodayFaultI = false; try { verifyTodayRecI = await acadRawGet(env, 'tutor:verify:' + todayI, { type: 'json' }); } catch (e) { verifyTodayFaultI = true; markFaultI(todayI, 'verify'); }
+        const globalTodayI = await tutorUsageCount(env, 'tutor:usage:' + todayI + ':_global'); if (globalTodayI === null) markFaultI(todayI, 'global-usage');
         const creditsI = {
           configured: tutorReady(cfgI),
-          today: { day: todayI, globalUsed: await tutorUsageCount(env, 'tutor:usage:' + todayI + ':_global'), globalCap: capsI.global, studentsActiveToday: Object.keys(usageByStudentI).filter(function (emI) { return usageByStudentI[emI] > 0; }).length, perProvider: perProviderI, verifyCalls: verifyCallsOfI(verifyTodayRecI), voiceUsed: voiceUsedTodayI },
+          today: { day: todayI, globalUsed: globalTodayI, globalCap: capsI.global, studentsActiveToday: Object.keys(usageByStudentI).filter(function (emI) { return usageByStudentI[emI] > 0; }).length, perProvider: perProviderI, verifyCalls: verifyTodayFaultI ? null : verifyCallsOfI(verifyTodayRecI), voiceUsed: voiceUsedTodayI }, // R10-S6 (H4): faulted reads ride as null.
           last7: last7I,
           topStudentsToday: topStudentsI,
           caps: { perStudentDay: capsI.perStudent, globalDay: capsI.global }
         };
-        return json({ ok: true, days: daysI, gaps: { total7d: gapsTotalI, byReason: gapsByReasonI, recent: recentGapsI.slice(0, 20) }, feedback: { up: fbUpI, down: fbDownI, downExcerpts: downExcerptsI.slice(0, 10) }, verify: verifyI, voice: { enabled: vcI.enabled, hasKey: vcI.hasKey, dailyCapPerStudent: vcI.dailyCap, usageTodayGlobal: voiceUsedTodayI }, credits: creditsI }, 200, origin);
+        const outI = { ok: true, days: daysI, gaps: { total7d: gapsTotalI, byReason: gapsByReasonI, recent: recentGapsI.slice(0, 20) }, feedback: { up: fbUpI, down: fbDownI, downExcerpts: downExcerptsI.slice(0, 10) }, verify: verifyI, voice: { enabled: vcI.enabled, hasKey: vcI.hasKey, dailyCapPerStudent: vcI.dailyCap, usageTodayGlobal: voiceUsedTodayI }, credits: creditsI };
+        if (faultsI.length) { outI.degraded = true; outI.degradedLegs = faultsI; } // R10-S6 (H4): present only when a leg faulted (the puLeadScores convention: degraded is attached only when true).
+        if (gapsFaultI) outI.gaps.complete = false; // R10-S6 (H4): the portal may print its full-coverage sentence only when the gaps read is known-complete.
+        return json(outI, 200, origin);
       }
       if (path === '/api/admin/academy/tutor-seed' && request.method === 'POST') {
         // Corpus seeding (Pack Tutor): the operator's build script
