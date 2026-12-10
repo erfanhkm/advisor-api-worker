@@ -3324,18 +3324,23 @@ async function buildUsageSplit(env, reqCtx) {
         siteM.push({ key: 'kv_writes_self', label: 'LEADS KV writes (self-counted)', used: wrS ? wrS.count : null, limit: 1000, unit: 'writes', pct: wrS ? pctOf(wrS.count, 1000) : null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Spillway to R2 is LIVE on the site deployment: on a write-cap day, records divert to R2 and drain back into KV after the reset.', state: wrS ? 'ok' : 'unreadable', note: 'Counted by the worker itself (usage:writes, coalesced flush every 20 writes).', extra: wrS ? { families: wrS.families, puts: wrS.puts, deletes: wrS.deletes } : null });
         let spillB = null;
         try { spillB = await siteSpillBacklog(env); } catch (e) {}
-        siteM.push({ key: 'spill_backlog', label: 'Site KV spill backlog', used: (spillB && spillB.available) ? spillB.total : null, limit: null, unit: 'entries', pct: null, resetText: 'Drips back at \u226425/hour outside the 00:00\u201301:00 UTC reset hour.', resetKind: 'none', fallback: 'This IS the fallback working \u2014 overflow records stay readable from R2 until drained.', state: (spillB && spillB.available) ? 'info' : 'unreadable', note: (spillB && spillB.available && spillB.total > 0) ? 'Entries waiting in the R2 overflow; the hourly drip replays \u226425 per tick.' : 'Empty \u2014 no spill waiting.', extra: spillB ? { families: spillB.families } : null });
-        let mqUnsent = null, mqOldest = null;
+        siteM.push({ key: 'spill_backlog', label: 'Site KV spill backlog', used: (spillB && spillB.available && !spillB.partial) ? spillB.total : null, limit: null, unit: 'entries', pct: null, resetText: 'Drips back at \u226425/hour outside the 00:00\u201301:00 UTC reset hour.', resetKind: 'none', fallback: 'This IS the fallback working \u2014 overflow records stay readable from R2 until drained.', state: (spillB && spillB.available && !spillB.partial) ? 'info' : 'unreadable', note: (spillB && spillB.partial) ? ('Only ' + spillB.answered + ' of ' + spillB.expected + ' spill families answered — the backlog sum (' + spillB.total + ') is partial, shown as unreadable rather than a clean total.') : ((spillB && spillB.available && spillB.total > 0) ? 'Entries waiting in the R2 overflow; the hourly drip replays \u226425 per tick.' : 'Empty — no spill waiting.'), extra: spillB ? { families: spillB.families, partial: !!spillB.partial, answered: (typeof spillB.answered === 'number' ? spillB.answered : null), expected: (typeof spillB.expected === 'number' ? spillB.expected : null) } : null });
+        let mqUnsent = null, mqOldest = null, mqFaults = 0, mqPartialN = null;
         try {
           const mk = await listAllKeys(env, 'mailq:', 2000);
           let n = 0, oldest = null;
           for (let i = 0; i < mk.length; i += 20) {
-            const batch = await Promise.all(mk.slice(i, i + 20).map(function (k) { return env.LEADS.get(String(k.name || k), { type: 'json' }).catch(function () { return null; }); }));
+            const batch = await Promise.all(mk.slice(i, i + 20).map(function (k) { return env.LEADS.get(String(k.name || k), { type: 'json' }).catch(function () { mqFaults++; return null; }); }));
             for (const mr of batch) { if (mr && !mr.sent) { n++; if (mr.created_at && (!oldest || mr.created_at < oldest)) oldest = mr.created_at; } }
           }
-          mqUnsent = n; mqOldest = oldest;
+          /* R10-S9d(i): a THROWING per-record get is not an absent
+             record — the count is partial and must not be pushed as
+             the total. A null return (record deleted between the
+             list and the get) stays a legitimate skip. */
+          if (mqFaults > 0) mqPartialN = n; else mqUnsent = n;
+          mqOldest = oldest;
         } catch (e) {}
-        siteM.push({ key: 'mail_queue', label: 'Mail queue — unsent', used: mqUnsent, limit: null, unit: 'emails', pct: null, resetText: 'No reset — held mail leaves only via the owner\'s per-item release.', resetKind: 'none', fallback: 'None — the mailer IS provisioned (cfg:mail, 2026-12-01) and auto-send is off by design; held mail waits for the owner\'s per-item release.', state: mqUnsent === null ? 'unreadable' : 'info', note: 'Unsent records only. The queue list also counts already-sent history, so its total can read higher.', extra: { oldestUnsentAt: mqOldest } });
+        siteM.push({ key: 'mail_queue', label: 'Mail queue — unsent', used: mqUnsent, limit: null, unit: 'emails', pct: null, resetText: 'No reset — held mail leaves only via the owner\'s per-item release.', resetKind: 'none', fallback: 'None — the mailer IS provisioned (cfg:mail, 2026-12-01) and auto-send is off by design; held mail waits for the owner\'s per-item release.', state: mqUnsent === null ? 'unreadable' : 'info', note: mqPartialN !== null ? ('Partial read — ' + mqFaults + ' record read(s) failed, so the unsent count (at least ' + mqPartialN + ' seen) is shown as unreadable rather than a false total.') : 'Unsent records only. The queue list also counts already-sent history, so its total can read higher.', extra: { oldestUnsentAt: mqOldest, partial: mqPartialN !== null, faultedGets: mqFaults, partialCount: mqPartialN } });
         let bkS = null;
         try { bkS = await env.LEADS.get('backup:last', { type: 'json' }); } catch (e) {}
         siteM.push({ key: 'kv_backup', label: 'Last KV backup (LEADS)', used: null, limit: null, unit: '', pct: null, resetText: 'Auto-backup runs nightly from Dec 1; the weekly snapshot stamps here too.', resetKind: 'none', fallback: 'In-namespace rollback copy only — the off-platform export is resilience P0-4.', state: (bkS && bkS.verifiedAgainstLog === false) ? 'unverified' : 'info', note: bkS ? ((bkS.verifiedAgainstLog === false) ? 'Backup stamp is NOT verified against backup:log — treat its keys/bytes as unconfirmed.' : null) : 'No backup stamp recorded yet.', extra: bkS ? { at: bkS.at || null, keys: bkS.keys || 0, verifiedAgainstLog: bkS.verifiedAgainstLog === undefined ? null : !!bkS.verifiedAgainstLog, unverified: bkS.verifiedAgainstLog === false } : null }); // W-TRUTH-FIX Defect 4: this reader now consults verifiedAgainstLog (only === false bites; runFullBackup stamps carry no field)
@@ -19655,17 +19660,20 @@ async function siteSpillDrain(env, opts) {
    Read-only: manifests come from the bridge; no KV writes. */
 async function siteSpillBacklog(env) {
   const cfg = await siteSpillCfg(env);
-  if (!cfg) return { available: false, total: 0, families: {} };
+  if (!cfg) return { available: false, total: 0, families: {}, answered: 0, expected: SITE_SPILL_FAMILIES.length, partial: false };
   const families = {};
-  let total = 0, any = false;
+  let total = 0, any = false, answered = 0;
   for (const f of SITE_SPILL_FAMILIES) {
     const man = await siteSpillManifest(env, f, false);
     if (!man) continue;
-    any = true;
+    any = true; answered++;
     const n = Object.keys(man.entries || {}).length;
     families[f] = n; total += n;
   }
-  return { available: any, total: total, families: families };
+  /* R10-S9d(ii): a family whose manifest did not answer is NOT a
+     family with zero backlog — the sum over the answering families
+     is partial, and callers must not present it as the total. */
+  return { available: any, total: total, families: families, answered: answered, expected: SITE_SPILL_FAMILIES.length, partial: answered < SITE_SPILL_FAMILIES.length };
 }
 /* Deterministic ±0–4 min jitter derived from the UTC day+hour, so the
    drip never aligns with the :07 watchdog's own writes or the
@@ -26640,6 +26648,7 @@ async function brainUsageDetailed(env) {
   let total = 0;
   try { total = brainUsageParse(await env.LEADS.get('brain:usage:' + day)); }
   catch (e) { return { used: null, stale: true, unreadable: true, day: day, bufferOnly: (brainBuf.day === day) ? brainBuf.usage : 0 }; }
+  let deltaFaults = 0;
   try {
     const meta = await brainFoldedMap(env);
     let cursor;
@@ -26647,12 +26656,19 @@ async function brainUsageDetailed(env) {
       const page = await kvList(env, { prefix: 'brain:d:' + day + ':', limit: 1000, cursor: cursor });
       for (const k of page.keys) {
         if (meta.u[k.name]) continue;
-        const d = await env.LEADS.get(k.name, { type: 'json' }).catch(function () { return null; });
+        /* R10-S9d(iii) (S4-QC ruling): a get that returns null is
+           LEGITIMATE — the fold deletes deltas between the list and
+           the get — and stays a silent skip. Only an actual THROW
+           counts, and any throw makes the sum partial: flag it
+           unreadable instead of presenting a partial as the total. */
+        let d = null;
+        try { d = await env.LEADS.get(k.name, { type: 'json' }); } catch (e) { deltaFaults++; continue; }
         if (d && typeof d.usage === 'number' && isFinite(d.usage)) total += d.usage;
       }
       cursor = page.list_complete ? undefined : page.cursor;
     } while (cursor);
   } catch (e) { return { used: null, stale: true, unreadable: true, day: day, bufferOnly: (brainBuf.day === day) ? brainBuf.usage : 0 }; }
+  if (deltaFaults > 0) return { used: null, stale: true, unreadable: true, partial: true, deltaFaults: deltaFaults, day: day, bufferOnly: (brainBuf.day === day) ? brainBuf.usage : 0 };
   if (brainBuf.day === day) total += brainBuf.usage;
   return { used: total, stale: false, unreadable: false, day: day };
 }
@@ -41065,6 +41081,14 @@ async function handleRequest(request, env, ctx) {
         rec.aiEdited = true;
         rec.compliance = compE.issues;
         const eb2Lint = await ebLintStamp(env, finalText, rec); if (eb2Lint) rec.lint = eb2Lint; // Pack EB-2: an edit re-lints the draft — the send gate reads rec.lint, so an edited-in claim must not ride a stale clean stamp (and a fixed draft clears its blocks)
+        /* R10-S9 gate M1: draft-edit holds no wsafGuard lock, so re-read
+           immediately before the put and abort if the record was sent or
+           claimed by a release (sendState 'sending') since the first read —
+           this stale edit snapshot must never overwrite a send. */
+        const rawDe2 = await siteKvGet(env, 'mailq:' + mid);
+        let recDe2 = null;
+        try { recDe2 = rawDe2 ? JSON.parse(rawDe2) : null; } catch (e) {}
+        if (!recDe2 || recDe2.sent || (recDe2.sendState && recDe2.sendState.state === 'sending')) return json({ ok: false, error: 'conflict' }, 409, origin);
         await siteKvPut(env, 'mailq:' + mid, JSON.stringify(rec));
         if (original && original.trim() !== finalText.trim()) { try { await brainStyleAdd(env, { original: original, final: finalText, kind: 'held-draft', ref: rec.ref || '' }); } catch (e) {} }
         return json({ ok: true, learned: !!(original && original.trim() !== finalText.trim()), compliance: compE.issues }, 200, origin);
@@ -41582,8 +41606,13 @@ async function handleRequest(request, env, ctx) {
           for (const rec of batch) if (rec) recs.push(rec);
         }
         recs.sort(function (a, b) { return String(b.created_at || '').localeCompare(String(a.created_at || '')); });
+        /* R10-S9a: additive ?offset= paging — the handler already
+           materialises and sorts the full queue, so a window offset
+           changes no contract: no param = the original newest-100
+           response, byte for byte apart from the added offset field. */
+        const mqOffset = Math.max(0, parseInt(url.searchParams.get('offset') || '0', 10) || 0);
         const out = [];
-        for (const rec of recs.slice(0, 100)) {
+        for (const rec of recs.slice(mqOffset, mqOffset + 100)) {
           delete rec.token; // token stripped for every kind, not just verify (cycle 29, Claude H1)
           const emS = normEmail(rec.to || '');
           let sig = { banned: false, dnc: false };
@@ -41593,7 +41622,7 @@ async function handleRequest(request, env, ctx) {
         }
         // Pack AcademyBuildA (Scan L3): total + truncated ride
         // along — the 100-record slice is no longer silent.
-        return json({ ok: true, mail: out, total: recs.length, truncated: recs.length > out.length }, 200, origin);
+        return json({ ok: true, mail: out, total: recs.length, truncated: (mqOffset + out.length) < recs.length, offset: mqOffset }, 200, origin);
       }
       const mqm = path.match(/^\/api\/admin\/mailq\/([A-Za-z0-9-]+)$/);
       if (mqm && request.method === 'DELETE') {
@@ -41611,18 +41640,50 @@ async function handleRequest(request, env, ctx) {
         return json({ ok: true }, 200, origin);
       }
       if (mqm && request.method === 'PATCH') {
-        const raw = await siteKvGet(env, 'mailq:' + mqm[1]);
-        if (!raw) return json({ ok: false, error: 'not_found' }, 404, origin);
-        let rec = null;
-        try { rec = JSON.parse(raw); } catch (e) {}
-        if (!rec) return json({ ok: false, error: 'corrupt' }, 500, origin);
-        if (!rec.sent) {
-          rec.sent = true;
-          rec.sent_at = new Date().toISOString();
-          await siteKvPut(env, 'mailq:' + mqm[1], JSON.stringify(rec), { expirationTtl: 90 * 86400 }); // sent records age out instead of accumulating forever (cycle 29, Claude L7)
-          if (rec.aiText) { try { await brainOutcome(env, { type: 'draft_approved', ref: rec.ref || '', edited: !!rec.aiEdited }); } catch (e) {} } // Portal Brain 2 feedback loop
-        }
-        return json({ ok: true }, 200, origin);
+        /* R10-S9c (C7): mark-sent is a whole-record RMW that raced
+           mailReleaseSend and draft-edit unguarded — a mark landing
+           mid-release overwrote the 'sending' claim (or a just-sent
+           record) with a stale snapshot. Release's own claim shape
+           (stamp sendState='sending' + claim token on a RAW put,
+           then verify) does NOT fit this route: it arbitrates
+           between two TRANSMITTING releases, and stamping a sending
+           state from a bookkeeping route would corrupt the state
+           machine it arbitrates — a mark is not a send attempt and
+           must never hold a claim. The codebase's per-record
+           discipline for a single-record RMW route is the wsafGuard
+           lock (the leadpatch:'<id>' pattern): hold it across
+           read -> check -> put, and refuse honestly when the record
+           is mid-send or already sent. The sending-state check is
+           the interlock with release, which stamps 'sending' before
+           its provider call without taking this lock. */
+        const mqLock = await wsafGuardAcquire(env, 'mailq:' + mqm[1], 15);
+        if (!mqLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+          const raw = await siteKvGet(env, 'mailq:' + mqm[1]);
+          if (!raw) return json({ ok: false, error: 'not_found' }, 404, origin);
+          let rec = null;
+          try { rec = JSON.parse(raw); } catch (e) {}
+          if (!rec) return json({ ok: false, error: 'corrupt' }, 500, origin);
+          if (rec.sent) return json({ ok: true, already_sent: true }, 200, origin); // R10-S9 gate L1: already-sent is an idempotent no-op success (the pre-S9 base behaviour) — a retry after a lost response must not surface a false 'could not mark sent'; 409 is kept for sending_in_progress and in_flight
+          if (rec.sendState && rec.sendState.state === 'sending') return json({ ok: false, error: 'sending_in_progress' }, 409, origin);
+          /* R10-S9 gate M1: draft-edit does NOT hold this lock (source proof
+             in GATE-RECORD.md), so re-read immediately before the put:
+             abort if sent/sendState changed under us, and stamp the FRESH
+             record so a draft-edit that landed mid-flight is preserved,
+             never overwritten by this request's stale snapshot. */
+          const rawMq2 = await siteKvGet(env, 'mailq:' + mqm[1]);
+          if (!rawMq2) return json({ ok: false, error: 'not_found' }, 404, origin);
+          let freshMq = null;
+          try { freshMq = JSON.parse(rawMq2); } catch (e) {}
+          if (!freshMq) return json({ ok: false, error: 'corrupt' }, 500, origin);
+          if (freshMq.sent) return json({ ok: true, already_sent: true }, 200, origin); // gate L1 shape on the re-read path too
+          if (freshMq.sendState && freshMq.sendState.state === 'sending') return json({ ok: false, error: 'sending_in_progress' }, 409, origin);
+          freshMq.sent = true;
+          freshMq.sent_at = new Date().toISOString();
+          await siteKvPut(env, 'mailq:' + mqm[1], JSON.stringify(freshMq), { expirationTtl: 90 * 86400 }); // sent records age out instead of accumulating forever (cycle 29, Claude L7)
+          if (freshMq.aiText) { try { await brainOutcome(env, { type: 'draft_approved', ref: freshMq.ref || '', edited: !!freshMq.aiEdited }); } catch (e) {} } // Portal Brain 2 feedback loop
+          return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'mailq:' + mqm[1], mqLock); }
       }
       /* Pack MailSend (2026-11-10): the REAL send — the owner's
          explicit per-item release from the Outbox. Distinct from the
