@@ -472,19 +472,58 @@ function statAddInto(dst, src) {
   const uv = (src && src.uv) || {};
   for (const h of Object.keys(uv)) dst.uv[h] = 1;
 }
+let trackRetry = null; // R10-S5 (V6): a delta whose put failed while the live buffer had already rolled to another day parks here and is re-put by the next flushTrack, under its OWN day key.
+function trackMergeBack(day, docObj, events, firstTs, uvCount) {
+  // flushPerf discipline (R10-S5, V6): a failed delta put is never dropped —
+  // the delta merges back for the next flush. Same-day live buffer first;
+  // no live buffer -> the delta becomes the live buffer again; a live buffer
+  // for ANOTHER day is never polluted (the day-roll path in /api/track
+  // flushes the old day before replacing trackBuf) — the delta parks in
+  // trackRetry instead and flushTrack re-puts it first next time.
+  if (trackBuf && trackBuf.day === day) {
+    statAddInto(trackBuf.doc, docObj);
+    trackBuf.events += events;
+    trackBuf.uvCount = (trackBuf.uvCount || 0) + (uvCount || 0);
+    if (firstTs && (!trackBuf.firstTs || firstTs < trackBuf.firstTs)) trackBuf.firstTs = firstTs;
+  } else if (!trackBuf) {
+    trackBuf = { day: day, doc: docObj, events: events, firstTs: firstTs, uvCount: uvCount || 0 };
+  } else if (trackRetry && trackRetry.day === day) {
+    statAddInto(trackRetry.doc, docObj);
+    trackRetry.events += events;
+    trackRetry.uvCount = (trackRetry.uvCount || 0) + (uvCount || 0);
+    if (firstTs && (!trackRetry.firstTs || firstTs < trackRetry.firstTs)) trackRetry.firstTs = firstTs;
+  } else if (!trackRetry) {
+    trackRetry = { day: day, doc: docObj, events: events, firstTs: firstTs, uvCount: uvCount || 0 };
+  } else {
+    // Retry slot already holds another day: fold into the live buffer rather
+    // than drop (bounded cross-day attribution, strictly better than loss).
+    statAddInto(trackBuf.doc, docObj);
+    trackBuf.events += events;
+    trackBuf.uvCount = (trackBuf.uvCount || 0) + (uvCount || 0);
+  }
+}
+function trackPutDelta(env, day, docObj, events, firstTs, uvCount) {
+  const key = 'stat:d:' + day + ':' + statIso() + ':' + (++statSeq);
+  const snapshot = JSON.stringify(docObj);
+  trackFlushChain = trackFlushChain.then(async function () {
+    try { await env.LEADS.put(key, snapshot, { expirationTtl: STAT_DELTA_TTL }); }
+    catch (e) { try { trackMergeBack(day, JSON.parse(snapshot), events, firstTs, uvCount); } catch (e2) {} }
+  });
+  return trackFlushChain;
+}
 function flushTrack(env) {
+  if (trackRetry) { const r = trackRetry; trackRetry = null; trackPutDelta(env, r.day, r.doc, r.events, r.firstTs, r.uvCount); }
   const buf = trackBuf;
   if (!buf || buf.events === 0) return trackFlushChain;
   // The delta accumulates in buf.doc from an EMPTY doc (see /api/track):
   // nothing is loaded from KV any more, so the old loadFailed overwrite
   // guard has no work left — a flush writes only this isolate's own key.
-  const key = 'stat:d:' + buf.day + ':' + statIso() + ':' + (++statSeq);
-  const snapshot = JSON.stringify(buf.doc);
+  const day = buf.day, docObj = buf.doc, events = buf.events, firstTs = buf.firstTs, uvCount = buf.uvCount || 0;
   buf.events = 0;
   buf.firstTs = 0;
   buf.doc = statEmptyDoc();
   buf.uvCount = 0;
-  trackFlushChain = trackFlushChain.then(function () { return env.LEADS.put(key, snapshot, { expirationTtl: STAT_DELTA_TTL }); }).catch(function () {});
+  trackPutDelta(env, day, docObj, events, firstTs, uvCount);
   return trackFlushChain;
 }
 /* The fold — runs ONLY from scheduled(), the sole writer of
@@ -2339,14 +2378,23 @@ async function prKvJson(env, key) {
    budget is conservative and race-tolerant by design; a <=10-call lag
    is inside its existing tolerance. */
 let prBudgetBuf = { hour: '', base: -1, pending: 0 };
+let prBudgetLastTry = 0; // R10-S5 gate L-2: retry cooldown — while the base is UNLOADED, prBudgetTotal re-attempts the KV load at most once per 5 s per isolate.
 let prBudgetChain = Promise.resolve();
 function prBudgetHour() { return new Date().toISOString().slice(0, 13); }
 async function prBudgetLoad(env, h) { try { return Number(await env.LEADS.get('prbudget:' + h)) || 0; } catch (e) { return -1; } }
 async function prBudgetTotal(env) {
   const h = prBudgetHour();
   if (prBudgetBuf.hour !== h) prBudgetBuf = { hour: h, base: -1, pending: 0 };
-  if (prBudgetBuf.base < 0) { const loaded = await prBudgetLoad(env, h); if (loaded >= 0) prBudgetBuf.base = loaded; }
-  return prBudgetBuf.base < 0 ? prBudgetBuf.pending : prBudgetBuf.base + prBudgetBuf.pending;
+  // R10-S5 gate L-2: inside the 5 s cooldown the load is NOT re-attempted —
+  // the base stays unknown and the -1 return below stands for this call.
+  if (prBudgetBuf.base < 0 && Date.now() - prBudgetLastTry >= 5000) { prBudgetLastTry = Date.now(); const loaded = await prBudgetLoad(env, h); if (loaded >= 0) prBudgetBuf.base = loaded; }
+  // R10-S5 (V3): an UNKNOWN base is reported as -1, never as the bare pending
+  // count — pending-as-total made a faulted load look like an empty hour, so
+  // the 300/h decision in prGeocode admitted calls past the real cap. The
+  // load is re-attempted on every call while base < 0, so a transient fault
+  // costs only the faulted call(s); a sustained fault admits nothing and can
+  // never overshoot the cap.
+  return prBudgetBuf.base < 0 ? -1 : prBudgetBuf.base + prBudgetBuf.pending;
 }
 function flushPrBudget(env) {
   if (prBudgetBuf.base < 0) return prBudgetChain;
@@ -2390,7 +2438,7 @@ async function prGeocode(env, query, byPostal) {
   let budgetN = 0;
   try {
     budgetN = await prBudgetTotal(env);
-    if (budgetN >= 300) return { geo: null, status: 'unavailable' };
+    if (budgetN < 0 || budgetN >= 300) return { geo: null, status: 'unavailable' }; // R10-S5 (V3): budgetN < 0 = base unreadable this call — degrade exactly like exhaustion for THIS call only; the next call retries the load.
   } catch (e) {}
   const u = 'https://nominatim.openstreetmap.org/search?format=jsonv2&limit=1&addressdetails=1&countrycodes=ca&' +
     (byPostal ? 'postalcode=' : 'q=') + encodeURIComponent(query);
@@ -16273,7 +16321,8 @@ async function waDraftFor(env, phone) {
 // The free plan caps list operations at 1,000/day (that is the budget that
 // ran out on 2026-10-22). The worker counts its own app-traffic list calls
 // (coalesced KV flush every 20) so maintenance can warn BEFORE the wall.
-let listOpsToday = -1, listOpsDay = '', listOpsDirty = 0;
+let listOpsToday = -1, listOpsDay = '', listOpsDirty = 0, listOpsPending = 0; // R10-S5 (V4): listOpsPending buffers increments counted while the day base is UNLOADED (listOpsToday < 0); they merge in only when a load succeeds.
+let listOpsLastTry = 0; // R10-S5 gate L-2: retry cooldown — while UNLOADED, countListOp re-attempts the KV load at most once per 5 s per isolate (a sustained fault must not add a throwing read to every event).
 function vancouverDay() { try { return new Intl.DateTimeFormat('en-CA', { timeZone: 'America/Vancouver', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()); } catch (e) { return new Date().toISOString().slice(0, 10); } }
 // KV daily quotas reset at midnight UTC, so the list-usage counter is keyed
 // to the UTC day (cycle 25) — a Vancouver-day key lagged the real quota
@@ -16281,11 +16330,37 @@ function vancouverDay() { try { return new Intl.DateTimeFormat('en-CA', { timeZo
 function utcDay() { return new Date().toISOString().slice(0, 10); }
 async function countListOp(env) {
   const day = utcDay();
-  if (listOpsDay !== day) { listOpsDay = day; listOpsToday = -1; listOpsDirty = 0; }
-  if (listOpsToday < 0) {
-    try { const u = await env.LEADS.get('usage:lists:' + day, { type: 'json' }); listOpsToday = (u && typeof u.count === 'number') ? u.count : 0; } catch (e) { listOpsToday = 0; }
+  if (listOpsDay !== day) {
+    // R10-S5 (V4) day-roll: flush the OLD day's unflushed tail BEFORE rolling
+    // when its base was loaded (the pre-fix roll silently discarded up to 19
+    // increments). If the old day was never loaded there is no absolute total
+    // to write — its buffered increments were never counted against any read
+    // base, so they are discarded with the roll, by design (stated here, not
+    // silently): writing them would fabricate an absolute day count.
+    const oldDay = listOpsDay, oldTotal = listOpsToday, oldDirty = listOpsDirty;
+    // R10-S5 gate L-1: reset the globals SYNCHRONOUSLY, before any await — a
+    // second request in this isolate straddling the roll must find the NEW
+    // day already installed, or its load assignment would overwrite the
+    // first request's increments (the pack shape awaited the old-day put
+    // BEFORE resetting, so a straddling request re-entered the roll). The
+    // old-day put below uses only the captured locals, so resetting first
+    // loses nothing.
+    listOpsDay = day; listOpsToday = -1; listOpsDirty = 0; listOpsPending = 0;
+    if (oldDay && oldTotal >= 0 && oldDirty > 0) {
+      try { await env.LEADS.put('usage:lists:' + oldDay, JSON.stringify({ count: oldTotal, at: new Date().toISOString() }), { expirationTtl: 7 * 86400 }); } catch (e) {}
+    }
   }
-  listOpsToday++; listOpsDirty++;
+  if (listOpsToday < 0) {
+    // R10-S5 (V4): a faulted load must NOT seed the base. The counter stays
+    // UNLOADED, this increment buffers in listOpsPending, and NO absolute
+    // total is ever put until a load succeeds — the pre-fix catch latched
+    // listOpsToday = 0, so the next >=20 flush overwrote the stored day
+    // count (e.g. 800) with this isolate's partial total (~20).
+    if (Date.now() - listOpsLastTry < 5000) { listOpsPending++; return; } // R10-S5 gate L-2: inside the 5 s cooldown — buffer this increment, skip the load attempt.
+    listOpsLastTry = Date.now();
+    try { const u = await env.LEADS.get('usage:lists:' + day, { type: 'json' }); listOpsToday = (u && typeof u.count === 'number') ? u.count : 0; } catch (e) { listOpsPending++; return; }
+    listOpsToday += listOpsPending + 1; listOpsDirty += listOpsPending + 1; listOpsPending = 0;
+  } else { listOpsToday++; listOpsDirty++; }
   if (listOpsDirty >= 20) {
     listOpsDirty = 0;
     try { await env.LEADS.put('usage:lists:' + day, JSON.stringify({ count: listOpsToday, at: new Date().toISOString() }), { expirationTtl: 7 * 86400 }); } catch (e) {}
@@ -21193,9 +21268,18 @@ function acsecStateFor(ne) {
   }
   return st;
 }
+let acsecLastLoadTry = 0; // R10-S5 gate L-2: retry cooldown — while a state is UNLOADED, acsecLoad re-attempts its KV reads at most once per 5 s per isolate.
 async function acsecLoad(env, st) {
   if (st.loaded) return st;
-  st.loaded = true;
+  if (Date.now() - acsecLastLoadTry < 5000) return st; // R10-S5 gate L-2: inside the 5 s cooldown — events keep accumulating on the in-memory state; the load retries when the window lapses.
+  acsecLastLoadTry = Date.now();
+  // R10-S5 (V7): 'loaded' latches ONLY after BOTH reads succeed. The pre-fix
+  // code latched before the reads, so a throwing read left zeroed state
+  // marked loaded and the next acsecFlush whole-doc put overwrote the stored
+  // cumulative acsec:count/flag records with isolate-partial values. A
+  // partial apply before a throw is safe to retry: the scalar fields are
+  // assignments (not +=) and the collections are Sets, so re-applying the
+  // same stored record is idempotent.
   try {
     const rec = await acadRawGet(env, 'acsec:count:' + st.day + ':' + st.email, { type: 'json' });
     if (rec) {
@@ -21206,6 +21290,7 @@ async function acsecLoad(env, st) {
     }
     const fl = await acadRawGet(env, 'acsec:flag:' + st.day + ':' + st.email, { type: 'json' });
     if (fl && Array.isArray(fl.reasons)) for (const r of fl.reasons) { st.reasons.add(String(r)); st.flushedReasons.add(String(r)); }
+    st.loaded = true;
   } catch (e) {}
   return st;
 }
@@ -21217,6 +21302,18 @@ function acsecReasons(st) {
 }
 async function acsecFlush(env, st, force) {
   const now = Date.now();
+  // R10-S5 (V7) + gate L-3 (comment corrected): never whole-doc put from an
+  // unloaded base. While unloaded, what accumulates in memory is the pending
+  // count and the Sets (booklets, reasons) ONLY: the scalar counts
+  // (bookletGets/quizServes/videoTokens) accumulated during the fault window
+  // are OVERWRITTEN by the assignment-style acsecLoad when it heals — they do
+  // NOT survive; only the Sets do (QC LOW-2 / verdict L-3). This gate also
+  // sits ABOVE the force check below, so a FORCED flush (force=true, e.g. on
+  // a newly crossed acsec:flag reason) is withheld until a load succeeds —
+  // deliberate: no count doc or flag reason is ever written from an
+  // unloaded base. pending is not reset here; acsecLoad retries on the
+  // next event (subject to the gate L-2 cooldown).
+  if (!st.loaded) return false;
   if (!force && st.pending < ACSEC_FLUSH_EVENTS && (now - st.lastFlush) < ACSEC_FLUSH_MS) return false;
   const reasons = acsecReasons(st);
   const newReason = [...reasons].some(function (r) { return !st.flushedReasons.has(r); });
@@ -26296,16 +26393,44 @@ function brainUsageParse(raw) {
   if (s.charAt(0) === '{') { try { const j = JSON.parse(s); return (j && typeof j.n === 'number' && isFinite(j.n)) ? Math.floor(j.n) : 0; } catch (e) { return 0; } }
   return parseInt(s, 10) || 0;
 }
+let brainRetry = null; // R10-S5 (V6): a delta whose put failed while the live buffer had already rolled to another day parks here and is re-put by the next flushBrain, under its OWN day key.
+function brainMergeBack(day, usage, entries) {
+  // flushPerf discipline (R10-S5, V6): a failed delta put is never dropped —
+  // usage/entries merge back for the next flush. Same-day live buffer first;
+  // a live buffer for ANOTHER day is never polluted (brainBufDay flushes the
+  // old day before rolling) — the delta parks in brainRetry instead.
+  if (!brainBuf.day || brainBuf.day === day) {
+    if (!brainBuf.day) brainBuf.day = day;
+    brainBuf.usage += usage;
+    if (entries.length) brainBuf.log = entries.concat(brainBuf.log);
+    if (!brainBuf.firstTs) brainBuf.firstTs = Date.now();
+  } else if (brainRetry && brainRetry.day === day) {
+    brainRetry.usage += usage;
+    if (entries.length) brainRetry.log = entries.concat(brainRetry.log);
+  } else if (!brainRetry) {
+    brainRetry = { day: day, usage: usage, log: entries.slice(), firstTs: Date.now() };
+  } else {
+    // Retry slot already holds another day: fold into the live buffer rather
+    // than drop (bounded cross-day attribution, strictly better than loss).
+    brainBuf.usage += usage;
+    if (entries.length) brainBuf.log = entries.concat(brainBuf.log);
+  }
+}
+function brainPutDelta(env, day, usage, entries) {
+  brainFlushChain = brainFlushChain.then(async function () {
+    if (usage > 0) { try { await env.LEADS.put('brain:d:' + day + ':' + brainIso() + ':' + (++brainSeq), JSON.stringify({ usage: usage, at: new Date().toISOString() }), { expirationTtl: 172800 }); } catch (e) { brainMergeBack(day, usage, []); } }
+    if (entries.length) { try { await env.LEADS.put('brain:logd:' + brainIso() + ':' + (++brainLogSeq), JSON.stringify({ entries: entries, at: new Date().toISOString() }), { expirationTtl: 172800 }); } catch (e) { brainMergeBack(day, 0, entries); } }
+  }).catch(function () {});
+  return brainFlushChain;
+}
 function flushBrain(env) {
+  if (brainRetry) { const r = brainRetry; brainRetry = null; brainPutDelta(env, r.day, r.usage, r.log); }
   if (brainBuf.usage === 0 && brainBuf.log.length === 0) return brainFlushChain;
   const day = brainBuf.day || todayVancouver();
   const usage = brainBuf.usage;
   const entries = brainBuf.log.slice();
   brainBuf = { day: day, usage: 0, log: [], firstTs: 0 };
-  brainFlushChain = brainFlushChain.then(async function () {
-    if (usage > 0) { try { await env.LEADS.put('brain:d:' + day + ':' + brainIso() + ':' + (++brainSeq), JSON.stringify({ usage: usage, at: new Date().toISOString() }), { expirationTtl: 172800 }); } catch (e) {} }
-    if (entries.length) { try { await env.LEADS.put('brain:logd:' + brainIso() + ':' + (++brainLogSeq), JSON.stringify({ entries: entries, at: new Date().toISOString() }), { expirationTtl: 172800 }); } catch (e) {} }
-  }).catch(function () {});
+  brainPutDelta(env, day, usage, entries);
   return brainFlushChain;
 }
 function brainBufDay(env) {
