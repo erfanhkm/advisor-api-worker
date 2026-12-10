@@ -24841,18 +24841,131 @@ async function puPushStatus(env) {
 }
 
 /* ---- systems 1+2: attention feed + lead scoring + Today ---- */
-async function puAttentionAdd(env, kind, text, ref) {
+/* Pack R10-S8 (C3): per-item keys + reader merge (the LIVE-08 /
+   U-37 pattern for this shape). The old single-doc RMW
+   (get 'attention' -> unshift -> put the whole list) silently lost
+   items whenever two of its many concurrent producers (rules
+   engine, brain agent steps, market brief, calibration,
+   market-stats waitUntil adds) read the same snapshot: each put
+   overwrote the other's unshift. A KV claim/lock (the wsafGuard
+   pattern) was rejected for the writer side: its documented
+   propagation residual reopens exactly this window between
+   isolates, and every producer would pay a lock round-trip for a
+   feed that has a single funnel reader (puAttentionList — see the
+   reader census in this pack's BUILD-REPORT). Instead each item
+   is written under its OWN key ('attn:<atISO>:<rand>'), a put
+   that cannot overwrite a concurrent producer's item, and
+   puAttentionList merges the per-item keys with the legacy
+   'attention' doc (which is no longer written, so its existing
+   items stay visible forever). The 50-cap is reader-side in
+   puAttentionList; an opportunistic prune below deletes only
+   SPECIFIC aged-out per-item keys (never a whole-list rewrite),
+   so pruning cannot lose a concurrent item either. The prune is
+   BOUNDED (R10-S8 fix pass, QC F1): at most 5
+   deletes per add, so a single add costs at most 1 put + 5 deletes
+   and a stale backlog drains over subsequent adds instead of
+   spending a material share of the daily KV write cap in one call.
+   Contract: fail-soft is unchanged — this function never throws
+   and no caller may break because attention failed. It now also
+   RETURNS a result ({ok:true, deduped} on success or on an
+   exact-repeat dedupe hit, {ok:false} on any fault) and mirrors
+   it into the optional out-param when one is passed; callers
+   that ignore the result behave byte-identically to before.
+   MarketStatsDO._raiseMirrorStaleAlert (R10-S8b) is the one
+   caller that reads it, so its latch is persisted only after
+   the add is known to have landed. */
+function puAttnRand() {
+  try { const a = new Uint8Array(6); crypto.getRandomValues(a); return Array.from(a).map(function (b) { return b.toString(16).padStart(2, '0'); }).join(''); } catch (e) { return Date.now().toString(36) + Math.random().toString(36).slice(2, 8); }
+}
+async function puAttentionEntries(env) {
+  const entries = [];
   try {
-    const cur = (await env.LEADS.get('attention', { type: 'json' })) || [];
+    const doc = (await env.LEADS.get('attention', { type: 'json' })) || [];
+    if (Array.isArray(doc)) for (const e of doc) { if (e && typeof e === 'object') entries.push({ item: e, key: null }); }
+  } catch (e) {}
+  try {
+    const keys = await listAllKeys(env, 'attn:', 1000);
+    /* R10-S8 GATE F1 (verdict F1): the item rides in the key's KV
+       metadata (see the writer below), so this ONE list returns the
+       whole feed with ZERO per-key gets — the pre-gate code paid
+       1 get per keyed item on every add and every read (~60 gets
+       in steady state, up to the 1,000-key cap on a backlog), and
+       a failed list silently hid new items behind ok:true adds.
+       A key whose metadata is missing or incomplete (written
+       before this gate, or an item too large to carry as
+       metadata) falls back to ONE body get — the Pack K / Pack E
+       metadata pattern already established in this file. */
+    const needGet = [];
+    for (const k of keys) {
+      const name = String((k && k.name) || k);
+      const md = (k && k.metadata && typeof k.metadata === 'object') ? k.metadata : null;
+      if (md && typeof md.at === 'string' && typeof md.kind === 'string' && typeof md.text === 'string') entries.push({ item: { at: md.at, kind: md.kind, text: md.text, ref: String(md.ref || '') }, key: name });
+      else needGet.push(name);
+    }
+    for (let i = 0; i < needGet.length; i += 20) {
+      const batch = await Promise.all(needGet.slice(i, i + 20).map(function (name) {
+        return env.LEADS.get(name, { type: 'json' }).then(function (v) { return { name: name, v: v }; }).catch(function () { return { name: name, v: null }; });
+      }));
+      for (const r of batch) { if (r.v && typeof r.v === 'object') entries.push({ item: r.v, key: r.name }); }
+    }
+  } catch (e) {}
+  const seen = Object.create(null); const out = [];
+  for (const en of entries) {
+    const e = en.item;
+    const sig = String(e.kind || '') + '\u0000' + String(e.ref || '') + '\u0000' + String(e.text || '') + '\u0000' + String(e.at || '');
+    if (seen[sig]) continue; seen[sig] = 1; out.push(en);
+  }
+  out.sort(function (a, b) { return String(b.item.at || '').localeCompare(String(a.item.at || '')); });
+  return out;
+}
+async function puAttentionAdd(env, kind, text, ref, out) {
+  try {
     const k2 = String(kind || 'note').slice(0, 30), t2 = brainAttnText(text, 300), r2 = String(ref || '').slice(0, 120);
+    const entries = await puAttentionEntries(env);
     // Pack PK (02-M4): an exact repeat (same kind + ref + text) is a
     // retry of an action that already landed — the rules engine
     // retries partial failures, and its notes used to duplicate on
-    // every retry. Idempotent actions must be safe to redo.
-    if (r2 && cur.some(function (e) { return e && e.kind === k2 && e.ref === r2 && e.text === t2; })) return;
-    cur.unshift({ at: new Date().toISOString(), kind: k2, text: t2, ref: r2 });
-    await env.LEADS.put('attention', JSON.stringify(cur.slice(0, 50)));
-  } catch (e) {}
+    // every retry. Idempotent actions must be safe to redo. The
+    // check now runs over the MERGED list (legacy doc + per-item
+    // keys), so a repeat of a pre-S8 doc item is still suppressed.
+    if (r2 && entries.some(function (en) { return en.item && en.item.kind === k2 && en.item.ref === r2 && en.item.text === t2; })) { if (out) { out.ok = true; out.deduped = true; } return { ok: true, deduped: true }; }
+    const at = new Date().toISOString();
+    const item = { at: at, kind: k2, text: t2, ref: r2 };
+    const itemJson = JSON.stringify(item);
+    /* R10-S8 GATE F1: the item ALSO rides as the key's KV metadata
+       (KV metadata is capped at 1 KiB; a normal item is ~520 B),
+       so the reader above lists the whole feed with zero gets.
+       An oversized item (very long multibyte text) is written
+       body-only and the reader falls back to one get for that
+       key. The body always carries the full item. */
+    const attnKey = 'attn:' + at + ':' + puAttnRand();
+    if (new TextEncoder().encode(itemJson).length <= 1000) await env.LEADS.put(attnKey, itemJson, { metadata: item });
+    else await env.LEADS.put(attnKey, itemJson);
+    /* Opportunistic prune: once the merged list is well past the
+       50-cap, delete SPECIFIC per-item keys aged out beyond the
+       newest 60 — BOUNDED to at most 5 deletes per add (the 5
+       OLDEST stale keys; entries are newest-first, so they are
+       the tail of the stale slice). Per-key deletes only — a
+       concurrent add writes a brand-new key that is never in this
+       stale set, so pruning cannot lose it. Worst-case cost of
+       one add is therefore bounded and stated: 1 put + at most 5
+       deletes (at saturation in steady state the stale set is 1,
+       so a normal saturated add costs 1 put + 1 delete). A larger
+       backlog — e.g. built while deletes faulted — drains at up
+       to 5 per subsequent add (net -4/add while adds continue)
+       instead of being deleted in a single unbounded catch-up.
+       Best-effort: any fault is ignored and never changes the
+       result above. */
+    try {
+      if (entries.length >= 60) {
+        const stale = entries.slice(59).filter(function (en) { return !!en.key; });
+        const pruneBatch = stale.slice(-5);
+        for (const en of pruneBatch) { try { await env.LEADS.delete(en.key); } catch (e) {} }
+      }
+    } catch (e) {}
+    if (out) { out.ok = true; out.deduped = false; }
+    return { ok: true, deduped: false };
+  } catch (e) { if (out) { out.ok = false; } return { ok: false }; }
 }
 /* Pack AttnFix (2026-11-10): the Today card is a genuine-alerts
    surface ('Needs attention'), NOT the whole activity feed. Every
@@ -24883,7 +24996,19 @@ function puAttentionAlerts(items) {
   return (Array.isArray(items) ? items : []).filter(function (e) { return e && PU_ATTENTION_INFO_KINDS.indexOf(e.kind) === -1; });
 }
 async function puAttentionList(env) {
-  try { return (await env.LEADS.get('attention', { type: 'json' })) || []; } catch (e) { return []; }
+  /* Pack R10-S8 (C3): the single funnel reader for the attention
+     feed. Merges the legacy 'attention' doc (frozen — no writer
+     touches it any more, its existing items remain visible) with
+     the per-item 'attn:' keys, exact-duplicate-merged, newest
+     first, capped at 50 — the cap the old writer enforced, now
+     enforced here so every consumer sees the same list the old
+     doc would have held. Each leg fails soft independently: a
+     faulted doc read still returns the per-item items and vice
+     versa; only a total failure returns [] (the old contract). */
+  try {
+    const entries = await puAttentionEntries(env);
+    return entries.map(function (en) { return en.item; }).slice(0, 50);
+  } catch (e) { return []; }
 }
 function puBand(score) { return score >= 70 ? 'hot' : score >= 40 ? 'warm' : 'cold'; }
 /* Transparent rule-based lead score, 0–100. Every point is explained by
@@ -29079,27 +29204,63 @@ export class MarketStatsDO {
      attention item + push the handlers raise (same kind, ref and
      text, so the paths dedupe against each other: the handlers
      pre-check the attention list before pushing, and
-     puAttentionAdd itself dedupes exact repeats) and sets the
-     latch BEFORE notifying, so repeated alarm retries raise
-     exactly once per episode. The latch resets when the mirror
-     heals (see _tryMirror's success paths). */
+     puAttentionAdd itself dedupes exact repeats). The latch
+     is persisted only AFTER the attention add is known to have
+     landed and BEFORE the push, so repeated alarm retries
+     raise exactly once per episode (R10-S8b — previously the
+     latch persisted first and a faulted, internally-swallowed
+     add was lost permanently for the episode). The latch
+     resets when the mirror heals (see _tryMirror's success
+     paths). */
   async _raiseMirrorStaleAlert(meta) {
     if (!meta || meta.mirrorAlerted) return false;
     if (!this._mirrorStale(meta)) return false;
-    meta.mirrorAlerted = true;
-    /* Round 5 (hardening Low 2): a failed latch persist must NOT
-       notify — reset the latch in memory and return false, so the
-       next cycle can retry the alert instead of doubling the push
-       (puAttentionAdd dedupes, puNotifyPush does not). */
-    try { await this.state.storage.put('meta', meta); } catch (e) { meta.mirrorAlerted = false; return false; }
+    /* R10-S8 GATE F2 (verdict F2): in-flight guard. The V2 order
+       sets the latch only AFTER the attention add, and the add
+       now spans a list + read + put — during that window a
+       second overlapping raise on this DO instance would pass
+       the mirrorAlerted check above and push a second time
+       (puNotifyPush does not dedupe). _raising is set here,
+       synchronously before the first await of the raise, and is
+       cleared on every exit path below; the persisted-latch
+       semantics are unchanged. */
+    if (this._raising) return false;
+    this._raising = true;
     /* Round 5 (episode-scoped ref): the ref carries this episode's
        mirrorDirtySince, so a later episode is not deduped against
        this episode's still-listed attention item. The handler
        paths compute the identical ref from the status fields. */
-    try { await puAttentionAdd(this.env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror:' + (meta.mirrorDirtySince || 0)); } catch (e) {}
+    /* Pack R10-S8 (V2): the attention add runs FIRST and the latch
+       is persisted only once the add is KNOWN to have landed
+       (puAttentionAdd reports {ok} — a dedupe hit also counts as
+       landed: the item is already listed). The old order
+       persisted mirrorAlerted=true before the add and the add's
+       internal catch swallowed any fault, so the latch blocked
+       every later retry for the episode while the portal item
+       was lost permanently (the push still fired). On a faulted
+       add the latch is left unset in memory AND in storage and
+       no push fires, so the next mirror-stale evaluation retries
+       the whole alert; the handler-side re-creation in the
+       market-stats routes stays as an unchanged second layer. */
+    let attRes = null;
+    try { attRes = await puAttentionAdd(this.env, 'market-stats', 'Market Pulse: the DO mirror of market:stats is stale past the alert threshold — KV readers are behind the DO state; see the migrate status mirror fields.', 'msmirror:' + (meta.mirrorDirtySince || 0)); } catch (e) { attRes = null; }
+    if (!attRes || attRes.ok !== true) { this._raising = false; return false; }
+    meta.mirrorAlerted = true;
+    /* Round 5 (hardening Low 2): a failed latch persist must NOT
+       notify — reset the latch in memory and return false, so the
+       next cycle can retry the alert instead of doubling the push
+       (puAttentionAdd dedupes, puNotifyPush does not). The retry
+       re-runs the add first, which dedupes against the item that
+       already landed once the KV list has caught up — but the
+       list is eventually consistent, so a lagging list can still
+       let a retry write a second item (verdict F5; display-only:
+       the reader merge collapses exact repeats and no consumer
+       counts items). */
+    try { await this.state.storage.put('meta', meta); } catch (e) { meta.mirrorAlerted = false; this._raising = false; return false; }
     /* Round 5 (hardening Low 1): the push is time-boxed (~5 s) so a
        slow push endpoint cannot hold the DO's serialized queue. */
     try { await msTimeout(puNotifyPush(this.env, { title: 'Market Pulse — mirror stale', body: 'The market-stats DO mirror has not published for a while; KV readers are behind the DO state.', url: '/portal-9f3k7x2q.html' }), 5000); } catch (e) {}
+    this._raising = false;
     return true;
   }
   async _backup(ds) {
