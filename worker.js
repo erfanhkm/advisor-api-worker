@@ -14194,11 +14194,11 @@ async function pushActivity(env, email, kind, label) {
     await siteKvPut(env, key, JSON.stringify(arr.slice(0, 60)));
   } catch (e) {}
 }
-async function allTasks(env) {
-  const ids = await idxGetMerged(env, 'tasks', 'task:', 300);
+async function allTasks(env, faultSink) { // R10-S7 (H5): optional faultSink, threaded through (callers that pass none keep the exact old behaviour)
+  const ids = await idxGetMerged(env, 'tasks', 'task:', 300, faultSink);
   const out = [];
   for (const id of ids) {
-    try { const t = await siteKvGet(env, 'task:' + id, { type: 'json' }); if (t) out.push(t); } catch (e) {}
+    try { const t = await siteKvGet(env, 'task:' + id, { type: 'json' }, undefined, faultSink); if (t) out.push(t); } catch (e) {}
   }
   return out;
 }
@@ -18563,9 +18563,21 @@ async function gwContactExists(env, from, to, sRaw0, tRaw0) {
 }
 /* GW-01 M7: the lead-PATCH attempt-0 pre-put re-read. Returns the
    fresh base when the record changed since the caller's capture
-   (changed:true), the caller's own record when it did not. */
+   (changed:true), the caller's own record when it did not.
+   R10-S7 (V8): when the spill bridge is active and the re-read
+   FAULTED (siteKvGet's sink heard a fault) and the fault changed
+   the answer vs the capture, the return carries error:true with
+   rec:null — "re-read faulted" is now distinguishable from "record
+   positively absent" (changed:true, rec:null, NO error flag), and
+   the caller maps error to the retryable 503 shape GW-FIX adopted
+   at gwContactExists, never a false 404 for an existing lead. When
+   the bridge is NOT configured siteKvGet is the raw KV get: a throw
+   propagates out of this function exactly as before (no try/catch
+   was added here), so the caller's outer 500 path is untouched. */
 async function gwLeadPatchReRead(env, key, raw0, hash0, fallbackRec) {
-  const raw = await siteKvGet(env, key);
+  const rrSink = { faults: 0, keys: [] };
+  const raw = await siteKvGet(env, key, undefined, undefined, rrSink);
+  if (rrSink.faults > 0 && raw !== raw0) return { rec: null, raw: null, hash: null, changed: true, error: true };
   if (raw === raw0) return { rec: fallbackRec, raw: raw, hash: hash0, changed: false };
   let rec = null;
   try { rec = raw ? JSON.parse(raw) : null; } catch (e) { rec = null; }
@@ -19409,7 +19421,18 @@ async function siteKvPut(env, key, value, opts, reqCtx) { // Pack W-SAFETY-FIX (
   }
   throw kvErr; // bridge down too: the write fails exactly as it does today
 }
-async function siteKvGet(env, key, opts, reqCtx) { // Pack W-SAFETY-FIX (D1): optional reqCtx forwarded to the spill bridge's staging check
+/* R10-S7 (H5): spill-read fault sink. A caller that must know whether a
+   read was fault-shaped passes a plain { faults: 0, keys: [] } object as
+   siteKvGet's optional 5th argument (the codebase's optional-out-param
+   style, like reqCtx before it). siteKvGet notes a fault ONLY on the
+   bridge-configured path, and only when the value it returns rests on
+   a KV read that threw or on a spill probe that never answered — i.e.
+   when the returned null/value may really be "unknown", not "absent".
+   The bridge-unconfigured paths keep throwing exactly as before, and a
+   healthy spill 'data' envelope answers from the envelope itself: a
+   KV throw underneath it is NOT noted (that value is complete). */
+function spillFaultNote(sink, key) { if (sink && typeof sink === 'object') { sink.faults = (sink.faults | 0) + 1; if (Array.isArray(sink.keys) && sink.keys.length < 10) sink.keys.push(String(key)); } }
+async function siteKvGet(env, key, opts, reqCtx, faultSink) { // Pack W-SAFETY-FIX (D1): optional reqCtx forwarded to the spill bridge's staging check; R10-S7 (H5): optional faultSink (5th arg) — see spillFaultNote
   const type = opts && opts.type;
   const decode = function (raw) {
     if (raw === null || raw === undefined) return null;
@@ -19421,24 +19444,26 @@ async function siteKvGet(env, key, opts, reqCtx) { // Pack W-SAFETY-FIX (D1): op
   const cfg = await siteSpillCfg(env, reqCtx || null);
   if (!cfg) return env.LEADS.get(key, opts);
   let kvRaw = null;
-  try { kvRaw = await env.LEADS.get(key); } catch (e) { kvRaw = null; }
+  let kvThrew = false; // R10-S7 (H5): this throw was folded into "record absent" — the sink now hears about it
+  try { kvRaw = await env.LEADS.get(key); } catch (e) { kvRaw = null; kvThrew = true; }
   const st = siteSpillState(env);
   const man = await siteSpillManifest(env, fam.family, !!(st && st.hot.has(key)));
   const entry = (man && man.entries) ? man.entries[fam.id] : null;
-  if (man && !entry) return decode(kvRaw);
+  if (man && !entry) { if (kvThrew) spillFaultNote(faultSink, key); return decode(kvRaw); }
   // man === null means the manifest itself is unavailable (bridge
   // degraded or the manifest object corrupt): probe the envelope
   // directly instead of trusting KV alone (audit §5.5, fallback
   // spirit). A healthy manifest with no entry stays a pure KV read.
   const res = await siteSpillCall(env, { op: 'get', key: key, family: fam.family, id: fam.id }, 6000);
   const envelope = res ? res.envelope : null;
-  if (!envelope || envelope.key !== key) return decode(kvRaw); // degraded or stale manifest: KV is the best truth available
+  if (!envelope || envelope.key !== key) { if (kvThrew || res === null) spillFaultNote(faultSink, key); return decode(kvRaw); } // degraded or stale manifest: KV is the best truth available (R10-S7: a faulted KV read, or a probe the bridge never answered — res === null — is noted, never silent)
   if (envelope.mode === 'deleted') return null;
-  if (envelope.mode === 'kv-authoritative') return decode(kvRaw);
+  if (envelope.mode === 'kv-authoritative') { if (kvThrew) spillFaultNote(faultSink, key); return decode(kvRaw); }
   if (envelope.mode === 'data') {
-    if (envelope.expMs && envelope.expMs <= Date.now()) return decode(kvRaw);
+    if (envelope.expMs && envelope.expMs <= Date.now()) { if (kvThrew) spillFaultNote(faultSink, key); return decode(kvRaw); }
     return decode(typeof envelope.value === 'string' ? envelope.value : null);
   }
+  if (kvThrew) spillFaultNote(faultSink, key);
   return decode(kvRaw);
 }
 async function siteKvDelete(env, key, reqCtx) { // Pack W-SAFETY-FIX (D1): optional reqCtx forwarded to the spill bridge's staging check
@@ -19457,7 +19482,7 @@ async function siteKvDelete(env, key, reqCtx) { // Pack W-SAFETY-FIX (D1): optio
    minus tombstoned ids. kv-authoritative ids join only via the KV
    index (KV is their authority). Manifest unreadable → bounded
    prefix-list fallback; bridge down → the KV index alone. */
-async function idxGetMerged(env, name, prefix, cap) {
+async function idxGetMerged(env, name, prefix, cap, faultSink) { // R10-S7 (H5): optional faultSink — a KV-only answer returned because the spill manifest AND the list fallback both failed is fault-shaped, not complete
   const ids = await idxGet(env, name, prefix, cap);
   const family = SITE_SPILL_PREFIX_FAMILY[prefix];
   if (!family) return ids;
@@ -19466,7 +19491,7 @@ async function idxGetMerged(env, name, prefix, cap) {
   let man = await siteSpillManifest(env, family, false);
   if (!man) {
     const lr = await siteSpillCall(env, { op: 'list', family: family, limit: 200 }, 8000);
-    if (!lr || !Array.isArray(lr.items)) return ids;
+    if (!lr || !Array.isArray(lr.items)) { spillFaultNote(faultSink, 'idx:' + name); return ids; } // R10-S7 (H5): spill membership unknown — the KV index alone
     man = { entries: {} };
     for (const it of lr.items) if (it && it.id) man.entries[it.id] = { seq: it.seq || 0, expMs: it.expMs || null, mode: it.mode };
   }
@@ -19488,7 +19513,7 @@ async function idxGetMerged(env, name, prefix, cap) {
 /* Merged viewing ids (audit §5.5): the KV vidx document ∪ manifest
    viewing ids, tombstones removed, spilled ids positioned by their
    records' created_at — never blindly appended at the end. */
-async function vidxMergedIds(env) {
+async function vidxMergedIds(env, faultSink) { // R10-S7 (H5): optional faultSink
   const cfg = await siteSpillCfg(env);
   /* Bridge unconfigured -> EXACTLY the raw read, throw propagation
      included: degraded-source detectors (the suite's PDSC-T1 shape)
@@ -19497,10 +19522,10 @@ async function vidxMergedIds(env) {
      applies only when the bridge is actually configured. */
   if (!cfg) return ((await env.LEADS.get('vidx', { type: 'json' })) || []).slice();
   let kvIds = [];
-  try { kvIds = (await env.LEADS.get('vidx', { type: 'json' })) || []; } catch (e) { kvIds = []; }
+  try { kvIds = (await env.LEADS.get('vidx', { type: 'json' })) || []; } catch (e) { kvIds = []; spillFaultNote(faultSink, 'vidx'); } // R10-S7 (H5): the bridge-configured degrade-to-empty above is now also NOTED (bridge-off still throws out of the raw read above, untouched)
   if (!Array.isArray(kvIds)) kvIds = [];
   const man = await siteSpillManifest(env, 'viewing', false);
-  if (!man || !man.entries) return kvIds.slice();
+  if (!man || !man.entries) { spillFaultNote(faultSink, 'vidx'); return kvIds.slice(); } // R10-S7 (H5): spill-only viewing ids unknown — KV ids alone
   const now = Date.now();
   const deleted = new Set(), spillOnly = [];
   for (const id of Object.keys(man.entries)) {
@@ -19514,17 +19539,17 @@ async function vidxMergedIds(env) {
   const all = out.concat(spillOnly);
   const stamps = {};
   for (const id of all.slice(0, 400)) {
-    const v = await siteKvGet(env, 'viewing:' + id, { type: 'json' });
+    const v = await siteKvGet(env, 'viewing:' + id, { type: 'json' }, undefined, faultSink);
     stamps[id] = (v && v.created_at) || '';
   }
   all.sort(function (a, b) { return String(stamps[b] || '').localeCompare(String(stamps[a] || '')); });
   return all;
 }
-async function vidxMergedRecords(env, capN) {
-  const ids = await vidxMergedIds(env);
+async function vidxMergedRecords(env, capN, faultSink) { // R10-S7 (H5): optional faultSink, threaded through
+  const ids = await vidxMergedIds(env, faultSink);
   const recs = [];
   for (const id of ids.slice(0, capN || 200)) {
-    const v = await siteKvGet(env, 'viewing:' + id, { type: 'json' });
+    const v = await siteKvGet(env, 'viewing:' + id, { type: 'json' }, undefined, faultSink);
     if (v) recs.push(v);
   }
   return recs;
@@ -23476,8 +23501,8 @@ async function academyStripeEnrol(env, sess, eventId, evtCreated, ip) {
   return whOut;
 }
 
-async function buildContacts(env) {
-  return adminCachedGen(env, 'contacts', function () { return buildContactsFresh(env); });
+async function buildContacts(env, faultSink) { // R10-S7 (H5): optional faultSink, forwarded to the fresh build (a cache hit simply never runs the loader — the cached payload carries its own degraded mark)
+  return adminCachedGen(env, 'contacts', function () { return buildContactsFresh(env, faultSink); });
 }
 
 /* ================= site speed (maintenance gauge) ================= */
@@ -23632,17 +23657,18 @@ function crmBriefPayload(c) {
     extracted: c.brief || null
   };
 }
-async function buildContactsFresh(env) {
+async function buildContactsFresh(env, faultSink) { // R10-S7 (H5): optional faultSink — the analytics/desk builders pass theirs in so a contacts fault degrades their payloads too
   const byKey = Object.create(null);
+  const spillSink = { faults: 0, keys: [] }; // R10-S7 gate L1: ALWAYS a local sink — the approved candidate collected into the CALLER's shared sink and marked degraded from it, so a caller's earlier unrelated fault over-marked a complete contacts build; this build marks from its local sink alone and merges its counts into the caller's sink at the end (below)
   function entry(email) {
     const key = normEmail(email);
     if (!key || key.indexOf('@') < 1) return null;
     if (!byKey[key]) byKey[key] = { email: email, name: '', isUser: false, lang: '', phone: '', created_at: '', lastLogin: '', profile: null, savedCount: 0, searchCount: 0, leads: [], viewings: [], searches: [], logged: [], tasks: [], lastActivity: '', savedHomes: [] };
     return byKey[key];
   }
-  const ulist = { keys: (await idxGetMerged(env, 'users', 'user:', 5000)).map(function (id) { return { name: 'user:' + id }; }) };
+  const ulist = { keys: (await idxGetMerged(env, 'users', 'user:', 5000, spillSink)).map(function (id) { return { name: 'user:' + id }; }) };
   for (const k of ulist.keys) {
-    const u = await siteKvGet(env, k.name, { type: 'json' });
+    const u = await siteKvGet(env, k.name, { type: 'json' }, undefined, spillSink);
     if (!u || !u.email) continue;
     const e = entry(u.email);
     if (!e) continue;
@@ -23658,9 +23684,9 @@ async function buildContactsFresh(env) {
     e.searchCount = e.searches.length;
     e.lastActivity = [e.lastActivity, u.lastLogin || '', u.created_at || ''].sort().pop();
   }
-  const llist = { keys: (await idxGetMerged(env, 'leads', 'lead:', 5000)).map(function (id) { return { name: 'lead:' + id }; }) };
+  const llist = { keys: (await idxGetMerged(env, 'leads', 'lead:', 5000, spillSink)).map(function (id) { return { name: 'lead:' + id }; }) };
   for (const k of llist.keys) {
-    const l = await siteKvGet(env, k.name, { type: 'json' });
+    const l = await siteKvGet(env, k.name, { type: 'json' }, undefined, spillSink);
     if (!l || !l.email) continue;
     const e = entry(l.email);
     if (!e) continue;
@@ -23669,7 +23695,7 @@ async function buildContactsFresh(env) {
     if (l.phone && !e.phone) e.phone = l.phone;
     e.lastActivity = [e.lastActivity, l.created_at || ''].sort().pop();
   }
-  const vrecsC = await vidxMergedRecords(env, 200);
+  const vrecsC = await vidxMergedRecords(env, 200, spillSink);
   for (const v of vrecsC) {
     if (!v || !v.email) continue;
     const e = entry(v.email);
@@ -23680,18 +23706,18 @@ async function buildContactsFresh(env) {
     e.lastActivity = [e.lastActivity, v.created_at || ''].sort().pop();
   }
   // Preload activity logs + tasks (async) before the sync scoring pass
-  const taskList = await allTasks(env);
+  const taskList = await allTasks(env, spillSink);
   const tasksByEmail = Object.create(null);
   for (const t of taskList) { const te = normEmail(t.email || ''); if (!te) continue; (tasksByEmail[te] = tasksByEmail[te] || []).push(t); }
   for (const key of Object.keys(byKey)) {
-    byKey[key].logged = (await siteKvGet(env, 'uact:' + key, { type: 'json' })) || [];
+    byKey[key].logged = (await siteKvGet(env, 'uact:' + key, { type: 'json' }, undefined, spillSink)) || [];
     byKey[key].tasks = (tasksByEmail[key] || []).slice().sort(function (a, b) { return String(a.due).localeCompare(String(b.due)); });
   }
   // CRM joins: ban records + per-person meta (tags/notes/stage/AI brief fields)
   const banSet = Object.create(null);
-  for (const bid of await idxGetMerged(env, 'bans', 'ban:')) { const b = await siteKvGet(env, 'ban:' + bid, { type: 'json' }); if (b) banSet[bid] = b; }
+  for (const bid of await idxGetMerged(env, 'bans', 'ban:', undefined, spillSink)) { const b = await siteKvGet(env, 'ban:' + bid, { type: 'json' }, undefined, spillSink); if (b) banSet[bid] = b; }
   const metaByKey = Object.create(null);
-  for (const key of Object.keys(byKey)) metaByKey[key] = (await siteKvGet(env, 'cmeta:' + key, { type: 'json' })) || null;
+  for (const key of Object.keys(byKey)) metaByKey[key] = (await siteKvGet(env, 'cmeta:' + key, { type: 'json' }, undefined, spillSink)) || null;
   // Duplicate merge: a person merged into another folds all their data in.
   function finalTarget(key) {
     const seen = Object.create(null); let cur = key;
@@ -23835,6 +23861,8 @@ async function buildContactsFresh(env) {
     c.dupWith = Object.values(dups);
   }
   out.sort(function (a, b) { return (b.score - a.score) || String(b.lastActivity).localeCompare(String(a.lastActivity)); });
+  if (spillSink.faults > 0) out.degraded = true; // R10-S7 (H5): a spill-covered read faulted during this build — the totals above are a shrunken snapshot, so the payload marks itself degraded (adminCachedGen reads result.degraded and refuses to cache it as truth; the /api/admin/contacts route surfaces the flag)
+  if (faultSink) { faultSink.faults = (faultSink.faults | 0) + spillSink.faults; if (Array.isArray(faultSink.keys)) for (const k of spillSink.keys) { if (faultSink.keys.length < 10) faultSink.keys.push(k); } } // R10-S7 gate L1: merge THIS build's counts into the caller's sink only AFTER the degraded mark was decided from the local sink alone — analytics/desk still hear about contacts faults through their own sinks, exactly as before
   return out;
 }
 
@@ -36518,6 +36546,7 @@ async function handleRequest(request, env, ctx) {
                  undetectably. A changed hash rebases attempt 0 onto
                  the fresh record (the twin's fields survive). */
               const rr0 = await gwLeadPatchReRead(env, key, leadRaw0, leadHash0, lead);
+              if (rr0.error) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // R10-S7 (V8): the attempt-0 re-read faulted under the spill bridge — existence is UNKNOWN, so a retryable 503 (the gwContactExists GW-FIX shape), never a false 404
               if (rr0.changed) {
                 if (!rr0.rec) return json({ ok: false, error: 'not_found' }, 404, origin);
                 lead = rr0.rec; leadHash0 = rr0.hash; base = rr0.rec;
@@ -38322,19 +38351,22 @@ async function handleRequest(request, env, ctx) {
             }
           }
           out.sort(function (a, b) { return b.fit - a.fit; });
-          return out.slice(0, 60);
+          const out2 = out.slice(0, 60); // R10-S7 fast-follow (QC Medium-Low): propagate a degraded contacts build so adminCachedGen rejects this payload too — a fault-shaped matches snapshot must never be cached as truth under the crmmatches name
+          if (contacts.degraded === true) out2.degraded = true;
+          return out2;
         });
         return json({ ok: true, matches: pairs }, 200, origin);
       }
       if (path === '/api/admin/crm/analytics' && request.method === 'GET') {
         const data = await adminCachedGen(env, 'crmanalytics', async function () {
+          const anSink = { faults: 0, keys: [] }; // R10-S7 (H5): per-build spill-fault collector, shared with the contacts build below
           const leads = [];
-          for (const lid of await idxGetMerged(env, 'leads', 'lead:')) { const l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }); if (l) leads.push(l); }
+          for (const lid of await idxGetMerged(env, 'leads', 'lead:', undefined, anSink)) { const l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }, undefined, anSink); if (l) leads.push(l); }
           const stages = { new: 0, contacted: 0, viewing: 0, offer: 0, closed: 0, dropped: 0 };
           let leads7d = 0; const wk = Date.now() - 7 * 86400000;
           for (const l of leads) { if (stages[l.stage] !== undefined) stages[l.stage]++; if (Date.parse(l.created_at || '') > wk) leads7d++; }
           const prob = { new: 0.05, contacted: 0.15, viewing: 0.35, offer: 0.65, closed: 1, dropped: 0 };
-          const contacts = await buildContacts(env);
+          const contacts = await buildContacts(env, anSink);
           const byEmail = Object.create(null);
           contacts.forEach(function (c) { byEmail[normEmail(c.email)] = c; });
           let pipeline = 0, expected = 0, pricedDeals = 0;
@@ -38351,13 +38383,15 @@ async function handleRequest(request, env, ctx) {
           let bottleneck = null, worst = Infinity;
           const reached = order.map(function (_, i) { return order.slice(i).reduce(function (s2, st) { return s2 + (stages[st] || 0); }, 0); });
           for (let i = 0; i < order.length - 1; i++) { if (reached[i] > 0) { const r = reached[i + 1] / reached[i]; if (r < worst) { worst = r; bottleneck = order[i] + ' → ' + order[i + 1]; } } }
-          const tasks = await allTasks(env);
+          const tasks = await allTasks(env, anSink);
           const todayStr = todayVancouver();
-          return { stages: stages, totalLeads: leads.length, leads7d: leads7d, pipeline: Math.round(pipeline), expected: Math.round(expected), commission: Math.round(expected * 0.025), pricedDeals: pricedDeals, bottleneck: bottleneck,
+          const anOut = { stages: stages, totalLeads: leads.length, leads7d: leads7d, pipeline: Math.round(pipeline), expected: Math.round(expected), commission: Math.round(expected * 0.025), pricedDeals: pricedDeals, bottleneck: bottleneck,
             tasksOverdue: tasks.filter(function (t) { return !t.done && t.due < todayStr; }).length,
             tasksDueToday: tasks.filter(function (t) { return !t.done && t.due === todayStr; }).length,
             coldRiskCount: contacts.filter(function (c) { return c.coldRisk; }).length,
             hotCount: contacts.filter(function (c) { return c.tier === 'hot'; }).length, people: contacts.length };
+          if (anSink.faults > 0 || contacts.degraded === true) anOut.degraded = true; // R10-S7 (H5): a faulted sub-read shrank these totals (own lead loop / tasks, the contacts build inside this request, or a degraded cached contacts payload) — flag it so adminCachedGen refuses to cache the snapshot as truth
+          return anOut;
         });
         return json({ ok: true, analytics: data }, 200, origin);
       }
@@ -39683,22 +39717,25 @@ async function handleRequest(request, env, ctx) {
       // ---- admin: unified contacts + desk overview ----
       if (path === '/api/admin/contacts' && request.method === 'GET') {
         const contacts = await buildContacts(env);
-        return json({ ok: true, contacts: contacts, count: contacts.length, total: contacts.length, truncated: false }, 200, origin); // W-TRUTH B-07
+        const contactsResp = { ok: true, contacts: contacts, count: contacts.length, total: contacts.length, truncated: false }; // W-TRUTH B-07
+        if (contacts.degraded === true) contactsResp.degraded = true; // R10-S7 (H5): surface the build's own fault mark (an array cannot carry it through JSON) — success responses stay byte-identical
+        return json(contactsResp, 200, origin);
       }
       if (path === '/api/admin/desk' && request.method === 'GET') {
         const data = await adminCachedGen(env, 'desk', async function () {
+        const deskSink = { faults: 0, keys: [] }; // R10-S7 (H5): per-build spill-fault collector, shared with the contacts build below
         const todayStr = todayVancouver();
-        const allV = await vidxMergedRecords(env, 200);
+        const allV = await vidxMergedRecords(env, 200, deskSink);
         const upcoming = allV.filter(function (v) { return v.date >= todayStr && (v.status === 'new' || v.status === 'confirmed'); })
           .sort(function (a, b) { return String(a.date + ' ' + a.time).localeCompare(String(b.date + ' ' + b.time)); }).slice(0, 10)
           .map(function (v) { const h = v.listingId ? catalogByMls(v.listingId) : null; return { id: v.id, date: v.date, time: v.time, name: v.name, email: v.email, status: v.status, listing: h ? (h.street + ', ' + h.city) : v.listingId }; });
         const dayAgo = Date.now() - 86400000;
         let newLeads24h = 0;
-        for (const lid of await idxGetMerged(env, 'leads', 'lead:')) { const l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }); if (l && new Date(l.created_at).getTime() > dayAgo) newLeads24h++; }
-        const contacts2 = await buildContacts(env);
+        for (const lid of await idxGetMerged(env, 'leads', 'lead:', undefined, deskSink)) { const l = await siteKvGet(env, 'lead:' + lid, { type: 'json' }, undefined, deskSink); if (l && new Date(l.created_at).getTime() > dayAgo) newLeads24h++; }
+        const contacts2 = await buildContacts(env, deskSink);
         const followUps = contacts2.filter(function (c) { return c.followUp; });
         let mailUnsent = 0;
-        for (const mid of await idxGetMerged(env, 'mailq', 'mailq:')) { const mm = await siteKvGet(env, 'mailq:' + mid, { type: 'json' }); if (mm && !mm.sent) mailUnsent++; }
+        for (const mid of await idxGetMerged(env, 'mailq', 'mailq:', undefined, deskSink)) { const mm = await siteKvGet(env, 'mailq:' + mid, { type: 'json' }, undefined, deskSink); if (mm && !mm.sent) mailUnsent++; }
         const ulist2 = { keys: await idxGet(env, 'users', 'user:', 5000) };
         // W-TRUTH D-13: Desk's usersTotal is now the SAME validated
         // count /api/admin/users reports (records that load + parse),
@@ -39708,12 +39745,14 @@ async function handleRequest(request, env, ctx) {
         for (const uid2 of ulist2.keys) { try { const uraw = await env.LEADS.get('user:' + uid2); if (uraw && JSON.parse(uraw)) usersValidated++; } catch (e) {} }
         const nameByKey = Object.create(null);
         for (const c of contacts2) nameByKey[normEmail(c.email)] = c.name || c.email;
-        const tasksDueAll = (await allTasks(env)).filter(function (t) { return !t.done && t.due <= todayStr; })
+        const tasksDueAll = (await allTasks(env, deskSink)).filter(function (t) { return !t.done && t.due <= todayStr; })
           .sort(function (a, b) { return String(a.due).localeCompare(String(b.due)); });
-        const vTotalIds = (await vidxMergedIds(env)).length;
+        const vTotalIds = (await vidxMergedIds(env, deskSink)).length;
         const tasksDue = tasksDueAll.slice(0, 8)
           .map(function (t) { return { id: t.id, email: t.email, name: nameByKey[t.email] || t.email, text: t.text, due: t.due, overdue: t.due < todayStr }; });
-        return { today: todayStr, upcomingViewings: upcoming, viewingsToday: allV.filter(function (v) { return v.date === todayStr && (v.status === 'new' || v.status === 'confirmed'); }).length, viewingsTotal: vTotalIds, viewingsLoaded: allV.length, viewingsTruncated: vTotalIds > allV.length, newLeads24h: newLeads24h, followUps: followUps.slice(0, 5).map(function (c) { return { email: c.email, name: c.name, hours: c.followUp.hours, kind: c.followUp.kind, score: c.score }; }), followUpCount: followUps.length, hotCount: contacts2.filter(function (c) { return c.tier === 'hot'; }).length, usersTotal: usersValidated, usersIndexTotal: ulist2.keys.length, mailUnsent: mailUnsent, tasksDue: tasksDue, tasksDueCount: tasksDueAll.length }; // W-TRUTH D-12/D-13
+        const deskOut = { today: todayStr, upcomingViewings: upcoming, viewingsToday: allV.filter(function (v) { return v.date === todayStr && (v.status === 'new' || v.status === 'confirmed'); }).length, viewingsTotal: vTotalIds, viewingsLoaded: allV.length, viewingsTruncated: vTotalIds > allV.length, newLeads24h: newLeads24h, followUps: followUps.slice(0, 5).map(function (c) { return { email: c.email, name: c.name, hours: c.followUp.hours, kind: c.followUp.kind, score: c.score }; }), followUpCount: followUps.length, hotCount: contacts2.filter(function (c) { return c.tier === 'hot'; }).length, usersTotal: usersValidated, usersIndexTotal: ulist2.keys.length, mailUnsent: mailUnsent, tasksDue: tasksDue, tasksDueCount: tasksDueAll.length }; // W-TRUTH D-12/D-13
+        if (deskSink.faults > 0 || contacts2.degraded === true) deskOut.degraded = true; // R10-S7 (H5): a faulted sub-read shrank this snapshot (own lead/mailq/viewing reads, or the contacts build inside this request / a degraded cached contacts payload) — flag it so adminCachedGen refuses to cache it as truth
+        return deskOut;
         });
         return json(Object.assign({ ok: true }, data), 200, origin);
       }
