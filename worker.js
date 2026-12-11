@@ -18082,6 +18082,19 @@ function spillBucket(env) {
   return (b && typeof b.put === 'function' && typeof b.get === 'function') ? b : null;
 }
 async function spillObjKey(key) { return SPILL_PREFIX + (await sha256hex(key)) + '.json'; }
+/* Pack GW06-FIX-1 (GW-06 M1): seconds until the daily store caps
+   reset. Every error acadStoreCapError classifies is a DAILY cap
+   (KV 10048, the D1 rows-written limit, the free-usage-limit
+   sentence), and the daily window resets at 00:00 UTC — so the
+   honest Retry-After for a cap 503 is the time to that reset,
+   floored at 60 s so a response served in the reset's final
+   minute never invites an immediate retry into a still-capped
+   store. */
+function acadCapRetryAfterSec() {
+  const nowMs = Date.now();
+  const resetMs = (Math.floor(nowMs / 86400000) + 1) * 86400000;
+  return Math.max(60, Math.ceil((resetMs - nowMs) / 1000));
+}
 /* ---- Pack R6-LIVE-02 (R5-LIVE-02): store-cap error classification.
    CONSERVATIVE by design: an error classifies ONLY when it carries a
    shape actually seen in this codebase or in the R5 incident record —
@@ -18117,14 +18130,30 @@ async function spillObjKey(key) { return SPILL_PREFIX + (await sha256hex(key)) +
    REST-shaped 10018/10043 cases QC tested carry no "KV <verb>()"
    prefix — both keep the exact pre-R6 bare 500. */
 function acadStoreCapError(e) {
-  if (!e) return false;
-  if (typeof e.code === 'number' && e.code === 10048) return true;
-  const msg = String((e && e.message) || e || '');
-  if (/(?:error|code)[^\d]{0,16}\b10048\b/i.test(msg)) return true; // Pack GW05-FIX-2 (GW05F-01 note 4): the FIX-1 anchor's ^ alternative still matched a SHORT message carrying the bare number ("attempt 10048 failed" — [^\d]{0,16} spans the whole prefix), so the FIX-1 claim was overstated and is corrected here and in the pack records. The ^ alternative is dropped: this branch now matches ONLY 10048 near error/code wording ("Error 10048: …", {"code":10048,…}); a bare 10048 anywhere else in a message — including at its very start — does NOT classify. The e.code === 10048 branch above still covers typed API errors
-  if (/reached the free usage limit/i.test(msg)) return true;
-  if (/KV \w+\(\) limit exceeded/i.test(msg)) return true; // R6-DELTA2: in-worker KV binding daily-cap sentence (see note above)
-  if (/\b7500\b/.test(msg) && /(rows\s+written|written.{0,40}limit|daily)/i.test(msg)) return true; // R6-DELTA D-QC2 (see note above)
-  if (/rows?[\s_]+written[^.]{0,60}limit\b|limit\b[^.]{0,60}rows?[\s_]+written/i.test(msg)) return true; // Pack GW05-FIX-2 (GW05F-01 note 3): the separator is widened \s+ -> [\s_]+ so the "rows_written" spelling matches too (the reviewer's stated widening; a bare "write limit" is deliberately NOT added). Original GW05-FIX-1 (GW-05 M3) note: the D1 in-binding cap sentence is UNPROBED (proving it needs a genuine cap day — the standing probe debt); the branch above requires "7500", which the binding sentence may not carry (the exact R6-DELTA2 KV lesson). The rows-written-limit phrase is specific enough on its own (limit\b, so "limitless" cannot trip it); a false positive only upgrades a bare 500 to the honest retryable 503 class
+  // Pack GW06-FIX-1 (GW-06 M1, smaller point): the shape tests
+  // below now also run over the error's CAUSE chain — a cap fault
+  // wrapped by an intermediate layer (new Error(..., { cause }))
+  // carries its cap shape on the INNER error, and the pre-fix
+  // classifier read only the outer error's code/message, so a
+  // wrapped cap fell through to the bare 500. The walk is bounded
+  // (5 levels) and cycle-safe; the tests themselves are unchanged
+  // and run per level, so an unwrapped error classifies exactly
+  // as before. The function stays self-contained (the audit
+  // harnesses extract it verbatim).
+  let cur = e;
+  const seenCap = [];
+  for (let capDepth = 0; cur && capDepth < 5; capDepth++) {
+    if (seenCap.indexOf(cur) !== -1) break;
+    seenCap.push(cur);
+    if (typeof cur.code === 'number' && cur.code === 10048) return true;
+    const msg = String((cur && cur.message) || cur || '');
+    if (/(?:error|code)[^\d]{0,16}\b10048\b/i.test(msg)) return true; // Pack GW05-FIX-2 (GW05F-01 note 4): the FIX-1 anchor's ^ alternative still matched a SHORT message carrying the bare number ("attempt 10048 failed" — [^\d]{0,16} spans the whole prefix), so the FIX-1 claim was overstated and is corrected here and in the pack records. The ^ alternative is dropped: this branch now matches ONLY 10048 near error/code wording ("Error 10048: …", {"code":10048,…}); a bare 10048 anywhere else in a message — including at its very start — does NOT classify. The e.code === 10048 branch above still covers typed API errors
+    if (/reached the free usage limit/i.test(msg)) return true;
+    if (/KV \w+\(\) limit exceeded/i.test(msg)) return true; // R6-DELTA2: in-worker KV binding daily-cap sentence (see note above)
+    if (/\b7500\b/.test(msg) && /(rows\s+written|written.{0,40}limit|daily)/i.test(msg)) return true; // R6-DELTA D-QC2 (see note above)
+    if (/rows?[\s_]+written[^.]{0,60}limit\b|limit\b[^.]{0,60}rows?[\s_]+written/i.test(msg)) return true; // Pack GW05-FIX-2 (GW05F-01 note 3): the separator is widened \s+ -> [\s_]+ so the "rows_written" spelling matches too (the reviewer's stated widening; a bare "write limit" is deliberately NOT added). Original GW05-FIX-1 (GW-05 M3) note: the D1 in-binding cap sentence is UNPROBED (proving it needs a genuine cap day — the standing probe debt); the branch above requires "7500", which the binding sentence may not carry (the exact R6-DELTA2 KV lesson). The rows-written-limit phrase is specific enough on its own (limit\b, so "limitless" cannot trip it); a false positive only upgrades a bare 500 to the honest retryable 503 class
+    cur = (typeof cur === 'object' || typeof cur === 'function') ? cur.cause : undefined;
+  }
   return false;
 }
 /* KV-POSTURE-RETIRE round 2 (verdict C2): the facades' hard error.
@@ -35835,6 +35864,17 @@ async function handleRequest(request, env, ctx) {
         if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         const g = await tutorGate(env, email, false, origin);
         if (g.resp) return g.resp;
+        // Pack GW06-FIX-1 (GW-06 H1 step 4): per-STUDENT finish
+        // limit, on top of the route-head per-IP one — the head
+        // bucket ('acquiz:' + ip) is shared with serve/answer and
+        // keys on the caller's address, so one admitted account
+        // rotating IPs defeats it and many students behind one NAT
+        // are coupled by it. This leg keys on the admitted student
+        // (g.ne): 60 finishes an hour sits far above any legitimate
+        // pattern (a finish plus its replays is single digits), and
+        // it caps the missing-attempt branch's one history scan per
+        // bogus call per ACCOUNT, not just per address.
+        if (limited('acfinish:' + g.ne, 60, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
         // Pack R6-A-02: attemptId refused, not coerced (it builds
         // both the acquiz: and acfinish: store keys).
         if (d.attemptId !== undefined && d.attemptId !== null && typeof d.attemptId !== 'string') return json({ ok: false, error: 'validation' }, 400, origin);
@@ -35876,7 +35916,7 @@ async function handleRequest(request, env, ctx) {
         // a manual retry lands on the stored record / repair path.
         const r6WaitDeadline = Date.now() + 18000;
         const r6Sleep = function (ms) { return new Promise(function (res) { setTimeout(res, ms); }); };
-        const r6AttemptCounted = async function (lessonHint) {
+        const r6AttemptCounted = async function (lessonHint, capture) {
           try {
             // Pack GW05-FIX-1 (GW-05 M4): with the lesson known, the
             // history entry for THIS attemptId can only live in that
@@ -35888,26 +35928,38 @@ async function handleRequest(request, env, ctx) {
             // poll). The 2 s cadence is unchanged: it is part of the
             // R6-LIVE-01 timing proof, and the cost defect was the
             // scan width, not the cadence.
+            // Pack GW06-FIX-2 GATE FOLD (GW06-FIX-02 verdict M1): a
+            // scanning caller may pass a capture object; the scan
+            // then records WHICH lesson doc held this attempt's
+            // history entry (capture.lesson). An attempt's entry is
+            // appended to its own lesson's doc by acadFinishCounters
+            // and never moves between docs, so a later re-check by
+            // the same caller may take the hint path on that doc
+            // instead of listing the prefix a second time. Callers
+            // that pass no capture are byte-identical in behaviour.
             if (lessonHint) {
               const arH = await acadKvGet(env, 'acattempt:' + g.ne + ':' + lessonHint, { type: 'json' }).catch(function () { return null; });
-              return !!(arH && Array.isArray(arH.history) && arH.history.some(function (h) { return h && h.attemptId === attemptId; }));
+              const foundH = !!(arH && Array.isArray(arH.history) && arH.history.some(function (h) { return h && h.attemptId === attemptId; }));
+              if (foundH && capture) capture.lesson = lessonHint;
+              return foundH;
             }
             const aks = await listAllKeys(env, 'acattempt:' + g.ne + ':', 200);
             for (const ak of aks) {
               const ar = await acadKvGet(env, ak.name, { type: 'json' }).catch(function () { return null; });
-              if (ar && Array.isArray(ar.history) && ar.history.some(function (h) { return h && h.attemptId === attemptId; })) return true;
+              if (ar && Array.isArray(ar.history) && ar.history.some(function (h) { return h && h.attemptId === attemptId; })) { if (capture) capture.lesson = ak.name.slice(('acattempt:' + g.ne + ':').length); return true; }
             }
           } catch (e) {}
           return false;
         };
-        const r6PollResult = async function (budgetMs, finalOnly, lessonHint) {
+        const r6PollResult = async function (budgetMs, finalOnly, lessonHint, histEveryMs) {
           let deadline = Math.min(Date.now() + budgetMs, r6WaitDeadline); // R6-DELTA D-QC3: shared deadline caps every poll
+          const histEvery = (typeof histEveryMs === 'number' && histEveryMs > 0) ? histEveryMs : 2000; // Pack GW06-FIX-1 (GW-06 H1): history-check cadence — the 2000 ms default keeps every existing caller's behaviour identical; only the missing-attempt poll passes a slower cadence (its checks are full attempt-history scans; the hint callers read one doc)
           let extended = false, lastDone = null, sawClaim = false, counted = false, lastHist = 0, iter = 0;
           while (Date.now() < deadline) {
             const pr = await acadRawGet(env, rkey, { type: 'json' }).catch(function () { return null; });
             if (r3Done(pr)) { if (pr.final || !finalOnly) return { result: pr.result, lastDone: lastDone, sawClaim: sawClaim, counted: counted }; lastDone = pr; }
             else if (pr && pr.state === 'claimed') sawClaim = true;
-            if (!counted && Date.now() - lastHist >= 2000) { lastHist = Date.now(); counted = await r6AttemptCounted(lessonHint); if (counted && !extended) { extended = true; deadline = Math.min(deadline + 15000, r6WaitDeadline); } } // R6-DELTA D-QC3: the +15 s D1-history extension may not pass the shared deadline
+            if (!counted && Date.now() - lastHist >= histEvery) { lastHist = Date.now(); counted = await r6AttemptCounted(lessonHint); if (counted && !extended) { extended = true; deadline = Math.min(deadline + 15000, r6WaitDeadline); } } // R6-DELTA D-QC3: the +15 s D1-history extension may not pass the shared deadline
             iter++;
             await r6Sleep(Math.min(500, 100 + iter * 25));
           }
@@ -36111,12 +36163,80 @@ async function handleRequest(request, env, ctx) {
              stored record the old code returned identically, and a
              later call repairs it (R5-W2-01). Parity is the correct
              close; no final check added. (CENSUS-2.md, M-D.) */
-          const briefM = await gwFinishBriefPoll(async function () { return await acadRawGet(env, rkey, { type: 'json' }).catch(function () { return null; }); }, r6Sleep, r3Done);
+          let briefM = await gwFinishBriefPoll(async function () { return await acadRawGet(env, rkey, { type: 'json' }).catch(function () { return null; }); }, r6Sleep, r3Done);
           if (briefM.result) return json(briefM.result, 200, origin);
-          const briefCounted = briefM.sawClaim ? false : await r6AttemptCounted();
+          const r6CountCap = {};
+          let briefCounted = briefM.sawClaim ? false : await r6AttemptCounted(null, r6CountCap);
+          // Pack GW06-FIX-1 (GW-06 M2): counted with NO claim seen
+          // and NO done record is a TERMINAL state, not an
+          // in-progress one — the counters provably landed (the
+          // attempt history is strongly consistent) and no finisher
+          // is working; the realistic way here is a finish whose
+          // acfinish: record has expired (24 h TTL) while its
+          // history entry survives. The pre-fix path entered the
+          // full poll and answered finish_in_progress after the
+          // whole window, on every replay, forever. The answer is
+          // now already_finished (GW06-FIX-2: only after ONE delayed
+          // re-read of the finish record — the block below — never on
+          // the brief poll's evidence alone). (The verdict's
+          // alternative — a 200 with a summary rebuilt from the
+          // history entry — is NOT taken: the entry carries
+          // score/total/correctCount but not the result's feedback
+          // or readiness, so a rebuilt 200 would serve a corrupted
+          // result; the 409 is the honest terminal answer.) A
+          // done-shaped record the brief poll could not use
+          // (lastDone) keeps the legacy poll below.
+          if (briefCounted && !briefM.lastDone) {
+            // Pack GW06-FIX-2 (GW06-FIX-01 verdict M1): do NOT answer
+            // already_finished on the brief poll's evidence alone.
+            // briefCounted comes from the attempt history, whose
+            // visibility can run AHEAD of the finish record's — KV
+            // propagates per key with no cross-key ordering, and the
+            // record and the history are read through different
+            // paths — so a winner still writing its result can be
+            // invisible to the brief poll while its counters are
+            // already visible. The FIX-1 fast path then told the
+            // client the attempt was terminal while the result was
+            // in flight. Wait 1.5 s and re-read the finish record
+            // once: a done record that lands in the window is SERVED,
+            // a claim that lands hands the call to the full poll
+            // below (its sawClaim veto decides), and only a
+            // still-absent record with the counters still standing
+            // earns the terminal answer.
+            await r6Sleep(1500);
+            const reM = await gwFinishBriefPoll(async function () { return await acadRawGet(env, rkey, { type: 'json' }).catch(function () { return null; }); }, r6Sleep, r3Done);
+            if (reM.result) return json(reM.result, 200, origin);
+            if (reM.sawClaim || reM.lastDone) {
+              briefM = { result: null, sawClaim: briefM.sawClaim || reM.sawClaim, lastDone: reM.lastDone || briefM.lastDone, reads: briefM.reads + reM.reads };
+              if (reM.sawClaim) briefCounted = false;
+            } else {
+              // GW06-FIX-2 GATE FOLD (GW06-FIX-02 verdict M1): the
+              // recount re-reads the ONE history doc the first scan
+              // found this attempt in (r6CountCap.lesson — the entry
+              // lives only in its own lesson's doc), not a second
+              // prefix list. If the first scan somehow left no
+              // lesson, the hint is null and the scan runs as before.
+              const reCounted = await r6AttemptCounted(r6CountCap.lesson || null);
+              if (reCounted) return json({ ok: false, error: 'already_finished' }, 409, origin);
+              // The first counted check was positive and this one is
+              // not: the evidence now disagrees with itself (a scan
+              // fault or a visibility flap — a landed history entry
+              // does not un-land), so the honest answer is the
+              // retryable in-progress one, never no_active_attempt's
+              // claim that the attempt does not exist.
+              return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
+            }
+          }
           if (briefM.sawClaim || briefM.lastDone || briefCounted) {
-            const pollM = await r6PollResult(20000, false);
+            // Pack GW06-FIX-1 (GW-06 H1): this poll's history checks
+            // run at a 5 s cadence — with no lesson hint available
+            // here they are full attempt-history scans, and the
+            // verdict's gating for the genuine-race case is a check
+            // at most once every 5 s. The hint callers keep the
+            // 2 s default (their checks read one doc).
+            const pollM = await r6PollResult(20000, false, null, 5000);
             if (pollM.result) return json(pollM.result, 200, origin);
+            if ((pollM.counted || briefCounted) && !pollM.sawClaim && !briefM.sawClaim) return json({ ok: false, error: 'already_finished' }, 409, origin);
             if (pollM.sawClaim || pollM.counted || briefM.sawClaim || briefCounted) return json({ ok: false, error: 'finish_in_progress' }, 409, origin);
           }
           return json({ ok: false, error: 'no_active_attempt' }, 409, origin);
@@ -44676,7 +44796,7 @@ async function handleRequest(request, env, ctx) {
       // throw keeps the exact bare-500 below, and non-academy routes
       // are untouched. A failed finish claim put lands here with
       // nothing written, so the student's retry is exactly-once safe.
-      try { const pthR6 = new URL(request.url).pathname; if (scopeIsAcademyPath(pthR6) && (acadStoreCapError(e) || acadIsStoreUnavailable(e))) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); } catch (e3) {}
+      try { const pthR6 = new URL(request.url).pathname; if (scopeIsAcademyPath(pthR6) && (acadStoreCapError(e) || acadIsStoreUnavailable(e))) return new Response(JSON.stringify({ ok: false, error: 'storage_unavailable', retryable: pthR6 === '/api/academy/quiz/finish' }), { status: 503, headers: Object.assign({ 'Content-Type': 'application/json' }, cors(origin), { 'Retry-After': String(acadCapRetryAfterSec()) }) }); } catch (e3) {} // Pack GW06-FIX-1 (GW-06 M1): every cap 503 now carries Retry-After (seconds to the UTC-midnight cap reset), and retryable:true survives ONLY on quiz/finish — the one route proven exactly-once safe on retry (result-record-first idempotency + the alreadyCounted guard). A cap throw mid-answer or mid-debrief can leave partial state a blind retry would double-apply, so the other academy routes answer retryable:false instead of the blanket promise.
       return json({ ok: false, error: 'server' }, 500, origin);
     }
 }
@@ -44696,7 +44816,7 @@ export default {
        only, as documented in wsafIsStaging. */
     try { if (env && typeof env === 'object') env.__wsafHost = hostOf(request); } catch (e) {}
     let resp;
-    try { resp = await handleRequest(request, env, ctx); } catch (e) { console.error(e); let capR6 = false; try { capR6 = scopeIsAcademyPath(new URL(request.url).pathname) && (acadStoreCapError(e) || acadIsStoreUnavailable(e)); } catch (e4) {} resp = capR6 ? new Response(JSON.stringify({ ok: false, error: 'storage_unavailable', retryable: true }), { status: 503, headers: { 'Content-Type': 'application/json' } }) : new Response(JSON.stringify({ ok: false, error: 'server' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); } // Pack R6-LIVE-02: preamble cap throws on academy paths get the same honest 503 // a preamble throw must not surface as a raw platform error (cycle 30, Claude M8)
+    try { resp = await handleRequest(request, env, ctx); } catch (e) { console.error(e); let capR6 = false, pthPre6 = ''; try { pthPre6 = new URL(request.url).pathname; capR6 = scopeIsAcademyPath(pthPre6) && (acadStoreCapError(e) || acadIsStoreUnavailable(e)); } catch (e4) {} resp = capR6 ? new Response(JSON.stringify({ ok: false, error: 'storage_unavailable', retryable: pthPre6 === '/api/academy/quiz/finish' }), { status: 503, headers: { 'Content-Type': 'application/json', 'Retry-After': String(acadCapRetryAfterSec()) } }) : new Response(JSON.stringify({ ok: false, error: 'server' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); } // Pack R6-LIVE-02: preamble cap throws on academy paths get the same honest 503 // a preamble throw must not surface as a raw platform error (cycle 30, Claude M8) // Pack GW06-FIX-1 (GW-06 M1): the capR6 response above carries the same Retry-After + finish-only retryable as the handleRequest catch
     /* Pack W-SAFETY (C-12) + W-SAFETY-FIX (D2): complete the
        idempotency record the gate opened for this request — 'done'
        is stored ONLY for a genuine success: a 2xx status AND a body
