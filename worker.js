@@ -14733,6 +14733,96 @@ async function dealAll(env) {
   return out;
 }
 async function dealGet(env, id) { try { return await env.LEADS.get('deal:' + id, { type: 'json' }); } catch (e) { return null; } }
+const DEAL_PATCH_FIELDS = ['side', 'stage', 'buyer', 'seller', 'property', 'price', 'depositAmount', 'strata', 'notes'];
+// ^ The patchable top-level deal fields, shared by dealPatchCarries,
+// dealPatchLiveBody and dealPatchBodyEmpty (fix round 2, verdict-
+// LIVE06-02 L2: round 1 duplicated this list three times, so a field
+// added to dealSanitize but missing from a copy would have been
+// ungated and unverified). check-allowlist.mjs proves this constant
+// still matches the field set dealSanitize applies.
+function dealPatchCarries(stored, upd, body) {
+  // Pack R9-LIVE-06: verify predicate for the deal PATCH write-verify-
+  // retry loop. True only when the STORED record carries every field
+  // THIS patch set, at this patch's sanitized value. Fields the patch
+  // did not touch are not compared (a twin's disjoint edit there is
+  // the twin's to verify, and must not fail this request), and neither
+  // are updated_at / pushMark (writer bookkeeping, not patch fields).
+  if (!stored || !upd) return false;
+  const d = (body && typeof body === 'object') ? body : {};
+  const eq = function (a, b) { return JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b); };
+  const top = DEAL_PATCH_FIELDS;
+  for (const k of top) { if (d[k] !== undefined && !eq(stored[k], upd[k])) return false; }
+  if (d.dates !== undefined) {
+    const dd = (d.dates && typeof d.dates === 'object') ? d.dates : {};
+    const sd = stored.dates || {}, ud = upd.dates || {};
+    for (const k of DEAL_DATE_KEYS) { if (dd[k] !== undefined && sd[k] !== ud[k]) return false; }
+  }
+  if (d.conditions !== undefined && !eq(stored.conditions, upd.conditions)) return false;
+  if (d.checklistSet !== undefined) {
+    const cs = (d.checklistSet && typeof d.checklistSet === 'object') ? d.checklistSet : {};
+    const sc = ((stored.checklist || {})[cs.stage] || {})[cs.key];
+    const uc = ((upd.checklist || {})[cs.stage] || {})[cs.key];
+    if (sc !== uc) return false;
+  }
+  return true;
+}
+function dealPatchLiveBody(body, orig, fresh, patchTs) {
+  // Pack R9-LIVE-06 fix round (verdict M2): on a RETRY, drop every
+  // patch field that a LATER-starting writer has already changed on
+  // the fresh record, so the retry cannot overwrite the fresher edit
+  // with this (earlier) request's value. The round-1 loop re-applied
+  // the whole body onto the fresh record, so two same-field PATCHes
+  // 100-400 ms apart settled with the EARLIER request's value stored
+  // -- the base's later-landing-wins, inverted. A field counts as
+  // superseded only when BOTH hold: the fresh record's updated_at
+  // parses strictly after this request's patchTs (a writer that
+  // started later than us has written since our read), and the fresh
+  // value differs from the value this request read at route entry.
+  // Fields nobody changed since our read are kept; unknown keys pass
+  // through (dealSanitize ignores them). Returns the reduced body.
+  const out = {};
+  if (!body || typeof body !== 'object') return out;
+  const fMs = Date.parse((fresh && fresh.updated_at) || '');
+  const pMs = Date.parse(patchTs || '');
+  const later = isFinite(fMs) && isFinite(pMs) && fMs > pMs;
+  const eq = function (a, b) { return JSON.stringify(a === undefined ? null : a) === JSON.stringify(b === undefined ? null : b); };
+  const o = orig || {}, f = fresh || {};
+  const top = DEAL_PATCH_FIELDS;
+  for (const k of Object.keys(body)) {
+    if (top.indexOf(k) !== -1) { if (!later || eq(f[k], o[k])) out[k] = body[k]; continue; }
+    if (k === 'dates') {
+      const dd = (body.dates && typeof body.dates === 'object') ? body.dates : {};
+      const od = o.dates || {}, fd = f.dates || {};
+      const keptDates = {};
+      for (const dk of Object.keys(dd)) { if (!later || fd[dk] === od[dk]) keptDates[dk] = dd[dk]; }
+      if (Object.keys(keptDates).length) out.dates = keptDates;
+      continue;
+    }
+    if (k === 'conditions') { if (!later || eq(f.conditions, o.conditions)) out.conditions = body.conditions; continue; }
+    if (k === 'checklistSet') {
+      const cs = (body.checklistSet && typeof body.checklistSet === 'object') ? body.checklistSet : {};
+      const oc = ((o.checklist || {})[cs.stage] || {})[cs.key];
+      const fc = ((f.checklist || {})[cs.stage] || {})[cs.key];
+      if (!later || fc === oc) out.checklistSet = body.checklistSet;
+      continue;
+    }
+    out[k] = body[k];
+  }
+  return out;
+}
+function dealPatchBodyEmpty(body) {
+  // True when a (possibly reduced) patch body carries no field
+  // dealSanitize would apply: the M2 all-superseded case, where the
+  // retry accepts the fresh record instead of writing anything.
+  if (!body || typeof body !== 'object') return true;
+  const top = DEAL_PATCH_FIELDS;
+  for (const k of top) { if (body[k] !== undefined) return false; }
+  if (body.dates !== undefined && body.dates && typeof body.dates === 'object' && Object.keys(body.dates).length) return false;
+  if (body.conditions !== undefined) return false;
+  if (body.checklistSet !== undefined) return false;
+  return true;
+}
+
 function dealPublic(deal, today) {
   const dls = dealDeadlines(deal, today);
   const open = dls.filter(function (x) { return x.kind === 'contract' || DEAL_TASK_KEYS.indexOf(x.key) !== -1; });
@@ -38980,19 +39070,64 @@ async function handleRequest(request, env, ctx) {
       }
       const pcm = path.match(/^\/api\/admin\/past-clients\/([A-Za-z0-9_-]{1,80})$/);
       if (pcm && request.method === 'PATCH') {
-        /* Pack R10-S10 (C2, owner side): per-record guard — the SAME
+        /* Pack R10-S10 (C2, owner side) + JOINT LIVE-06/06b FOLD
+           (2026-12-10; GATE-FOLD-RECORD-LIVE06-04 §3, live06b fold
+           record §7.1): per-record guard — the SAME
            'pclient:'+id lock the touch engine's final stamp section
            takes — around the whole read -> mutate -> put below (the
            lead-PATCH discipline, R3-W1), with the write-verify-retry
-           at the put below (R3-W1b). Contention is an honest
-           retryable 409 in_flight, never a silent success. */
-        const pcLock = await wsafGuardAcquire(env, 'pclient:' + pcm[1], 15);
-        if (!pcLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+           at the put below (R3-W1b). The acquire is the BOUNDED
+           POLL the engine side already uses (10 tries, 700 ms
+           apart; a truthy token — including the guard's fail-open
+           'open' — ends the poll), not S10's original fail-fast:
+           contention is absorbed by waiting. If the poll itself
+           exhausts, the request answers the owner-decided
+           exhaustion shape — HTTP 200 + ok:true + the standing
+           record + applied:false (NOT CONFIRMED APPLIED; OWNER
+           DECISION 2026-12-09, option الف; the cross-pack
+           contract shared with LIVE-06 and LIVE-06b) — after one
+           best-effort read of the standing record: still absent
+           => this route's own 404 not_found; the read throwing or
+           unparseable => 503 storage_unavailable, the house
+           storage-outage shape. The 409 in_flight shape is
+           RETIRED on this route: no path here returns it. */
+        let pcLock = null;
+        for (let pcLockTry = 0; pcLockTry < 10 && !pcLock; pcLockTry++) { pcLock = await wsafGuardAcquire(env, 'pclient:' + pcm[1], 15); if (!pcLock && pcLockTry < 9) await wsafRmwPause(700); }
+        if (!pcLock) {
+          // Poll exhaustion (JOINT FOLD T1): no lock was acquired,
+          // so nothing is released on this path — the try/finally
+          // below is never entered and the release semantics stay
+          // correct. Answer the owner-decided exhaustion shape
+          // (see header): one best-effort read of the standing
+          // record — on a thrown read, ONE re-read (the R5-W1 N-2
+          // shape) — then: parsed record => 200 + applied:false
+          // with the standing record; still absent => this route's
+          // 404 not_found; read still throwing or unparseable =>
+          // 503 storage_unavailable (the house storage-outage
+          // shape). Never a 409 on this route.
+          let pcExRaw = null, pcExErr = false;
+          try { pcExRaw = await siteKvGet(env, 'pclient:' + pcm[1]); } catch (e) { pcExErr = true; }
+          if (pcExErr) { pcExErr = false; try { pcExRaw = await siteKvGet(env, 'pclient:' + pcm[1]); } catch (e) { pcExErr = true; } }
+          if (pcExErr) return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
+          if (pcExRaw === null || pcExRaw === undefined) return json({ ok: false, error: 'not_found' }, 404, origin);
+          let pcExRec = null; try { pcExRec = JSON.parse(pcExRaw); } catch (e) { pcExRec = null; }
+          if (!pcExRec) return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
+          return json({ ok: true, client: pcExRec, applied: false }, 200, origin);
+        }
         try {
         const pcRaw0 = await siteKvGet(env, 'pclient:' + pcm[1]);
         let rec = null;
         try { rec = pcRaw0 ? JSON.parse(pcRaw0) : null; } catch (e) { rec = null; }
         if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+        /* JOINT FOLD (T4, §7.1(iv)) + RESUME FOLD (A): pcLastSeen
+           tracks the freshest record actually READ from the store
+           for the exhaustion answers below (mirrors LIVE-06b's
+           lastSeen semantics exactly): initialised from the parsed
+           entry snapshot and updated ONLY from parsed READ results
+           (attempt re-reads, verify reads) — NEVER from pcBase,
+           which is this request's own overlay output: an
+           unconfirmed edit is not the standing record. */
+        let pcLastSeen = JSON.parse(pcRaw0);
         const pcClosingOrig = rec.closingDate;
         let d = null;
         try { d = await request.json(); } catch (e) {}
@@ -39045,7 +39180,11 @@ async function handleRequest(request, env, ctx) {
            lastPreparedAt kept). A put verifies only when the stored
            bytes are exactly the bytes this attempt wrote; anything
            else is a twin write to rebase onto, never a silent
-           success. Exhaustion is an honest 409 in_flight. */
+           success. Exhaustion (the verify retries spent, the write
+           not confirmed) answers the owner-decided shape: 200 +
+           ok:true + the freshest known standing record (pcLastSeen)
+           + applied:false — NOT CONFIRMED APPLIED, not proven
+           unapplied (owner decision 2026-12-09, option الف). */
         /* Pack R10-S10R (verdict L1): the overlay carries ONLY the
            fields this PATCH actually changed — computed by diffing
            the mutated record against the pre-mutation snapshot —
@@ -39063,42 +39202,71 @@ async function handleRequest(request, env, ctx) {
           for (const pk of Object.keys(rp)) { if (JSON.stringify(rp[pk]) !== JSON.stringify(sp[pk])) pcPropWant[pk] = rp[pk]; } }
         const pcCdChanged = rec.closingDate !== pcClosingOrig;
         const pcOverlay = function (base) {
+          const pcBaseCd = base.closingDate; // JOINT FOLD (T3): the base record's closingDate, captured BEFORE pcWant is applied — the gate below reads it, not the overlaid value
           for (const pf of Object.keys(pcWant)) base[pf] = pcWant[pf];
           if (Object.keys(pcPropWant).length) { const bp = Object.assign({}, base.property || {}); for (const pk of Object.keys(pcPropWant)) bp[pk] = JSON.parse(JSON.stringify(pcPropWant[pk])); base.property = bp; }
-          if (pcCdChanged) base.touches = { lastPreparedAt: (base.touches || {}).lastPreparedAt || null, lastType: null, anniv: null, equity: null };
+          /* JOINT FOLD (T3, §7.1(ii)): the cycle reset re-applies
+             only when the base record does not ALREADY carry the
+             new closingDate — the LIVE-06b L1 / pcCdNoop discipline
+             (06b's pcPatchApply change branch requires cd !== the
+             value this request originally read AND cd !== the fresh
+             record's closingDate; pcCdChanged already encodes the
+             first half, pcBaseCd supplies the second). Without the
+             gate, a rebase onto a record a twin already moved to
+             the same date would re-reset its cycle bookkeeping. */
+          if (pcCdChanged && pcBaseCd !== pcWant.closingDate) base.touches = { lastPreparedAt: (base.touches || {}).lastPreparedAt || null, lastType: null, anniv: null, equity: null };
           base.updated_at = new Date().toISOString();
           return base;
         };
         let pcFinal = null;
+        let pcBaseRaw = pcRaw0; // RESUME FOLD (A)+(beta): raw bytes of the freshest READ this attempt bases its overlay on (entry snapshot until a re-read lands)
         for (let pcPAttempt = 0; pcPAttempt < 3 && !pcFinal; pcPAttempt++) {
           let pcBase = rec;
           if (pcPAttempt > 0) {
             await wsafRmwPause(wsafRmwJitter());
             /* Pack R10-S10R (verdict M2): the retry re-read is
                tri-state — a genuinely absent record is the honest
-               404; a read ERROR or a CORRUPT value is 409 in_flight,
+               404; a read ERROR or a CORRUPT value answers the
+               exhaustion shape (200 + pcLastSeen + applied:false;
+               joint fold §7.1(iv) — S10's 409 in_flight on these
+               branches is retired),
                never a fabricated not_found after a put that may
                have landed. (Attempt 0's re-read below keeps its
                proceed-with-rec shape: its byte-exact verify and
                this retry loop are the backstop.) */
             let fRaw2 = null, fErr2 = false;
-            try { fRaw2 = await siteKvGet(env, 'pclient:' + rec.id); } catch (e) { fErr2 = true; }
-            if (fErr2) return json({ ok: false, error: 'in_flight' }, 409, origin);
+            try { fRaw2 = await siteKvGet(env, 'pclient:' + pcm[1]); } catch (e) { fErr2 = true; }
+            if (fErr2) return json({ ok: true, client: pcLastSeen, applied: false }, 200, origin);
             if (fRaw2 === null || fRaw2 === undefined) return json({ ok: false, error: 'not_found' }, 404, origin);
             let fRec2 = null; try { fRec2 = JSON.parse(fRaw2); } catch (e) { fRec2 = null; }
-            if (!fRec2) return json({ ok: false, error: 'in_flight' }, 409, origin);
+            if (!fRec2) return json({ ok: true, client: pcLastSeen, applied: false }, 200, origin);
+            pcLastSeen = fRec2;
+            pcBaseRaw = fRaw2;
             pcBase = pcOverlay(fRec2);
           } else {
-            const fRaw2 = await siteKvGet(env, 'pclient:' + rec.id).catch(function () { return null; });
-            if (fRaw2 && fRaw2 !== pcRaw0) { let fRec2 = null; try { fRec2 = JSON.parse(fRaw2); } catch (e) { fRec2 = null; } if (fRec2) pcBase = pcOverlay(fRec2); }
+            const fRaw2 = await siteKvGet(env, 'pclient:' + pcm[1]).catch(function () { return null; });
+            if (fRaw2 && fRaw2 !== pcRaw0) { let fRec2 = null; try { fRec2 = JSON.parse(fRaw2); } catch (e) { fRec2 = null; } if (fRec2) { pcLastSeen = fRec2; pcBaseRaw = fRaw2; pcBase = pcOverlay(fRec2); } }
           }
           const pcPutStr = JSON.stringify(pcBase);
-          await siteKvPut(env, 'pclient:' + rec.id, pcPutStr);
+          await siteKvPut(env, 'pclient:' + pcm[1], pcPutStr);
           await wsafRmwPause(400);
-          const vRaw2 = await siteKvGet(env, 'pclient:' + rec.id).catch(function () { return null; });
+          let vRaw2 = await siteKvGet(env, 'pclient:' + pcm[1]).catch(function () { return null; });
           if (vRaw2 === pcPutStr) pcFinal = pcBase;
+          if (!pcFinal && vRaw2 && vRaw2 !== pcPutStr) { let vRec2 = null; try { vRec2 = JSON.parse(vRaw2); } catch (e) { vRec2 = null; } if (vRec2) pcLastSeen = vRec2; }
+          /* RESUME FOLD (beta, owner vote 2026-12-10): 06b recheck —
+             the verify read still shows this attempt's own base
+             (pcBaseRaw): our put has not become visible and no
+             twin is visible either, so wait out the propagation
+             window (2,600 ms; horizon ~3.0 s with the 400 ms first
+             check) and re-read ONCE before failing the attempt. */
+          if (!pcFinal && vRaw2 === pcBaseRaw) {
+            await wsafRmwPause(2600);
+            vRaw2 = await siteKvGet(env, 'pclient:' + pcm[1]).catch(function () { return null; });
+            if (vRaw2 === pcPutStr) pcFinal = pcBase;
+            if (!pcFinal && vRaw2 && vRaw2 !== pcPutStr) { let vRec3 = null; try { vRec3 = JSON.parse(vRaw2); } catch (e) { vRec3 = null; } if (vRec3) pcLastSeen = vRec3; }
+          }
         }
-        if (!pcFinal) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        if (!pcFinal) return json({ ok: true, client: pcLastSeen, applied: false }, 200, origin);
         return json({ ok: true, client: pcFinal }, 200, origin);
         } finally { await wsafGuardRelease(env, 'pclient:' + pcm[1], pcLock); }
       }
@@ -39147,6 +39315,7 @@ async function handleRequest(request, env, ctx) {
       const dealM = path.match(/^\/api\/admin\/deals\/([A-Za-z0-9_-]{1,80})$/);
       if (dealM && (request.method === 'GET' || request.method === 'PATCH' || request.method === 'DELETE')) {
         if (!(await authed(request, env))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        const dealEntryAt = Date.now(); // gate-fold (verdict-LIVE06-03 M2): age reference for the attempt-0 re-read gate in the PATCH leg below -- captured BEFORE the route-entry read, so the read's own latency counts toward the entry snapshot's age
         const deal = await dealGet(env, dealM[1]);
         if (!deal) return json({ ok: false, error: 'not_found' }, 404, origin);
         if (request.method === 'GET') return json({ ok: true, deal: dealPublic(deal) }, 200, origin);
@@ -39158,13 +39327,280 @@ async function handleRequest(request, env, ctx) {
           return json({ ok: true }, 200, origin);
         }
         let d = null; try { d = await request.json(); } catch (e) {}
-        const s = dealSanitize(d || {}, deal);
-        if (s.error) return json({ ok: false, error: 'validation', field: s.error }, 400, origin);
-        const upd = s.deal;
-        upd.updated_at = new Date().toISOString();
-        await dealSyncTasks(env, upd);
-        await env.LEADS.put('deal:' + upd.id, JSON.stringify(upd));
-        return json({ ok: true, deal: dealPublic(upd) }, 200, origin);
+        d = d || {};
+        /* Pack R9-LIVE-06 (u34 U-3b; U-4 lives in LIVE-06b): bounded
+           write-verify-retry (max 3 attempts), the house W1b / R4-W1
+           discipline already used by waThreadTouch and the task PATCH
+           in this file. The old body was dealGet -> dealSanitize ->
+           dealSyncTasks -> one whole-record put with no verify: two
+           parallel PATCHes on disjoint fields each put a record built
+           from the same stale read and the second put erased the
+           first's fields while both returned 200 (R8 u34
+           CONFIRMED-LOST-UPDATE). Now each attempt re-runs
+           dealSanitize(body, freshRecord): dealSanitize is pure (no
+           I/O, no side effects) and only overwrites fields present in
+           the body, so re-running it on a freshly re-read record
+           re-applies ONLY this patch's own fields onto the twin's
+           record, at the same validated values (validation behaviour
+           is unchanged; an invalid body still 400s on attempt 0 before
+           any write). The attempt puts, pauses ~400 ms, and verifies
+           the stored record carries every field THIS patch set
+           (dealPatchCarries); a failed verify means a concurrent
+           whole-record put clobbered ours, and the retry restores our
+           fields without erasing the twin's. updated_at is captured
+           ONCE for the whole request. Fix round 2
+           (verdict-LIVE06-02): attempt 0 re-reads immediately before
+           its put and sanitizes against that record (M1; the
+           route-entry read is only the fallback when both re-reads
+           come back null), and the pushMark persist below verifies
+           with bounded retry (M2). CONSISTENCY (L1): the verify and
+           the re-reads read env.LEADS (Cloudflare KV), which is
+           EVENTUALLY consistent -- no read-your-writes guarantee
+           across locations, and Cloudflare documents global
+           propagation lagging up to ~60 s in the worst case. The
+           loop assumes only what the house W1b / R4-W1 shapes
+           assume: that a same-key read ~400 ms after a put normally
+           sees it. When that assumption fails the cost is bounded,
+           with no silent wrong success except the stale-pass
+           residual below: a lagging verify FALSE-FAILS
+           (a retry -- extra reads and at most the bounded extra
+           puts -- or, at exhaustion, the standing record returned
+           unmodified), and a clobber still in flight can STALE-PASS
+           (the residual the M1 re-read shrinks to the read->put
+           gap). The empirical worker-to-worker visibility number is
+           the GATE-1 measurement shared with LIVE-05 / LIVE-06b --
+           a deploy-gate item; the only figure on file today is
+           LIVE-06b's REST->worker probe (>2.5 s), a different path.
+           On a verified attempt the VERIFY
+           READ (vDeal) -- the true merged record, a twin's disjoint
+           fields included -- becomes the final record, not this
+           request's own copy (fix round L1). Every put uses the URL
+           id dealM[1], the same key the reads use (fix round L3).
+           EXHAUSTION: this route's contract has no 409 (no lock was
+           ever taken here), so no new error is fabricated -- the
+           handler falls through with the record AS IT STANDS (the
+           freshest re-read), mirroring the R4-W1 task PATCH
+           exhaustion rule -- PLUS the additive flag applied:false
+           (fix round 2, verdict-LIVE06-02 M3; OWNER DECISION
+           2026-12-09, option الف: keep 200 / ok:true / the standing
+           record and signal through the flag; ok:false and a 409
+           were both rejected). The flag appears ONLY on exhaustion:
+           a response without it is the old shape byte-for-byte, and
+           the portal checks applied === false and surfaces a visible
+           not-confirmed / check-and-retry state: the flag means
+           NOT CONFIRMED APPLIED, not proven unapplied -- a lagging
+           verify can false-fail after the write did land (the
+           false-fail direction above), so the portal copy says
+           exactly that and asks the user to check before retrying
+           (gate-fold, verdict-LIVE06-03 M1). LIVE-06b's exhaustion
+           response carries the identical flag, for cross-pack
+           consistency.
+           The M2 supersede-accept path is NOT flagged: it is a
+           verified accept (the handler read the fresh record and
+           knowingly accepted it; the response shows the winning
+           values), not an unverified exhaustion. */
+        const patchTs = new Date().toISOString();
+        let finalDeal = null;
+        let patchApplied = true; // M3: false only on the exhaustion fall-through (see header)
+        for (let dlAttempt = 0; dlAttempt < 3 && !finalDeal; dlAttempt++) {
+          let baseDeal = deal;
+          let effBody = d;
+          if (dlAttempt === 0) {
+            // Fix round 2 (verdict-LIVE06-02 M1): re-read IMMEDIATELY
+            // before the attempt-0 put and sanitize against THAT
+            // record. Round 1 sanitized attempt 0 against the
+            // route-entry read, so a request that stalled between its
+            // entry read and its put could land a whole-record write
+            // built from the stale base AFTER a twin's verified put,
+            // erasing the twin's disjoint fields while its own fields
+            // still passed verify (verify-after-write only catches
+            // clobbers inside its own window). The re-read shrinks
+            // the stale-base window to the read->put gap itself --
+            // the same bounded residual every attempt carries. A null
+            // re-read (dealGet swallows read errors) pauses and
+            // re-reads ONCE, then falls back to the route-entry read:
+            // the record existed at entry, and the verify below still
+            // guards the write.
+            // Gate-fold (verdict-LIVE06-03 M2): the re-read is now
+            // ELAPSED-TIME GATED -- it fires only when the
+            // route-entry snapshot is >= 50 ms old at loop entry
+            // (dealEntryAt is captured before the entry read, so the
+            // read's own latency and the request.json() parse both
+            // count toward the age). Why skipping is safe below the
+            // threshold: a silent erasure needs the erasing writer's
+            // put -- built on a base missing the victim's fields --
+            // to land AFTER the victim's verify read, and the
+            // victim's verify runs a fixed ~400 ms pause after the
+            // victim's own put, which itself lands after the
+            // eraser's snapshot; so the eraser's snapshot-to-put
+            // span must exceed ~400 ms. A writer that skips the
+            // re-read has a span of snapshot age (< 50 ms by the
+            // gate) plus the synchronous sanitize plus the put
+            // itself; GATE-1b (2026-12-09; n=30, single colo MIA)
+            // measured that put-resolve term at p50 212 ms /
+            // p95 294 ms / p99 = max 392 ms, so the span is
+            // typically ~260 ms and up to ~440 ms at the measured
+            // tail -- a factor of ~1.5 inside the ~400 ms window
+            // at the median, NOT an order of magnitude, and at
+            // the measured tail the span alone exceeds the
+            // victim's ~400 ms verify pause. (The earlier wording
+            // of this comment claimed the span was "an order of
+            // magnitude inside that bound"; that claim does NOT
+            // stand and is withdrawn -- GATE1B-RESULT.md and
+            // GATE-FOLD-RECORD-LIVE06-04 §1 L2.) Where the span
+            // stays inside the window, a clobber by its put is
+            // still seen by the twin's verify (never earlier than
+            // ~400 ms after the twin's put), fails, and the twin
+            // retries onto the fresh record and merges: the loss
+            // self-heals through the twin's own loop, the same
+            // argument the persist tail below relies on. At the
+            // measured tail the self-heal is not guaranteed --
+            // that is the GATE1-RES-L06 residual, which stands
+            // ACCEPTED under the owner's decision (2026-12-09,
+            // option الف). The modelled attacks sit far above
+            // the threshold (500 ms entry-read delay; 700 ms
+            // request.json() stall), so
+            // the gate preserves the proven coverage while the
+            // genuinely-fast sequential path pays no extra read.
+            // When the gate fires, the re-read behaves exactly as
+            // the unconditional round-2 re-read did.
+            if (Date.now() - dealEntryAt >= 50) {
+              let a0Deal = await dealGet(env, dealM[1]);
+              if (!a0Deal) { await wsafRmwPause(wsafRmwJitter()); a0Deal = await dealGet(env, dealM[1]); }
+              if (a0Deal) baseDeal = a0Deal;
+            }
+          }
+          if (dlAttempt > 0) {
+            await wsafRmwPause(wsafRmwJitter());
+            let fDeal = await dealGet(env, dealM[1]);
+            if (!fDeal) {
+              // Fix round L2: dealGet swallows read errors into null,
+              // so a transient failure on the retry re-read must not
+              // become a false 404 when attempt 0's write landed.
+              // Pause and re-read ONCE before deciding -- the R5-W1
+              // N-2 re-read, applied to retries too, not only to the
+              // exhaustion leg.
+              await wsafRmwPause(wsafRmwJitter());
+              fDeal = await dealGet(env, dealM[1]);
+            }
+            if (!fDeal) return json({ ok: false, error: 'not_found' }, 404, origin);
+            baseDeal = fDeal;
+            // Fix round M2: drop the fields a later-starting writer
+            // already changed on the fresh record (dealPatchLiveBody).
+            // If that empties the body, this request's edits were
+            // wholly superseded by the fresher writer: accept the
+            // fresh record and write nothing.
+            effBody = dealPatchLiveBody(d, deal, fDeal, patchTs);
+            if (dealPatchBodyEmpty(effBody)) finalDeal = fDeal;
+          }
+          if (!finalDeal) {
+            const s = dealSanitize(effBody, baseDeal);
+            if (s.error) return json({ ok: false, error: 'validation', field: s.error }, 400, origin);
+            const upd = s.deal;
+            upd.updated_at = patchTs;
+            await env.LEADS.put('deal:' + dealM[1], JSON.stringify(upd));
+            await wsafRmwPause(400);
+            const vDeal = await dealGet(env, dealM[1]);
+            if (vDeal && dealPatchCarries(vDeal, upd, effBody)) finalDeal = vDeal;
+            else if (dlAttempt === 2) {
+              patchApplied = false; // exhaustion: our fields were not CONFIRMED carried by the standing record (the verify failed or lagged -- the write may in fact have landed; see header)
+              if (vDeal) finalDeal = vDeal; // exhaustion: return the record as it stands (see header)
+              else {
+                // The standing record is unknown -- the final verify
+                // read returned null (record vanished mid-loop, or a
+                // read failure). Re-read ONCE before deciding (R5-W1
+                // N-2 shape): still absent => 404, this handler's own
+                // vanish shape.
+                const sDeal = await dealGet(env, dealM[1]);
+                if (!sDeal) return json({ ok: false, error: 'not_found' }, 404, origin);
+                finalDeal = sDeal;
+              }
+            }
+          }
+        }
+        /* dealSyncTasks side effects, run ONCE on the final record:
+           (1) task materialisation is deterministic-keyed
+           (dlt_<dealId>_<deadlineKey>) and read-before-create, so even
+           a re-run could not duplicate a task -- but running it per
+           attempt would materialise tasks from intermediate records
+           that a twin later superseded, and under KV lag its own
+           just-created tasks are not yet visible to its seen-check;
+           (2) its one non-idempotent effect, the Web Push, is gated
+           on deal.pushMark, a field of the deal record itself --
+           syncing per attempt could fire it, have the put clobbered
+           (pushMark with it), and fire it again on the retry. Running
+           sync once, here, makes both effects exactly-once per PATCH.
+           dealSyncTasks mutates no deal field except pushMark; if it
+           changed, persist ONLY pushMark: field-merged onto a fresh
+           re-read taken immediately before the put, then VERIFIED,
+           with bounded retry (fix round 2, verdict-LIVE06-02 M2 --
+           round 1's persist was an unverified read-modify-write and
+           this comment then claimed it "cannot erase a twin's
+           fields"; it could). What the verified shape guarantees:
+           a twin put landing AFTER our persist put reverts the mark,
+           the verify sees it, and the retry re-merges the mark onto
+           the twin's record, so mark and twin fields both survive;
+           a twin running this same PATCH loop self-heals through its
+           own verify even if it lands inside our read->put gap. The
+           residual is a NON-loop whole-record writer landing inside
+           that gap (or after our final verify): its fields can still
+           be overwritten -- the same bounded residual the main loop
+           carries -- and the mark itself self-heals on the next
+           PATCH, which re-runs the idempotent sync. The persist is
+           write-on-change: pushMark
+           unchanged (the common case) means NO extra put (fix round
+           M1). Fix round M3: the tail runs under ctx.waitUntil when
+           the platform hands us one -- sync starts at least ~400 ms
+           after the stored put and allTasks alone reads up to 300
+           task records, so a client disconnect cancelling the
+           invocation could otherwise strand the deal stored but
+           unsynced until the next PATCH on it; waitUntil removes
+           that window. The tail works on a clone; when it is
+           deferred the response is built from the final record
+           first (its only post-response difference can be the
+           pushMark stamp in the response body -- the stored record
+           is identical, and a sync throw under waitUntil no longer
+           surfaces as a request error: the stored PATCH stands and
+           the next PATCH re-runs the idempotent sync). With no
+           usable waitUntil the tail is awaited inline and the
+           response is built from its result, exactly the round-1
+           behaviour. */
+        const syncDeal = JSON.parse(JSON.stringify(finalDeal));
+        const syncTail = (async function () {
+          const pushMarkBefore = syncDeal.pushMark || '';
+          await dealSyncTasks(env, syncDeal);
+          if ((syncDeal.pushMark || '') !== pushMarkBefore) {
+            // Fix round 2 (verdict-LIVE06-02 M2): verified persist --
+            // merge the mark onto a fresh re-read, put, pause, verify
+            // the stored record carries the new mark; on a failed
+            // verify (a twin's put reverted it) re-merge onto the
+            // freshest record and retry, bounded at 3 like the main
+            // loop. Exhaustion leaves the mark unpersisted and returns
+            // the synced clone: the stored PATCH stands, the push
+            // already fired inside dealSyncTasks, and only its dedupe
+            // stamp is lost (a later PATCH may re-fire the push --
+            // the I2 residual); the next PATCH re-runs the sync and
+            // re-persists the mark.
+            for (let pmAttempt = 0; pmAttempt < 3; pmAttempt++) {
+              if (pmAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+              const f2Deal = await dealGet(env, dealM[1]);
+              if (!f2Deal) break;
+              if ((f2Deal.pushMark || '') === (syncDeal.pushMark || '')) return f2Deal;
+              f2Deal.pushMark = syncDeal.pushMark;
+              await env.LEADS.put('deal:' + dealM[1], JSON.stringify(f2Deal));
+              await wsafRmwPause(400);
+              const pvDeal = await dealGet(env, dealM[1]);
+              if (pvDeal && (pvDeal.pushMark || '') === (syncDeal.pushMark || '')) return pvDeal;
+            }
+          }
+          return syncDeal;
+        })();
+        let tailDeferred = false;
+        if (typeof ctx !== 'undefined' && ctx && typeof ctx.waitUntil === 'function') { try { ctx.waitUntil(syncTail); tailDeferred = true; } catch (e) {} }
+        const respDeal = tailDeferred ? finalDeal : await syncTail;
+        const respBody = { ok: true, deal: dealPublic(respDeal) };
+        if (!patchApplied) respBody.applied = false; // M3: additive exhaustion flag (owner decision 2026-12-09, option الف)
+        return json(respBody, 200, origin);
       }
       if (path === '/api/admin/cma/candidates' && request.method === 'POST') {
         if (!(await authed(request, env))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
