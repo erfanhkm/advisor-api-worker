@@ -13954,6 +13954,133 @@ async function userSaved(env, email) {
 async function userSearches(env, email) {
   return (await env.LEADS.get('usearch:' + email, { type: 'json' })) || [];
 }
+/* Pack R10-S10 (C4): the four writers of the usearch:<email> array
+   (visitor create / delete / notify-toggle + admin alert-sent) share
+   one bounded RMW discipline — the lead-PATCH pattern (R3-W1b) on
+   top of a per-email guard lock the routes take (R3-W1): re-read
+   immediately before the put and re-apply the caller's transform
+   onto the fresh array when a twin write landed in the window, put,
+   pause, verify THIS caller's effect survived, and re-apply onto a
+   fresh read when it did not. Sequential behaviour is the old
+   single put: attempt 0 puts exactly the array the caller built
+   from its first read.
+   Pack R10-S10R (verdict H1/M2): the reads are TRI-STATE. A KV read
+   ERROR or a CORRUPT stored value is never an absent value — the
+   first version's catch-to-null / parse-to-[] helpers let a
+   transient fault fabricate an empty array that the RMW put then
+   wrote over the visitor's real searches (data loss). The routes
+   answer a first-read error/corrupt with 503 storage_unavailable
+   and write nothing; inside usearchRmwPut an errored or corrupt
+   re-read / verify read fails that attempt (bounded retry), and
+   reapply is only ever applied to a genuinely-read array (a real
+   absent key is a legitimate empty base, e.g. after the account-
+   erasure delete). reapply(freshArr) returns { arr } to put,
+   { ok: true } when the caller's effect is already present on the
+   fresh array (a landed put whose verify read was stale),
+   { gone: true } when the caller's target is absent from the fresh
+   array, { limit: true } when the fresh array is at the create
+   limit, or null to fail the attempt. usearchRmwPut returns true
+   on a verified put, 'gone' / 'limit' for the caller's honest
+   verdict, false on exhaustion. */
+async function usearchReadTri(env, email) {
+  try { return { st: 'ok', raw: await env.LEADS.get('usearch:' + email) }; }
+  catch (e) { return { st: 'error', raw: null }; }
+}
+function usearchParseTri(raw) {
+  if (raw === null || raw === undefined) return { st: 'absent', arr: [] };
+  try { const a = JSON.parse(raw); if (Array.isArray(a)) return { st: 'ok', arr: a }; } catch (e) {}
+  return { st: 'corrupt', arr: [] };
+}
+/* Pack R10-S10R2 (verdict I1): a corrupt or unreadable usearch:
+   value has no self-heal — the four routes refuse it with 503
+   storage_unavailable and the value stays exactly as it is until
+   repaired by hand, so the refusal must not be silent. Every
+   storage_unavailable answer from the four routes leaves (a) a
+   structured log line (the idx_add_fail precedent) and (b) an EB
+   ledger event, which the admin board surfaces. Best-effort both:
+   a signal failure never changes the refusal. Runbook: find the
+   event (worker log line or EB board, type
+   usearch.storage_unavailable), then repair or delete the KV
+   value at key usearch:<email> by hand — the only route-level
+   deletion of that key is account erasure.
+   Pack R10-S10-GATEPREP (verdict S10R2 L3): the signal is now
+   DEDUPED — see faultSignalOnce below; the log line and the EB
+   payload carry emailHash, not the raw address. Identification
+   for repair: scan the usearch: keys for a value usearchParseTri
+   calls corrupt (a corrupt key is self-identifying by content);
+   the hash confirms a specific visitor (SHA-256 of the address,
+   first 24 hex chars). */
+/* Pack R10-S10-GATEPREP (verdict S10R2 L3): fault signals are
+   deduped per (surface, email) — at most one emission per hour.
+   The round-2 signal fired on EVERY refused request, and ebEmit
+   writes to KV (one record put per event), so a visitor retrying
+   against a corrupt value, or a KV read outage, minted writes
+   exactly when writes are scarcest — and logged the raw email
+   each time. The marker is keyed 'sigflt:<surface>:<hash24>'
+   (SHA-256 of the address), so the raw email is never stored in
+   a key, and the log line / EB payload carry the hash instead of
+   the address. Cost of an EMITTED signal: 1 marker put (TTL
+   3600) + 1 EB record put (+ the EB delta-index flush amortised
+   at 25 events) — counted in the gate record's L1 budget; a
+   deduped refusal costs 1 get and no writes. The marker is
+   written BEFORE emitting, so a failed emit loses at most one
+   signal and can never flood. If the marker cannot be read or
+   written the signal stays silent: a KV fault is exactly when
+   extra writes and log volume do harm, and the refusal itself
+   never depends on the signal. */
+async function faultSignalOnce(env, surface, email) {
+  try {
+    const h = (await sha256hex(surface + ':' + String(email || ''))).slice(0, 24);
+    const mk = 'sigflt:' + surface + ':' + h;
+    if (await env.LEADS.get(mk)) return null;
+    await env.LEADS.put(mk, '1', { expirationTtl: 3600 });
+    return h;
+  } catch (e) { return null; }
+}
+async function usearchFaultNote(env, route, email, kind) {
+  const h = await faultSignalOnce(env, 'usearch', email);
+  if (!h) return;
+  try { console.error(JSON.stringify({ event: 'usearch_storage_unavailable', route: route, kind: kind, emailHash: h })); } catch (e) {}
+  try { await ebEmit(env, 'usearch.storage_unavailable', { route: route, kind: kind, emailHash: h }); } catch (e) {}
+}
+async function usearchRmwPut(env, email, firstArr, firstRaw, reapply, verify) {
+  let arr = firstArr;
+  for (let uxAttempt = 0; uxAttempt < 3; uxAttempt++) {
+    if (uxAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+    const fTri = await usearchReadTri(env, email);
+    if (fTri.st === 'error') continue;
+    const fPar = usearchParseTri(fTri.raw);
+    if (fPar.st === 'corrupt') continue;
+    if (uxAttempt > 0 || fTri.raw !== firstRaw) {
+      const reb = reapply(fPar.arr);
+      if (!reb) continue;
+      if (reb.ok) return true;
+      if (reb.gone) return 'gone';
+      if (reb.limit) return 'limit';
+      if (!reb.arr) continue;
+      arr = reb.arr;
+    }
+    /* Pack R10-S10-GATEPREP (verdict S10R2 L1): a put error (e.g.
+       the shared daily write pool is exhausted) counts as a
+       failed attempt, exactly like a failed verify — the loop
+       retries bounded and exhaustion returns false, so the
+       routes answer their clean 409 in_flight. Round 2 let the
+       throw propagate, where the fetch wrapper surfaces it as a
+       500 'server'. (The guard itself fails OPEN on a lock-store
+       error by design — see wsafGuardAcquire — so under a
+       write-quota outage this loop is the leg that produces the
+       refusal; contention on a HELD lock remains the guard's
+       409 in_flight at every call site.) */
+    try { await env.LEADS.put('usearch:' + email, JSON.stringify(arr)); } catch (e) { continue; }
+    await wsafRmwPause(400);
+    const vTri = await usearchReadTri(env, email);
+    if (vTri.st === 'error') continue;
+    const vPar = usearchParseTri(vTri.raw);
+    if (vPar.st === 'corrupt') continue;
+    if (verify(vPar.arr)) return true;
+  }
+  return false;
+}
 
 // ---- saved-search alert watermarks (Pack A, F-04 H2 / F-05 H1) ----
 // The watermark used to live ON the visitor's own usearch: record, and
@@ -14021,7 +14148,12 @@ async function setUwm(env, email, searchId, wm) {
   // forever. Strip on a copy; the caller's object keeps its flag.
   const clean = Object.assign({}, wm);
   delete clean.__seeded;
-  try { await env.LEADS.put('uwm:' + email + ':' + searchId, JSON.stringify(clean), { expirationTtl: UWM_TTL }); } catch (e) {}
+  // Pack R10-S10R2 (verdict M1): the put's outcome is REPORTED
+  // (true = the write was accepted, false = it errored). Most
+  // callers keep the old fire-and-forget posture and ignore the
+  // return; the toggle route's reseed checks it, because its
+  // correctness argument needs to know the write landed.
+  try { await env.LEADS.put('uwm:' + email + ':' + searchId, JSON.stringify(clean), { expirationTtl: UWM_TTL }); return true; } catch (e) { return false; }
 }
 // Read-only variant for display paths (admin panel): never writes, and
 // falls back to the legacy on-record fields when no uwm key exists yet.
@@ -16712,20 +16844,108 @@ function leadixParseSet(raw) {
   if (s.charAt(0) === '[') { try { const a = JSON.parse(s); if (Array.isArray(a)) return a.map(function (x) { return String(x); }).filter(Boolean); } catch (e) {} return []; }
   return [s];
 }
+/* Pack R10-S10R2 (verdict L3): tri-state twin of leadixParseSet.
+   A stored value that STARTS as a JSON array but does not parse
+   as one is CORRUPT: leadixParseSet normalises it to [], which a
+   reader can safely treat as "no members" but a WRITER must not —
+   pushing the new id onto the fabricated [] and putting it would
+   overwrite the whole set (the H1 shape). Writers that put on the
+   strength of the parse use this and treat 'corrupt' exactly like
+   a read error. The 'ok' / 'absent' arrays are exactly the
+   leadixParseSet result, so healthy-path behaviour is unchanged. */
+function leadixParseTri(raw) {
+  if (raw === null || raw === undefined || raw === '') return { st: 'absent', arr: [] };
+  const s = String(raw);
+  if (s.charAt(0) === '[') {
+    try { const a = JSON.parse(s); if (Array.isArray(a)) return { st: 'ok', arr: a.map(function (x) { return String(x); }).filter(Boolean) }; } catch (e) {}
+    return { st: 'corrupt', arr: [] };
+  }
+  return { st: 'ok', arr: [s] };
+}
+/* Pack R10-S10-GATEPREP (verdict S10R2 L2): a corrupt leadix set
+   never heals — every later leadixSetAdd meets the same corrupt
+   value and returns early — and the create route's set-only dup
+   check can then miss that email's leads indefinitely, so the
+   corrupt case leaves the same deduped signal as the usearch
+   surface (faultSignalOnce: one per email per hour, hash-keyed,
+   no raw email stored). A transient read error is NOT signalled:
+   it heals on the lead's next write (the round-2 record's
+   next-write heal holds for errors only, never for corruption).
+   Runbook: on a leadix.storage_corrupt event, replace or delete
+   the KV value at leadix:email:<normEmail> by hand — the value
+   is self-identifying (leadixParseTri calls it corrupt). */
+async function leadixFaultNote(env, normedEmail, where) {
+  const h = await faultSignalOnce(env, 'leadix', normedEmail);
+  if (!h) return;
+  try { console.error(JSON.stringify({ event: 'leadix_storage_corrupt', where: where, emailHash: h })); } catch (e) {}
+  try { await ebEmit(env, 'leadix.storage_corrupt', { where: where, emailHash: h }); } catch (e) {}
+}
 async function leadixSetAdd(env, normedEmail, id) {
   if (!normedEmail || !id) return;
   const k = 'leadix:email:' + normedEmail;
-  const raw = await env.LEADS.get(k).catch(function () { return null; });
-  const cur = leadixParseSet(raw);
-  /* Pack KV-WRITE-DISCIPLINE PACK-A (census #4): write-on-change —
-     when the id is already in the set AND the stored bytes are already
-     the canonical array form, the put below would rewrite the exact
-     bytes already stored; skip it. The raw-string comparison keeps
-     the legacy single-id form on its old path: a legacy value still
-     gets its one normalising put, byte-identical to before. */
-  if (cur.indexOf(id) !== -1 && raw === JSON.stringify(cur)) return;
-  if (cur.indexOf(id) === -1) cur.push(id);
-  await env.LEADS.put(k, JSON.stringify(cur));
+  /* Pack R10-S10 (C5): bounded write-verify-retry (the R3-W1b house
+     discipline). The set-add used to be a bare read -> push -> put:
+     two concurrent adds for the same email (two lead creates, a
+     create racing a PATCH move) each pushed onto the SAME snapshot
+     and the second put silently dropped the first id — the index
+     then disagreed with the records, and the create route's dup
+     guard (which trusts this index) could admit a duplicate. Each
+     attempt re-reads, applies the SAME add onto the fresh set, puts,
+     pauses and verifies the id survived; a lost verify re-applies
+     onto the fresh set. The PACK-A write-on-change skip below is
+     preserved exactly: it is evaluated per attempt against that
+     attempt's fresh read, so an id already present in canonical
+     array form still costs no put, and a legacy single-id value
+     still gets its one normalising put. Callers are unchanged —
+     leadixPut (the idxAdd hook), leadixMove and the create route
+     all treat this as the same fire-and-forget set-add. */
+  /* Pack R10-S10R (verdict L3): a read ERROR is not an empty set —
+     the loop distinguishes it and SKIPS the put entirely (the old
+     catch-to-null let a faulted read fabricate [] and the put then
+     overwrote the whole index set with [id]). And EVERY attempt
+     verifies, including the last: the old shape returned from the
+     final put unverified, so a loss on that attempt was silent; if
+     the final verify still shows the id missing, one last re-apply
+     onto the verify-read set lands it.
+     Pack R10-S10R2 (verdict L3): a CORRUPT stored value is treated
+     exactly like a read error at BOTH reads (attempt and verify)
+     via leadixParseTri — round 1 fixed only the error half; the
+     corrupt half still normalised to [] and the put overwrote the
+     set. */
+  let lxLastSet = null;
+  for (let lxAttempt = 0; lxAttempt < 3; lxAttempt++) {
+    let lxErr = false;
+    const raw = await env.LEADS.get(k).catch(function () { lxErr = true; return null; });
+    if (lxErr) return;
+    /* Pack R10-S10R2 (verdict L3): a corrupt stored value is not
+       an empty set — skip the put entirely, exactly like the read
+       error above. */
+    const lxTri = leadixParseTri(raw);
+    if (lxTri.st === 'corrupt') { await leadixFaultNote(env, normedEmail, 'attempt'); return; }
+    const cur = lxTri.arr;
+    /* Pack KV-WRITE-DISCIPLINE PACK-A (census #4): write-on-change —
+       when the id is already in the set AND the stored bytes are already
+       the canonical array form, the put below would rewrite the exact
+       bytes already stored; skip it. The raw-string comparison keeps
+       the legacy single-id form on its old path: a legacy value still
+       gets its one normalising put, byte-identical to before. */
+    if (cur.indexOf(id) !== -1 && raw === JSON.stringify(cur)) return;
+    if (cur.indexOf(id) === -1) cur.push(id);
+    await env.LEADS.put(k, JSON.stringify(cur));
+    await wsafRmwPause(wsafRmwJitter());
+    let lxBackErr = false;
+    const backRaw = await env.LEADS.get(k).catch(function () { lxBackErr = true; return null; });
+    if (lxBackErr) return;
+    /* Pack R10-S10R2 (verdict L3): the verify read is held to the
+       same standard — a corrupt verify read must not become the
+       base of the final re-apply below. */
+    const lxBackTri = leadixParseTri(backRaw);
+    if (lxBackTri.st === 'corrupt') { await leadixFaultNote(env, normedEmail, 'verify'); return; }
+    const back = lxBackTri.arr;
+    if (back.indexOf(id) !== -1) return;
+    lxLastSet = back;
+  }
+  if (lxLastSet && lxLastSet.indexOf(id) === -1) { lxLastSet.push(id); await env.LEADS.put(k, JSON.stringify(lxLastSet)); }
 }
 async function leadixSetRemove(env, normedEmail, id) {
   if (!normedEmail || !id) return;
@@ -24649,9 +24869,25 @@ async function runPastClientTouches(env) {
   if (ids.length > PCLUB_RUN_CAP) { ids = ids.slice(0, PCLUB_RUN_CAP); out.partial = true; }
   for (const id of ids) {
     if (kvLeft(env) <= 0) { out.partial = true; break; }
-    let rec = null;
-    try { rec = await siteKvGet(env, 'pclient:' + id, { type: 'json' }); } catch (e) { out.errors++; continue; }
+    let rec = null; let pcRaw0 = null;
+    try { pcRaw0 = await siteKvGet(env, 'pclient:' + id); } catch (e) { out.errors++; continue; }
+    if (pcRaw0 === null || pcRaw0 === undefined) continue;
+    /* Pack R10-S10R (verdict M2): a CORRUPT record is counted, not
+       silently skipped. The base read this record via
+       siteKvGet(..., { type: 'json' }): 'pclient:' is not a spill
+       family, so that was a direct KV json-mode get, which THROWS
+       on invalid JSON — the base counted it via out.errors++ and
+       moved on. The first S10 version parsed to null and skipped
+       silently, and its comment mislabelled that as "the old
+       posture"; restored here: absent = skip, corrupt = errors++.
+       The snapshot below (raw bytes + touches / closingDate /
+       paused) is what the stamp write-verify-retry at the end of
+       this iteration rebases from. */
+    try { rec = JSON.parse(pcRaw0); } catch (e) { out.errors++; continue; }
     if (!rec) continue;
+    const pcTouches0 = JSON.stringify(rec.touches || {});
+    const pcClosing0 = rec.closingDate;
+    const pcPaused0 = !!rec.paused;
     out.scanned++;
     try {
       if (rec.paused) continue;
@@ -24724,7 +24960,74 @@ async function runPastClientTouches(env) {
           await pcCreateTask(env, rec, 'equity-needs-data', due.equity.cycle, 'Equity update for ' + (rec.name || rec.email) + ' needs data (' + ((est && est.none) || 'error') + ') — no draft prepared');
         }
       }
-      if (changed) await siteKvPut(env, 'pclient:' + rec.id, JSON.stringify(rec));
+      if (changed) {
+        /* Pack R10-S10 (C2, engine side): bounded write-verify-retry
+           with a SHORT final-section guard — the SAME 'pclient:'+id
+           lock the owner PATCH takes, acquired ONLY here, around the
+           re-read -> rebase -> put -> verify below, never across the
+           mail-preparation awaits above (a 15 s TTL held across
+           queueMail / valuation calls could expire mid-run; held
+           across this sub-second section it cannot). If the owner is
+           mid-PATCH the engine polls briefly (the PATCH is short);
+           on timeout it drops the stamp and counts an error rather
+           than overwriting the owner — the deterministic mail keys
+           make a later run re-prepare and stamp then. Rebase rule:
+           only the touch keys THIS run changed are overlaid onto
+           the fresh record, so owner fields (notes / paused /
+           closing / property) always survive; a fresh record whose
+           closingDate moved, or that the owner just paused,
+           INVALIDATES this run's preparation — the stamp is dropped
+           (the held draft stays in the outbox for the owner to
+           review, exactly as a closingDate correction already
+           treats queued drafts). Exhaustion counts an error in the
+           run summary — never a silent success. */
+        const pcEngTouches = JSON.parse(JSON.stringify(rec.touches || {}));
+        const pcTouches0Obj = JSON.parse(pcTouches0);
+        const pcChangedKeys = Object.keys(pcEngTouches).filter(function (tk) { return JSON.stringify(pcEngTouches[tk]) !== JSON.stringify(pcTouches0Obj[tk]); });
+        let pcLockTok = null;
+        for (let pcLockTry = 0; pcLockTry < 10 && !pcLockTok; pcLockTry++) { pcLockTok = await wsafGuardAcquire(env, 'pclient:' + rec.id, 15); if (!pcLockTok && pcLockTry < 9) await wsafRmwPause(700); }
+        if (!pcLockTok) { out.errors++; }
+        else {
+          try {
+            let pcSettled = false; let pcLastPut = null;
+            for (let pcAttempt = 0; pcAttempt < 3 && !pcSettled; pcAttempt++) {
+              /* Pack R10-S10R (verdict M2): tri-state re-read — a
+                 read ERROR fails the attempt (the loop retries;
+                 exhaustion counts an error at the tail), a CORRUPT
+                 value counts an error and drops the stamp, and only
+                 a genuinely ABSENT record drops it silently (it was
+                 deleted mid-run; there is nothing to stamp). The
+                 first version collapsed all three into a silent
+                 settled drop. */
+              let fRaw = null, fErr = false;
+              try { fRaw = await siteKvGet(env, 'pclient:' + rec.id); } catch (e) { fErr = true; }
+              if (fErr) continue;
+              let pcBase = null;
+              if (pcLastPut !== null && fRaw === pcLastPut) { pcSettled = true; break; }
+              if (pcAttempt === 0 && fRaw === pcRaw0) pcBase = rec;
+              else {
+                if (fRaw === null || fRaw === undefined) { pcSettled = true; break; }
+                let fRec = null; try { fRec = JSON.parse(fRaw); } catch (e) { fRec = null; }
+                if (!fRec) { out.errors++; pcSettled = true; break; }
+                if (fRec.closingDate !== pcClosing0 || (!!fRec.paused && !pcPaused0)) { pcSettled = true; break; }
+                const mt = Object.assign({}, fRec.touches || {});
+                for (const tk of pcChangedKeys) mt[tk] = pcEngTouches[tk];
+                fRec.touches = mt; pcBase = fRec;
+              }
+              await siteKvPut(env, 'pclient:' + rec.id, JSON.stringify(pcBase));
+              pcLastPut = JSON.stringify(pcBase);
+              await wsafRmwPause(400);
+              const vRaw = await siteKvGet(env, 'pclient:' + rec.id).catch(function () { return null; });
+              if (vRaw === pcLastPut) pcSettled = true;
+              else {
+                let vRec = null; try { vRec = vRaw ? JSON.parse(vRaw) : null; } catch (e) { vRec = null; }
+                if (vRec && vRec.closingDate === pcClosing0) { const vt = vRec.touches || {}; pcSettled = pcChangedKeys.every(function (tk) { return JSON.stringify(vt[tk]) === JSON.stringify(pcEngTouches[tk]); }); }
+              }
+            }
+            if (!pcSettled) out.errors++;
+          } finally { await wsafGuardRelease(env, 'pclient:' + rec.id, pcLockTok); }
+        }
+      }
     } catch (e) { out.errors++; }
   }
   return out;
@@ -33060,7 +33363,21 @@ async function handleRequest(request, env, ctx) {
           // runs them through the shared money parser.
           budget: (c.budget && typeof c.budget === 'object') ? { min: (typeof c.budget.min === 'number' || typeof c.budget.min === 'string') ? c.budget.min : undefined, max: (typeof c.budget.max === 'number' || typeof c.budget.max === 'string') ? c.budget.max : undefined } : undefined
         };
-        const searches = await userSearches(env, email);
+        /* Pack R10-S10 (C4): per-email guard (the SAME 'usearch:'+
+           email lock the delete / toggle routes and the admin
+           alert-sent route take) around the whole read -> mutate ->
+           put below, released in the finally at this branch's end;
+           the put itself goes through usearchRmwPut's verify-retry.
+           Contention is an honest retryable 409 in_flight. */
+        const usLock = await wsafGuardAcquire(env, 'usearch:' + email, 15);
+        if (!usLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        const usTri0 = await usearchReadTri(env, email);
+        if (usTri0.st === 'error') { await usearchFaultNote(env, 'search_create', email, 'error'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const usPar0 = usearchParseTri(usTri0.raw);
+        if (usPar0.st === 'corrupt') { await usearchFaultNote(env, 'search_create', email, 'corrupt'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const searchesRaw0 = usTri0.raw;
+        const searches = usPar0.arr;
         // Field whitelist (Pack A, F-06 H1): the stored record is
         // built ONLY from the fields below — the id is server-minted
         // and no other submitted field (alertsQueued, notified, …)
@@ -33073,7 +33390,9 @@ async function handleRequest(request, env, ctx) {
         const matches = matchSearch(criteria);
         rec.notified = matches;
         searches.unshift(rec);
-        await env.LEADS.put('usearch:' + email, JSON.stringify(searches.slice(0, 20)));
+        const uxOk = await usearchRmwPut(env, email, searches.slice(0, 20), searchesRaw0, function (fresh) { if (fresh.some(function (s) { return s && s.id === rec.id; })) return { ok: true }; if (fresh.length >= 20) return { limit: true }; const na = fresh.slice(); na.unshift(rec); return { arr: na.slice(0, 20) }; }, function (arr) { return arr.some(function (s) { return s && s.id === rec.id; }); });
+        if (uxOk === 'limit') return json({ ok: false, error: 'limit' }, 400, origin);
+        if (uxOk !== true) return json({ ok: false, error: 'in_flight' }, 409, origin);
         // Seed the automation-owned watermark with the same matches,
         // so runSearchAlerts and the portal read one source of truth.
         await setUwm(env, email, rec.id, { notified: matches.slice(0, 1000), updatedAt: new Date().toISOString(), alertsQueued: 0, lastAlertAt: null });
@@ -33101,6 +33420,7 @@ async function handleRequest(request, env, ctx) {
         // pushActivity above is self-guarded (its own try/catch), so a
         // saved search can never 500 on the activity write.
         return json({ ok: true, search: { id: rec.id, name: rec.name, criteria: rec.criteria, notify: rec.notify, created_at: rec.created_at, notified: rec.notified }, matches: matches }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'usearch:' + email, usLock); }
       }
       const usm = path.match(/^\/api\/user\/searches\/([A-Za-z0-9_-]+)$/);
       if (usm && request.method === 'DELETE') {
@@ -33110,9 +33430,22 @@ async function handleRequest(request, env, ctx) {
         const email = sess.email;
         // null entries are guarded (Pack A, F-05 L4): one corrupt
         // element must not brick every later PATCH/DELETE.
-        const searches = (await userSearches(env, email)).filter(function (s) { return s && s.id !== usm[1]; });
-        await env.LEADS.put('usearch:' + email, JSON.stringify(searches));
+        /* Pack R10-S10 (C4): per-email guard + usearchRmwPut
+           verify-retry, the SAME discipline as the create route
+           above (see there). Contention: 409 in_flight. */
+        const usLock = await wsafGuardAcquire(env, 'usearch:' + email, 15);
+        if (!usLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        const delTri0 = await usearchReadTri(env, email);
+        if (delTri0.st === 'error') { await usearchFaultNote(env, 'search_delete', email, 'error'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const delPar0 = usearchParseTri(delTri0.raw);
+        if (delPar0.st === 'corrupt') { await usearchFaultNote(env, 'search_delete', email, 'corrupt'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const delRaw0 = delTri0.raw;
+        const searches = delPar0.arr.filter(function (s) { return s && s.id !== usm[1]; });
+        const uxOk = await usearchRmwPut(env, email, searches, delRaw0, function (fresh) { return { arr: fresh.filter(function (s) { return s && s.id !== usm[1]; }) }; }, function (arr) { return !arr.some(function (s) { return s && s.id === usm[1]; }); });
+        if (uxOk !== true) return json({ ok: false, error: 'in_flight' }, 409, origin);
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'usearch:' + email, usLock); }
       }
       if (usm && request.method === 'PATCH') {
         // alerts on/off for an existing saved search (creation already takes
@@ -33124,12 +33457,35 @@ async function handleRequest(request, env, ctx) {
         const email = sess.email;
         let d = null;
         try { d = await request.json(); } catch (e) {}
-        const searches = await userSearches(env, email);
+        /* Pack R10-S10 (C4): per-email guard + usearchRmwPut
+           verify-retry at the put below, the SAME discipline as the
+           create / delete routes (see there). The watermark reseed
+           in the ON branch stays inside the guard; R10-S10R2
+           writes it BEFORE the put, checked (see the M1 note below).
+           Contention: 409 in_flight. */
+        const usLock = await wsafGuardAcquire(env, 'usearch:' + email, 15);
+        if (!usLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        const patTri0 = await usearchReadTri(env, email);
+        if (patTri0.st === 'error') { await usearchFaultNote(env, 'search_toggle', email, 'error'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const patPar0 = usearchParseTri(patTri0.raw);
+        if (patPar0.st === 'corrupt') { await usearchFaultNote(env, 'search_toggle', email, 'corrupt'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const patRaw0 = patTri0.raw;
+        const searches = patPar0.arr;
         const rec = searches.filter(function (s) { return s && s.id === usm[1]; })[0];
         if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
         // Pack A (F-05 L2): a missing or non-boolean notify used to be
         // a silent ok:true no-op — it is a 400 now.
         if (!d || typeof d.notify !== 'boolean') return json({ ok: false, error: 'validation', field: 'notify' }, 400, origin);
+        /* Pack R10-S10R (verdict L2) prepared the ON-branch
+           watermark reseed here and wrote it only after the array
+           put verified; Pack R10-S10R2 (verdict M1) moves the WRITE
+           back before the put — see the M1 note at the write below
+           for why the round-1 order was the unsafe one. The
+           preparation is reads only (catalog proof, watermark read,
+           match computation), so the 503 refusals in this branch
+           still leave notify untouched. */
+        let tglWm = null;
         if (d.notify === true && rec.notify !== true) {
           // Turning alerts ON reseeds the watermark to the CURRENT
           // match set (F-05 M1): listings added while alerts were off
@@ -33151,13 +33507,40 @@ async function handleRequest(request, env, ctx) {
           const tms = matchSearch(rec.criteria || {});
           wm.notified = tms.slice(-Math.max(1000, tms.length + 200));
           wm.updatedAt = new Date().toISOString();
-          await setUwm(env, email, rec.id, wm);
+          tglWm = wm;
         }
+        /* Pack R10-S10R2 (verdict M1): the prepared reseed is
+           WRITTEN now, before the array put, and the write is
+           CHECKED (setUwm reports its put's outcome). Round 1 wrote
+           it only after usearchRmwPut returned true — but a false
+           return means the verify budget ran out, which does NOT
+           prove the put failed: when the put had in fact landed,
+           notify was ON with the STALE watermark, and the reseed
+           branch (keyed on rec.notify !== true) could never run
+           again, so the next alert run would burst every listing
+           added while alerts were off. Writing first is safe in
+           every outcome: if the array put then fails or never
+           lands, notify stays OFF and a fresh watermark is inert
+           (the alert engine reads watermarks only for notify:true
+           searches, and a later toggle-on re-prepares it because
+           rec.notify is still false); if the put landed unverified,
+           the watermark is already correct. If the reseed write
+           itself errors, the toggle is refused here (503) with
+           notify untouched — the only write so far is the guard —
+           so the refusal is clean and the visitor can retry. This
+           supersedes the round-1 L2-c expectation (an unverified
+           toggle leaves the watermark unreseeded): the harmful
+           direction is notify-on with a stale watermark, not a
+           fresh watermark with notify still off. */
+        if (tglWm) { const tglWmOk = await setUwm(env, email, rec.id, tglWm); if (!tglWmOk) return json({ ok: false, error: 'unavailable' }, 503, origin); }
         rec.notify = d.notify;
-        await env.LEADS.put('usearch:' + email, JSON.stringify(searches));
+        const uxOk = await usearchRmwPut(env, email, searches, patRaw0, function (fresh) { const fr = fresh.filter(function (s) { return s && s.id === usm[1]; })[0]; if (!fr) return { gone: true }; fr.notify = d.notify; return { arr: fresh }; }, function (arr) { const vr = arr.filter(function (s) { return s && s.id === usm[1]; })[0]; return !!vr && vr.notify === d.notify; });
+        if (uxOk === 'gone') return json({ ok: false, error: 'not_found' }, 404, origin);
+        if (uxOk !== true) return json({ ok: false, error: 'in_flight' }, 409, origin);
         // Projection only (F-05 L1): the internal watermark and queue
         // counters are not the visitor's business.
         return json({ ok: true, search: { id: rec.id, name: rec.name, criteria: rec.criteria, notify: rec.notify } }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'usearch:' + email, usLock); }
       }
 
       // ---- visitor account v2: profile (all fields optional), recent, my viewings ----
@@ -36760,6 +37143,22 @@ async function handleRequest(request, env, ctx) {
         if (!STAGES.includes(stage)) return json({ ok: false, error: 'validation' }, 400, origin);
         if (await isBanned(env, s.email)) return json({ ok: false, error: 'banned' }, 403, origin);
         const ne = normEmail(s.email);
+        /* Pack R10-S10 (C5): per-email single-flight guard around
+           the whole dup-check -> create sequence below (the
+           check-then-act race: two concurrent creates for the same
+           normalized email both read an empty leadix set and both
+           created). The acquire is POLLED briefly instead of the
+           usual single shot: the loser of a genuine race should
+           settle with the route's own verdict — it re-runs the dup
+           check under the guard once the winner releases and
+           answers 409 already_exists — while a guard that never
+           frees (a wedged twin) still ends in the honest retryable
+           409 in_flight. Released in the finally at this branch's
+           end, so every dup / user / banned return path frees it. */
+        let lcLock = null;
+        for (let lcTry = 0; lcTry < 6 && !lcLock; lcTry++) { lcLock = await wsafGuardAcquire(env, 'leadcreate:' + ne, 15); if (!lcLock && lcTry < 5) await wsafRmwPause(700); }
+        if (!lcLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         /* Pack W2 (RD-11): the dup check is an email-INDEX lookup
            ('leadix:email:<normEmail>' -> id, maintained by the
            idxAdd/idxRemove hooks + this route + DELETE), NOT the old
@@ -36821,6 +37220,7 @@ async function handleRequest(request, env, ctx) {
         await perfBump(env, ctx, 'source', 'manual');
         await academyAudit(env, 'lead.create', id, ip, { source: 'manual', email: s.email, stage: stage });
         return json({ ok: true, lead: lead }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'leadcreate:' + ne, lcLock); }
       }
 
       const m = path.match(/^\/api\/leads\/([A-Za-z0-9-]+)$/);
@@ -38460,8 +38860,20 @@ async function handleRequest(request, env, ctx) {
       }
       const pcm = path.match(/^\/api\/admin\/past-clients\/([A-Za-z0-9_-]{1,80})$/);
       if (pcm && request.method === 'PATCH') {
-        const rec = await siteKvGet(env, 'pclient:' + pcm[1], { type: 'json' });
+        /* Pack R10-S10 (C2, owner side): per-record guard — the SAME
+           'pclient:'+id lock the touch engine's final stamp section
+           takes — around the whole read -> mutate -> put below (the
+           lead-PATCH discipline, R3-W1), with the write-verify-retry
+           at the put below (R3-W1b). Contention is an honest
+           retryable 409 in_flight, never a silent success. */
+        const pcLock = await wsafGuardAcquire(env, 'pclient:' + pcm[1], 15);
+        if (!pcLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        const pcRaw0 = await siteKvGet(env, 'pclient:' + pcm[1]);
+        let rec = null;
+        try { rec = pcRaw0 ? JSON.parse(pcRaw0) : null; } catch (e) { rec = null; }
         if (!rec) return json({ ok: false, error: 'not_found' }, 404, origin);
+        const pcClosingOrig = rec.closingDate;
         let d = null;
         try { d = await request.json(); } catch (e) {}
         d = d || {};
@@ -38501,8 +38913,74 @@ async function handleRequest(request, env, ctx) {
           rec.property = cur;
         }
         rec.updated_at = new Date().toISOString();
-        await siteKvPut(env, 'pclient:' + rec.id, JSON.stringify(rec));
-        return json({ ok: true, client: rec }, 200, origin);
+        /* Pack R10-S10 (C2, owner side): bounded write-verify-retry
+           under the guard above. The owner-intended fields are
+           captured ONCE from the validated body; every attempt
+           re-reads immediately before its put and, when a
+           touch-engine write landed in the window, rebases —
+           overlaying ONLY the owner fields onto the fresh record
+           (its touch stamps survive; when THIS patch changed
+           closingDate, the cycle reset it performed is re-applied
+           instead: anniv / equity / lastType cleared,
+           lastPreparedAt kept). A put verifies only when the stored
+           bytes are exactly the bytes this attempt wrote; anything
+           else is a twin write to rebase onto, never a silent
+           success. Exhaustion is an honest 409 in_flight. */
+        /* Pack R10-S10R (verdict L1): the overlay carries ONLY the
+           fields this PATCH actually changed — computed by diffing
+           the mutated record against the pre-mutation snapshot —
+           never the whole snapshot. A field the owner did not send
+           (or sent unchanged) keeps the FRESH record's value on a
+           rebase, so a twin write to it is not reverted; property
+           is diffed per sub-field for the same reason. */
+        const pcSnap0 = JSON.parse(pcRaw0);
+        const pcWant = {};
+        for (const pf of ['paused', 'notes', 'name', 'phone', 'lang', 'closingPrice', 'closingDate']) {
+          if (JSON.stringify(rec[pf] === undefined ? null : rec[pf]) !== JSON.stringify(pcSnap0[pf] === undefined ? null : pcSnap0[pf])) pcWant[pf] = rec[pf];
+        }
+        const pcPropWant = {};
+        { const sp = pcSnap0.property || {}, rp = rec.property || {};
+          for (const pk of Object.keys(rp)) { if (JSON.stringify(rp[pk]) !== JSON.stringify(sp[pk])) pcPropWant[pk] = rp[pk]; } }
+        const pcCdChanged = rec.closingDate !== pcClosingOrig;
+        const pcOverlay = function (base) {
+          for (const pf of Object.keys(pcWant)) base[pf] = pcWant[pf];
+          if (Object.keys(pcPropWant).length) { const bp = Object.assign({}, base.property || {}); for (const pk of Object.keys(pcPropWant)) bp[pk] = JSON.parse(JSON.stringify(pcPropWant[pk])); base.property = bp; }
+          if (pcCdChanged) base.touches = { lastPreparedAt: (base.touches || {}).lastPreparedAt || null, lastType: null, anniv: null, equity: null };
+          base.updated_at = new Date().toISOString();
+          return base;
+        };
+        let pcFinal = null;
+        for (let pcPAttempt = 0; pcPAttempt < 3 && !pcFinal; pcPAttempt++) {
+          let pcBase = rec;
+          if (pcPAttempt > 0) {
+            await wsafRmwPause(wsafRmwJitter());
+            /* Pack R10-S10R (verdict M2): the retry re-read is
+               tri-state — a genuinely absent record is the honest
+               404; a read ERROR or a CORRUPT value is 409 in_flight,
+               never a fabricated not_found after a put that may
+               have landed. (Attempt 0's re-read below keeps its
+               proceed-with-rec shape: its byte-exact verify and
+               this retry loop are the backstop.) */
+            let fRaw2 = null, fErr2 = false;
+            try { fRaw2 = await siteKvGet(env, 'pclient:' + rec.id); } catch (e) { fErr2 = true; }
+            if (fErr2) return json({ ok: false, error: 'in_flight' }, 409, origin);
+            if (fRaw2 === null || fRaw2 === undefined) return json({ ok: false, error: 'not_found' }, 404, origin);
+            let fRec2 = null; try { fRec2 = JSON.parse(fRaw2); } catch (e) { fRec2 = null; }
+            if (!fRec2) return json({ ok: false, error: 'in_flight' }, 409, origin);
+            pcBase = pcOverlay(fRec2);
+          } else {
+            const fRaw2 = await siteKvGet(env, 'pclient:' + rec.id).catch(function () { return null; });
+            if (fRaw2 && fRaw2 !== pcRaw0) { let fRec2 = null; try { fRec2 = JSON.parse(fRaw2); } catch (e) { fRec2 = null; } if (fRec2) pcBase = pcOverlay(fRec2); }
+          }
+          const pcPutStr = JSON.stringify(pcBase);
+          await siteKvPut(env, 'pclient:' + rec.id, pcPutStr);
+          await wsafRmwPause(400);
+          const vRaw2 = await siteKvGet(env, 'pclient:' + rec.id).catch(function () { return null; });
+          if (vRaw2 === pcPutStr) pcFinal = pcBase;
+        }
+        if (!pcFinal) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        return json({ ok: true, client: pcFinal }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'pclient:' + pcm[1], pcLock); }
       }
 
 
@@ -41689,6 +42167,20 @@ async function handleRequest(request, env, ctx) {
         // Pack K one; PK makes sending baseUpdatedAt mandatory and
         // reads the stored config exactly once for all three guards
         // below.)
+        /* Pack R10-S10 (C6): per-key single-flight guard around the
+           whole read -> rev-check -> put below — the SAME discipline
+           the settings POST ('settings') and config POST
+           ('config:'+key) siblings already hold; this route had the
+           mandatory rev check but no lock, so two saves based on the
+           same rev could both pass the check inside the KV
+           propagation window and settle 200/200 with the second
+           silently overwriting the first. Acquired BEFORE the stored
+           config read and released in the finally at this branch's
+           end; rev semantics are unchanged and contention is the
+           house 409 in_flight. */
+        const rlLock = await wsafGuardAcquire(env, 'rules', 15);
+        if (!rlLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
         let cur = null;
         // Pack PK2 (PK-verify S2): a read ERROR is not a missing
         // config. The old empty catch left cur=null on any KV
@@ -41752,6 +42244,7 @@ async function handleRequest(request, env, ctx) {
           await env.LEADS.put('rulecfglog', JSON.stringify(cfgLog.slice(-50)));
         } catch (e) { console.error('rules PUT: rulecfglog append failed: ' + (e && e.message || e)); }
         return json({ ok: true, rules: clean, rejected: rejected, regenerated: regenerated, updatedAt: updatedAt }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'rules', rlLock); }
       }
       if (path === '/api/admin/rules/log' && request.method === 'GET') {
         // Pack PK (supp2 S10/S11): this handler used to fail OPEN —
@@ -43728,13 +44221,33 @@ async function handleRequest(request, env, ctx) {
         d = d || {};
         const email = String(d.email || '').trim().toLowerCase();
         if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'validation' }, 400, origin);
-        const searches = await userSearches(env, email);
+        /* Pack R10-S10 (C4): per-email guard + verify-retry on this
+           legacy-field write — the SAME 'usearch:'+email lock and
+           usearchRmwPut discipline as the visitor's own routes.
+           The transform is a UNION of the mailed listings into the
+           target search's notified set, re-applied onto the fresh
+           array on every retry, so a visitor create / delete /
+           toggle that lands mid-flight is never overwritten by this
+           route's stale snapshot (and vice versa). Contention:
+           409 in_flight. */
+        const usLock = await wsafGuardAcquire(env, 'usearch:' + email, 15);
+        if (!usLock) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        const asTri0 = await usearchReadTri(env, email);
+        if (asTri0.st === 'error') { await usearchFaultNote(env, 'alert_sent', email, 'error'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const asPar0 = usearchParseTri(asTri0.raw);
+        if (asPar0.st === 'corrupt') { await usearchFaultNote(env, 'alert_sent', email, 'corrupt'); return json({ ok: false, error: 'storage_unavailable' }, 503, origin); }
+        const asRaw0 = asTri0.raw;
+        const searches = asPar0.arr;
         const s = searches.filter(function (x) { return x.id === d.searchId; })[0];
         if (!s) return json({ ok: false, error: 'not_found' }, 404, origin);
         const add = (Array.isArray(d.listings) ? d.listings : []).filter(function (x) { return typeof x === 'string' && x.length <= 32; }).slice(0, 100);
         s.notified = Array.from(new Set((s.notified || []).concat(add))).slice(-500);
-        await env.LEADS.put('usearch:' + email, JSON.stringify(searches));
+        const uxOk = await usearchRmwPut(env, email, searches, asRaw0, function (fresh) { const fs = fresh.filter(function (x) { return x && x.id === d.searchId; })[0]; if (!fs) return { gone: true }; fs.notified = Array.from(new Set((fs.notified || []).concat(add))).slice(-500); return { arr: fresh }; }, function (arr) { const vs = arr.filter(function (x) { return x && x.id === d.searchId; })[0]; return !!vs && add.every(function (x) { return (vs.notified || []).indexOf(x) !== -1; }); });
+        if (uxOk === 'gone') return json({ ok: false, error: 'not_found' }, 404, origin);
+        if (uxOk !== true) return json({ ok: false, error: 'in_flight' }, 409, origin);
         return json({ ok: true }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'usearch:' + email, usLock); }
       }
 
       // ---- market pulse dataset write (the monthly newsletter job appends
