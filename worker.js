@@ -4521,13 +4521,47 @@ async function ebSpendAdd(env, kind, units) {
   try {
     const k = String(kind || 'modelCalls').slice(0, 40) || 'modelCalls';
     const n = (typeof units === 'number' && isFinite(units) && units > 0) ? units : 0;
-    let rec = null;
-    try { rec = await env.LEADS.get('eb:spend', { type: 'json' }); } catch (e) {}
-    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) rec = { modelCalls: 0 };
-    rec[k] = (typeof rec[k] === 'number' ? rec[k] : 0) + n;
-    rec.updatedAt = new Date().toISOString();
-    await env.LEADS.put('eb:spend', JSON.stringify(rec));
-    return rec;
+    /* R10-S11 (C11): write-verify-retry. Reader census first:
+       the stored eb:spend doc has exactly ONE direct reader,
+       ebQuotaUpdate, which reads the doc itself to build the
+       burn-forecast snapshot — no reader merges an isolate
+       buffer, so the brain-usage buffer+merge pattern
+       (ebBrainUseFlushKey) would leave the forecast reading
+       stale totals until some flush happened to land.
+       Verify-retry keeps the stored doc itself fresh instead.
+       Each call appends a unique token to a per-kind RING of
+       the last 8 tokens (rec['s11ring_' + k]), written in the
+       same put as the increment; after the put, a verify read
+       must show OUR token in that kind's ring — if a concurrent
+       brain call overwrote us, the increment is re-applied onto
+       the fresh doc (which carries the other call's kind
+       untouched). Fix round (Claude F3): the ring replaces the
+       round-1 single marker slot + value guard — with three
+       writers the guard mistook a later writer's advance for
+       our own landing and silently dropped the increment; ring
+       presence is exact proof either way, for any kind, so
+       there is no value guard anymore. Bounded at 3 attempts;
+       the ring fields are additive (readers read only the
+       counters). Sequential behaviour identical. */
+    const tok = 's11_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e9).toString(36);
+    let lastRec = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      let rec = null;
+      try { rec = await env.LEADS.get('eb:spend', { type: 'json' }); } catch (e) {}
+      if (attempt > 0 && rec && Array.isArray(rec['s11ring_' + k]) && rec['s11ring_' + k].indexOf(tok) !== -1) return rec; /* an earlier put landed; its verify read lagged */
+      if (!rec || typeof rec !== 'object' || Array.isArray(rec)) rec = { modelCalls: 0 };
+      rec[k] = (typeof rec[k] === 'number' ? rec[k] : 0) + n;
+      rec.updatedAt = new Date().toISOString();
+      rec['s11ring_' + k] = (Array.isArray(rec['s11ring_' + k]) ? rec['s11ring_' + k] : []).concat([tok]).slice(-8);
+      lastRec = rec;
+      await env.LEADS.put('eb:spend', JSON.stringify(rec));
+      if (attempt === 2) return rec;
+      await wsafRmwPause(400);
+      let vrec = null;
+      try { vrec = await env.LEADS.get('eb:spend', { type: 'json' }); } catch (e) {}
+      if (vrec && Array.isArray(vrec['s11ring_' + k]) && vrec['s11ring_' + k].indexOf(tok) !== -1) return rec;
+    }
+    return lastRec;
   } catch (e) { return null; }
 }
 /* Burn forecast from the watchdog's own last two snapshots. With no
@@ -6920,7 +6954,7 @@ async function eb4CfgGet(env) {
   let rec = null;
   try { rec = await env.LEADS.get('eb:cfg', { type: 'json' }); } catch (e) {}
   if (!rec || typeof rec !== 'object' || Array.isArray(rec)) rec = {};
-  return { examMode: rec.examMode === true, silence: rec.silence === true, intelligence: rec.intelligence === true, updatedAt: rec.updatedAt || null }; /* Pack EB-7: intelligence flag (dormant modules) rides EB-4's eb:cfg shape additively */
+  return { examMode: rec.examMode === true, silence: rec.silence === true, intelligence: rec.intelligence === true, updatedAt: rec.updatedAt || null, flagsAt: (rec.flagsAt && typeof rec.flagsAt === 'object' && !Array.isArray(rec.flagsAt)) ? rec.flagsAt : {} }; /* Pack EB-7: intelligence flag (dormant modules) rides EB-4's eb:cfg shape additively. R10-S11 fix round: flagsAt (the eb:cfg POST's per-flag provenance nonces) rides the projection too — without it the retry's yield test could never see a stamp. */
 }
 /* The shared silence helper: true only when the owner has flipped
    full-silence on. Fail-open (a read failure = NOT silenced, so a
@@ -9220,6 +9254,7 @@ async function eb7UserCascadeDelete(env, target, ip) {
   await env.LEADS.delete('usearch:' + target);
   await env.LEADS.delete('urecent:' + target);
   await env.LEADS.delete('uvw:' + target); // the cycle-27 viewing index must not resurrect for a future re-registration
+  await env.LEADS.put('udel:' + target, new Date().toISOString()); // R10-S11 fix-pass (QC F1): deletion tombstone — idxReconcile never rebuilds viewings created at/before this instant, so a future re-registration does not resurrect pre-deletion viewings
   await siteKvDelete(env, 'uact:' + targetN);
   for (const tt2 of await allTasks(env)) {
     if (tt2 && tt2.email === targetN) await siteKvDelete(env, 'task:' + tt2.id);
@@ -11132,32 +11167,65 @@ async function eb8FixStats(env) {
    starts a new class at zero. */
 async function eb8FixStatsRecord(env, type, params, outcome) {
   if (eb8Counted(env)) return;
-  const s = await eb8FixStats(env);
-  if (!s[type] || typeof s[type] !== 'object' || Array.isArray(s[type])) s[type] = { approvedVerified: 0, autoRuns: 0, failures: 0 };
-  const t = s[type];
-  if (typeof t.approvedVerified !== 'number') t.approvedVerified = 0;
-  if (typeof t.autoRuns !== 'number') t.autoRuns = 0;
-  if (typeof t.failures !== 'number') t.failures = 0;
-  const hadClasses = !!(t.classes && typeof t.classes === 'object' && !Array.isArray(t.classes));
-  if (!hadClasses) t.classes = {};
-  const cls = eb8FixParamClass(type, params);
-  if (!t.classes[cls] || typeof t.classes[cls] !== 'object' || Array.isArray(t.classes[cls])) t.classes[cls] = hadClasses ? { approvedVerified: 0, autoRuns: 0, failures: 0 } : { approvedVerified: t.approvedVerified, autoRuns: t.autoRuns, failures: t.failures };
-  const c = t.classes[cls];
-  if (typeof c.approvedVerified !== 'number') c.approvedVerified = 0;
-  if (typeof c.autoRuns !== 'number') c.autoRuns = 0;
-  if (typeof c.failures !== 'number') c.failures = 0;
-  if (outcome.executed && outcome.verified) {
-    const field = outcome.via === 'auto' ? 'autoRuns' : 'approvedVerified';
-    t[field] = (t[field] || 0) + 1;
-    c[field] = (c[field] || 0) + 1;
-  } else {
-    t.failures = (t.failures || 0) + 1;
-    c.failures = (c.failures || 0) + 1;
-    t.lastFailureAt = new Date().toISOString();
-    t.lastFailReason = String(outcome.reason || 'unverified').slice(0, 80);
+  /* R10-S11 (C9): write-verify-retry — these counters feed the
+     auto-graduation thresholds (eb8AutoEligible), so a lost
+     increment matters. The base mutation below runs unchanged
+     as applyOutcome on a snapshot; after the put, a verify read
+     must show this call's token in the type record's RING of
+     recent tokens (s11ring, last 8, written in the same put as
+     the increment) — if a concurrent record call overwrote
+     ours, the whole increment is re-applied onto the fresh doc
+     (the other call's types and classes ride along). Fix round
+     (Claude F1): the ring replaces the round-1 single s11tok
+     slot + value guard — when two writers bumped DIFFERENT
+     fields of the same type record, the overwritten writer's
+     verify found neither its token (single slot, replaced) nor
+     an advanced value for ITS field, so it re-applied and
+     double-counted, inflating approvedVerified toward the
+     graduation threshold. Ring presence is exact proof the
+     increment landed, whatever field it touched, and absence
+     is exact proof it did not. Bounded at 3 attempts; s11ring
+     is an additive field on the type record. Sequential
+     behaviour identical. */
+  const tok = 's11_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e9).toString(36);
+  const applyOutcome = function (s) {
+    if (!s[type] || typeof s[type] !== 'object' || Array.isArray(s[type])) s[type] = { approvedVerified: 0, autoRuns: 0, failures: 0 };
+    const t = s[type];
+    if (typeof t.approvedVerified !== 'number') t.approvedVerified = 0;
+    if (typeof t.autoRuns !== 'number') t.autoRuns = 0;
+    if (typeof t.failures !== 'number') t.failures = 0;
+    const hadClasses = !!(t.classes && typeof t.classes === 'object' && !Array.isArray(t.classes));
+    if (!hadClasses) t.classes = {};
+    const cls = eb8FixParamClass(type, params);
+    if (!t.classes[cls] || typeof t.classes[cls] !== 'object' || Array.isArray(t.classes[cls])) t.classes[cls] = hadClasses ? { approvedVerified: 0, autoRuns: 0, failures: 0 } : { approvedVerified: t.approvedVerified, autoRuns: t.autoRuns, failures: t.failures };
+    const c = t.classes[cls];
+    if (typeof c.approvedVerified !== 'number') c.approvedVerified = 0;
+    if (typeof c.autoRuns !== 'number') c.autoRuns = 0;
+    if (typeof c.failures !== 'number') c.failures = 0;
+    if (outcome.executed && outcome.verified) {
+      const field = outcome.via === 'auto' ? 'autoRuns' : 'approvedVerified';
+      t[field] = (t[field] || 0) + 1;
+      c[field] = (c[field] || 0) + 1;
+    } else {
+      t.failures = (t.failures || 0) + 1;
+      c.failures = (c.failures || 0) + 1;
+      t.lastFailureAt = new Date().toISOString();
+      t.lastFailReason = String(outcome.reason || 'unverified').slice(0, 80);
+    }
+    t.s11ring = (Array.isArray(t.s11ring) ? t.s11ring : []).concat([tok]).slice(-8);
+    t.lastAt = new Date().toISOString();
+    return (outcome.executed && outcome.verified) ? ((outcome.via === 'auto') ? 'autoRuns' : 'approvedVerified') : 'failures';
+  };
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const s = await eb8FixStats(env);
+    if (attempt > 0 && s[type] && Array.isArray(s[type].s11ring) && s[type].s11ring.indexOf(tok) !== -1) return; /* an earlier put landed; its verify read lagged */
+    applyOutcome(s);
+    try { await env.LEADS.put('eb8:fixstats', JSON.stringify(s)); } catch (e) { return; }
+    if (attempt === 2) return;
+    await wsafRmwPause(400);
+    const vs = await eb8FixStats(env);
+    if (vs[type] && Array.isArray(vs[type].s11ring) && vs[type].s11ring.indexOf(tok) !== -1) return;
   }
-  t.lastAt = new Date().toISOString();
-  try { await env.LEADS.put('eb8:fixstats', JSON.stringify(s)); } catch (e) {}
 }
 /* EB8-P2-GOLDEN (01-M8): auto-eligibility is judged on the fix's OWN
    parameter class — the right population — never on type-level totals
@@ -12821,7 +12889,28 @@ async function eb8GoldenApply(env, golden) {
       const pr = eb8GoldenTightenedAuto(curState[k], target[k]);
       if (pr.heldKey) heldLoosening.push({ key: k, toggles: [], heldKey: true });
       else if (pr.held.length) heldLoosening.push({ key: k, toggles: pr.held, heldKey: false });
-      if (pr.value !== null && pr.value !== undefined && curState[k] !== pr.value) { await env.LEADS.put(k, pr.value, putOpts(k)); restored.push(k); }
+      if (pr.value !== null && pr.value !== undefined && curState[k] !== pr.value) {
+        /* R10-S11 fix round (Claude F2): stamp togglesAt for every
+           toggle this restore flips, so an in-flight toggle POST's
+           verify-retry reads the tighten as a deliberate set of
+           that toggle and never re-applies over it. When no toggle
+           flips, the value is written byte-identical to before. */
+        let outVal = pr.value;
+        try {
+          const nvRec = JSON.parse(pr.value);
+          const cvRec = curState[k] ? JSON.parse(curState[k]) : null;
+          const cvT = (cvRec && cvRec.toggles && typeof cvRec.toggles === 'object') ? cvRec.toggles : {};
+          const nvT = (nvRec && nvRec.toggles && typeof nvRec.toggles === 'object') ? nvRec.toggles : {};
+          const flipped = Object.keys(Object.assign({}, cvT, nvT)).filter(function (tk) { return (nvT[tk] === true) !== (cvT[tk] === true); });
+          if (flipped.length) {
+            if (!nvRec.togglesAt || typeof nvRec.togglesAt !== 'object' || Array.isArray(nvRec.togglesAt)) nvRec.togglesAt = {};
+            const flipStamp = 's11g_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e9).toString(36);
+            for (const tk of flipped) nvRec.togglesAt[tk] = flipStamp;
+            outVal = JSON.stringify(nvRec);
+          }
+        } catch (e) {}
+        await env.LEADS.put(k, outVal, putOpts(k)); restored.push(k);
+      }
       continue;
     }
     if (curState[k] !== target[k]) { await env.LEADS.put(k, target[k], putOpts(k)); restored.push(k); }
@@ -14194,9 +14283,27 @@ async function pushActivity(env, email, kind, label) {
   try {
     if (!email) return;
     const key = 'uact:' + normEmail(email);
-    const arr = (await siteKvGet(env, key, { type: 'json' })) || [];
-    arr.unshift({ ts: new Date().toISOString(), kind: String(kind || '').slice(0, 32), label: String(label || '').slice(0, 160) });
-    await siteKvPut(env, key, JSON.stringify(arr.slice(0, 60)));
+    /* R10-S11 (C10): write-verify-retry — uact: is an append-only
+       audit timeline; a concurrent append used to silently drop
+       one entry. The entry carries its own ts, so the verify
+       read can prove OUR entry landed; if a concurrent append
+       overwrote it, the entry is re-prepended onto the fresh
+       array. The loop-top presence check keeps a lagged verify
+       from duplicating the entry. Bounded at 3 attempts; cap 60
+       and the fail-soft contract are unchanged. Sequential
+       behaviour identical. */
+    const entry = { ts: new Date().toISOString(), kind: String(kind || '').slice(0, 32), label: String(label || '').slice(0, 160) };
+    const hasEntry = function (a) { return Array.isArray(a) && a.some(function (x) { return x && x.ts === entry.ts && x.kind === entry.kind && x.label === entry.label; }); };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const arr = (await siteKvGet(env, key, { type: 'json' })) || [];
+      if (hasEntry(arr)) return; /* already landed (a previous verify read lagged) */
+      arr.unshift(entry);
+      await siteKvPut(env, key, JSON.stringify(arr.slice(0, 60)));
+      if (attempt === 2) return;
+      await wsafRmwPause(400);
+      const varr = (await siteKvGet(env, key, { type: 'json' })) || [];
+      if (hasEntry(varr)) return;
+    }
   } catch (e) {}
 }
 async function allTasks(env, faultSink) { // R10-S7 (H5): optional faultSink, threaded through (callers that pass none keep the exact old behaviour)
@@ -16781,6 +16888,110 @@ async function idxReconcile(env) {
           missing.sort(function (a, b) { return String(b.at).localeCompare(String(a.at)); });
           const merged = missing.map(function (m) { return m.id; }).concat(Array.isArray(curV) ? curV : []).slice(0, 1000);
           await env.LEADS.put('vidx', JSON.stringify(merged));
+        }
+      }
+    } catch (e) {}
+    // R10-S11 (C10): uvw:<email> per-user viewing indexes get the
+    // same union-only reconcile vidx got in Pack E — a booking whose
+    // uvw append lost a concurrent RMW stayed invisible in My
+    // Viewings forever, though the viewing: record (the ground
+    // truth) existed. Feasibility: the create route stores the
+    // owner email verbatim on the record (rec.email, lowercased at
+    // intake) and keys uvw: by exactly that string, so the index
+    // rebuilds by grouping records by record.email. UNION-ONLY,
+    // like vidx: missing ids are only ever PREPENDED (newest first
+    // by created_at, cap 50 — the create route's own cap); nothing
+    // is removed, and the My Viewings read re-filters by record
+    // existence + email match, so a stale id is harmless.
+    // Resurrection guard: the admin user-delete cascade deletes
+    // uvw:<email> precisely so it must NOT resurrect for a future
+    // re-registration (cycle-27 note at the cascade), while the
+    // viewing: records themselves are kept as business records —
+    // so an email is rebuilt ONLY while a live user: record exists
+    // for it (the banphone leg above reads user: the same way). An
+    // unregistered booker has no My Viewings access until they
+    // register, at which point the next reconcile rebuilds theirs.
+    // Fix-pass (QC F1): the live-user check alone cannot tell a
+    // re-registration from a never-deleted user, so the cascade
+    // also writes a udel:<email> deletion tombstone and this leg
+    // never rebuilds viewings created at/before it (see below).
+    try {
+      const ukeys = await listAllKeys(env, 'viewing:', 1000);
+      if (ukeys.length) {
+        const byEmail = {};
+        for (const k of ukeys) {
+          const vid = String(k.name || k).slice('viewing:'.length);
+          if (!vid) continue;
+          const v = await env.LEADS.get('viewing:' + vid, { type: 'json' }).catch(function () { return null; });
+          if (!v || !v.email) continue;
+          const em = String(v.email);
+          if (!byEmail[em]) byEmail[em] = [];
+          byEmail[em].push({ id: vid, at: v.created_at || '' });
+        }
+        for (const em of Object.keys(byEmail)) {
+          /* R10-S11 fix-pass (QC F2): per-email fault isolation —
+             one faulted read for one email (e.g. a corrupt uvw:
+             doc whose json get throws) must not abort the leg
+             for every later email that day, or, if persistent,
+             every day after. The whole per-email body is wrapped
+             in its own try/catch, matching the leg's other reads. */
+          try {
+            let urec = null;
+            try { urec = await env.LEADS.get('user:' + em, { type: 'json' }); } catch (e) {}
+            if (!urec && normEmail(em) !== em) { try { urec = await env.LEADS.get('user:' + normEmail(em), { type: 'json' }); } catch (e) {} }
+            if (!urec) continue;
+            /* R10-S11 fix-pass (QC F1): deletion tombstone. The
+               cascade writes udel:<email> (ISO deletion time)
+               alongside the uvw: delete. A live user: record
+               alone cannot distinguish a never-deleted booker
+               from a deleted user who RE-REGISTERED — both show
+               viewing records + a live user record + no uvw:.
+               So viewings created at or before the tombstone
+               are never (re)built into the index; only bookings
+               created after the deletion (the new account's own
+               bookings, appended by the booking path anyway)
+               reconcile. A faulted tombstone read skips the
+               email for today — the safe direction.
+               Fix round (Claude F4 + N-D1): the tombstone is
+               read under BOTH key forms — the cascade's target
+               is the raw lowercased email from the admin route
+               but the NORMALIZED identity key from the privacy
+               engine, while this leg keys by record.email
+               (raw) — and the later of the two wins. The
+               admission test below compares EPOCH milliseconds
+               (Date.parse), not strings: a viewing whose
+               created_at does not parse is treated as
+               pre-tombstone, and an unparseable tombstone
+               admits nothing — both fail toward NOT
+               resurrecting. */
+            let tomb = null;
+            try { tomb = await env.LEADS.get('udel:' + em); } catch (e) { continue; }
+            if (normEmail(em) !== em) {
+              /* the privacy engine's cascade writes the tombstone
+                 under the NORMALIZED key (its target is the
+                 normalized identity key) — mirror the user:
+                 lookup above and take the later of the two. A
+                 faulted read of either form skips the email for
+                 today, the safe direction. */
+              let tombN = null;
+              try { tombN = await env.LEADS.get('udel:' + normEmail(em)); } catch (e) { continue; }
+              if (tombN && (!tomb || Date.parse(tombN) > Date.parse(tomb))) tomb = tombN;
+            }
+            const curU = (await env.LEADS.get('uvw:' + em, { type: 'json' })) || [];
+            const curArr = Array.isArray(curU) ? curU : [];
+            const haveU = new Set(curArr);
+            const tombMs = tomb ? Date.parse(tomb) : null;
+            const missU = byEmail[em].filter(function (m) {
+              if (haveU.has(m.id)) return false;
+              if (!tomb) return true;
+              const atMs = Date.parse(m.at);
+              return !isNaN(atMs) && !isNaN(tombMs) && atMs > tombMs;
+            });
+            if (!missU.length) continue;
+            missU.sort(function (a, b) { return String(b.at).localeCompare(String(a.at)); });
+            const mergedU = missU.map(function (m) { return m.id; }).concat(curArr).slice(0, 50);
+            try { await env.LEADS.put('uvw:' + em, JSON.stringify(mergedU)); } catch (e) {}
+          } catch (e) {}
         }
       }
     } catch (e) {}
@@ -42193,8 +42404,61 @@ async function handleRequest(request, env, ctx) {
         const cur = await eb4CfgGet(env);
         const next = { examMode: d.examMode !== undefined ? d.examMode : cur.examMode, silence: d.silence !== undefined ? d.silence : cur.silence, intelligence: d.intelligence !== undefined ? d.intelligence : cur.intelligence, updatedAt: new Date().toISOString() }; /* Pack EB-7: intelligence preserved/accepted additively */
         if (eb4Counted(env)) return json({ ok: true, skipped: 'counted-env', config: cur }, 200, origin);
-        await env.LEADS.put('eb:cfg', JSON.stringify(next));
-        return json({ ok: true, config: next }, 200, origin);
+        /* R10-S11 (C8): write-verify-retry. Two admin tabs POST
+           disjoint flags merged from the same stale read; the old
+           merge-RMW let the loser's put silently drop the
+           winner's toggle. After the put, verify that every flag
+           THIS request set landed; if a concurrent POST overwrote
+           us, re-apply ONLY this request's flags onto a fresh
+           read (the other tab's flags ride along from that read —
+           the POST body carries explicit flag values, and only
+           flags present in the body are ever re-applied). Bounded
+           at 3 attempts; the response reports the final merged
+           config. Sequential behaviour identical.
+           Fix round (Claude F2, weaker same-flag form): a retry
+           could also undo a DELIBERATE later set of the SAME flag
+           (another tab setting it back inside the verify window).
+           By value alone that is indistinguishable from a
+           disjoint overwrite, so every write now stamps a
+           per-flag provenance nonce (flagsAt, additive — readers
+           read only the three flags; a unique per-request token,
+           not a clock reading, so the test is exact at any write
+           speed). On a retry, a body flag whose stamp is neither
+           the snapshot's nor this call's own can only have been
+           written by a deliberate later set: this request YIELDS
+           that flag (drops it from its re-apply set) instead of
+           overwriting it. A disjoint writer carries the other
+           flags' provenance forward unchanged, so disjoint
+           settlement still works; when every flag has been
+           yielded, the response reports the stored config. */
+        const cfgMine = {};
+        const cfgBaseStamp = {};
+        for (const cf of ['examMode', 'silence', 'intelligence']) {
+          if (d[cf] !== undefined) { cfgMine[cf] = true; cfgBaseStamp[cf] = (cur.flagsAt && typeof cur.flagsAt[cf] === 'string') ? cur.flagsAt[cf] : null; }
+        }
+        const cfgTok = 's11_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e9).toString(36);
+        let cfgNext = next;
+        for (let cfgAttempt = 0; cfgAttempt < 3; cfgAttempt++) {
+          if (cfgAttempt > 0) {
+            const freshCfg = await eb4CfgGet(env);
+            for (const cf of Object.keys(cfgMine)) {
+              const freshStamp = (freshCfg.flagsAt && typeof freshCfg.flagsAt[cf] === 'string') ? freshCfg.flagsAt[cf] : null;
+              if (freshStamp && freshStamp !== cfgTok && freshStamp !== cfgBaseStamp[cf]) delete cfgMine[cf];
+            }
+            if (!Object.keys(cfgMine).length) { cfgNext = freshCfg; break; }
+            cfgNext = { examMode: freshCfg.examMode, silence: freshCfg.silence, intelligence: freshCfg.intelligence, updatedAt: new Date().toISOString(), flagsAt: Object.assign({}, (freshCfg.flagsAt && typeof freshCfg.flagsAt === 'object' && !Array.isArray(freshCfg.flagsAt)) ? freshCfg.flagsAt : {}) };
+            for (const cf of Object.keys(cfgMine)) { cfgNext[cf] = d[cf]; cfgNext.flagsAt[cf] = cfgTok; }
+          } else {
+            cfgNext = Object.assign({}, next, { flagsAt: Object.assign({}, (cur.flagsAt && typeof cur.flagsAt === 'object' && !Array.isArray(cur.flagsAt)) ? cur.flagsAt : {}) });
+            for (const cf of Object.keys(cfgMine)) cfgNext.flagsAt[cf] = cfgTok;
+          }
+          await env.LEADS.put('eb:cfg', JSON.stringify(cfgNext));
+          if (cfgAttempt === 2) break;
+          await wsafRmwPause(400);
+          const vCfg = await eb4CfgGet(env);
+          if ((!cfgMine.examMode || vCfg.examMode === d.examMode) && (!cfgMine.silence || vCfg.silence === d.silence) && (!cfgMine.intelligence || vCfg.intelligence === d.intelligence)) break;
+        }
+        return json({ ok: true, config: cfgNext }, 200, origin);
       }
       if (path === '/api/admin/eb/briefing' && request.method === 'GET') {
         const kind = url.searchParams.get('kind') === 'pm' ? 'pm' : 'am';
@@ -42502,8 +42766,62 @@ async function handleRequest(request, env, ctx) {
           if (!stats[type] || (stats[type].approvedVerified || 0) < EB8_AUTO_MIN_SUCCESSES) return json({ ok: false, error: 'below_threshold', detail: 'auto requires ' + EB8_AUTO_MIN_SUCCESSES + ' owner-approved verified successes for this fix type', approvedVerified: stats[type] ? (stats[type].approvedVerified || 0) : 0 }, 409, origin);
         }
         const auto = await eb8AutoGet(env);
-        auto.toggles[type] = enabled; auto.updatedAt = new Date().toISOString();
-        if (!eb8Counted(env)) { try { await env.LEADS.put('eb8:auto', JSON.stringify(auto)); } catch (e) {} }
+        /* R10-S11 (C9): write-verify-retry — re-apply this
+           request's one toggle onto a fresh read when a concurrent
+           toggle POST overwrote it. Bounded at 3 attempts; the
+           counted-env no-write posture is preserved. Sequential
+           behaviour identical.
+           Fix round (Claude F2): the round-1 loop re-applied the
+           toggle on ANY verify mismatch — including when the
+           mismatch was a DELIBERATE later set of the same toggle
+           (an owner disable, or a golden-restore tighten), which
+           it silently undid; and it never re-ran the eligibility
+           check that gated the first write. Now every write
+           stamps a per-toggle provenance nonce (togglesAt[type],
+           additive; golden apply stamps it too when a restore
+           flips a toggle), and on a retry this loop:
+           (a) stops when a deliberate set of THIS toggle landed
+           after this request's snapshot — the stamp is a unique
+           per-request NONCE, not a clock reading, so the test
+           is exact at any write speed: a stamp that is neither
+           the snapshot's nor this call's own can only have
+           been written by a later deliberate set;
+           (b) stops when the stored doc vanished wholesale (e.g.
+           a golden restore deleted eb8:auto) — a retry must
+           never resurrect it;
+           (c) for an enable, re-checks eligibility on FRESH
+           stats (approvedVerified >= EB8_AUTO_MIN_SUCCESSES)
+           before re-applying.
+           A disjoint toggle's write carries this toggle's
+           provenance forward unchanged, so the disjoint
+           settlement the verify-retry exists for still works. */
+        if (!eb8Counted(env)) {
+          const autoTok = 's11_' + Date.now().toString(36) + '_' + Math.floor(Math.random() * 1e9).toString(36);
+          const autoBaseStamp = (auto.togglesAt && typeof auto.togglesAt[type] === 'string') ? auto.togglesAt[type] : null;
+          const autoHadDoc = !!auto.updatedAt; /* R10-S11R gate nit: capture the snapshot had-doc test BEFORE the loop — at attempt 0 autoDoc aliases auto, so an in-loop read of auto.updatedAt is overwritten by the attempt-0 write; the comment's snapshot test must use this captured value */
+          for (let autoAttempt = 0; autoAttempt < 3; autoAttempt++) {
+            const autoDoc = autoAttempt === 0 ? auto : await eb8AutoGet(env);
+            if (autoAttempt > 0) {
+              if (autoDoc.toggles && autoDoc.toggles[type] === enabled && autoDoc.togglesAt && autoDoc.togglesAt[type] === autoTok) break; /* our earlier put is visible now; its verify read lagged */
+              if (autoHadDoc && !autoDoc.updatedAt) break; /* the doc was replaced wholesale (deleted) — never resurrect it from a retry */
+              const autoFreshStamp = (autoDoc.togglesAt && typeof autoDoc.togglesAt[type] === 'string') ? autoDoc.togglesAt[type] : null;
+              if (autoFreshStamp && autoFreshStamp !== autoTok && autoFreshStamp !== autoBaseStamp) break; /* a deliberate set of this toggle landed after our snapshot — yield */
+              if (autoDoc.toggles && autoDoc.toggles[type] === enabled) break; /* already in the intended state */
+              if (enabled) {
+                const autoFreshStats = await eb8FixStats(env);
+                if (!autoFreshStats[type] || (autoFreshStats[type].approvedVerified || 0) < EB8_AUTO_MIN_SUCCESSES) break; /* no longer eligible — do not re-apply */
+              }
+            }
+            autoDoc.toggles[type] = enabled; autoDoc.updatedAt = new Date().toISOString();
+            if (!autoDoc.togglesAt || typeof autoDoc.togglesAt !== 'object' || Array.isArray(autoDoc.togglesAt)) autoDoc.togglesAt = {};
+            autoDoc.togglesAt[type] = autoTok;
+            try { await env.LEADS.put('eb8:auto', JSON.stringify(autoDoc)); } catch (e) { break; }
+            if (autoAttempt === 2) break;
+            await wsafRmwPause(400);
+            const vAuto = await eb8AutoGet(env);
+            if (vAuto.toggles && vAuto.toggles[type] === enabled) break;
+          }
+        }
         await eb8Emit(env, 'itsupport.auto', { type: type, enabled: enabled });
         return json({ ok: true, type: type, enabled: enabled }, 200, origin);
       }
