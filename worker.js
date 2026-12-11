@@ -38020,24 +38020,27 @@ async function handleRequest(request, env, ctx) {
         const horizon = new Date(Date.now() + 365 * 86400000).toISOString().slice(0, 10);
         const clean = [];
         const seenD = {};
+        let dropped = Math.max(0, rowsIn - 60); // R10-S12b: rows past the 60-row cap are discarded before the loop; below, dropped counts every discarded unit — 1 per discarded row plus 1 per discarded time
         for (const row of (Array.isArray(d.dates) ? d.dates : []).slice(0, 60)) {
           const dt = String((row && row.date) || '').slice(0, 10);
           const dOk = /^\d{4}-\d{2}-\d{2}$/.test(dt) && !isNaN(Date.parse(dt + 'T00:00:00Z')) && new Date(Date.parse(dt + 'T00:00:00Z')).toISOString().slice(0, 10) === dt;
-          if (!dOk || dt < today || dt > horizon || seenD[dt]) continue;
+          const rawTimes = Array.isArray(row && row.times) ? row.times : []; // R10-S12R #1: a null/undefined row reaches the !dOk skip below with rawTimes [] — base never read row.times for such a row, and neither may this line (it threw a TypeError)
+          if (!dOk || dt < today || dt > horizon || seenD[dt]) { dropped += 1 + rawTimes.length; continue; }
           const times = [];
-          for (const t of (Array.isArray(row.times) ? row.times : []).slice(0, 12)) {
+          for (const t of rawTimes.slice(0, 12)) {
             const ts = String(t).slice(0, 5);
             if (/^([01]\d|2[0-3]):[0-5]\d$/.test(ts) && times.indexOf(ts) < 0) times.push(ts);
           }
-          if (!times.length) continue;
+          dropped += rawTimes.length - times.length; // R10-S12b: malformed / duplicate / over-12 times discarded from this row
+          if (!times.length) { dropped++; continue; }
           times.sort();
           seenD[dt] = true;
           clean.push({ date: dt, times: times });
         }
         clean.sort(function (x, y) { return x.date < y.date ? -1 : 1; });
-        if (!clean.length) { if (rowsIn > 0) return json({ ok: false, error: 'validation', field: 'dates', rejected: rowsIn }, 400, origin); await env.LEADS.delete('avail:' + mls); return json({ ok: true, dates: [] }, 200, origin); } // non-empty-but-all-invalid must not silently wipe availability (cycle 28, Claude M5)
+        if (!clean.length) { if (rowsIn > 0) return json({ ok: false, error: 'validation', field: 'dates', rejected: rowsIn }, 400, origin); await env.LEADS.delete('avail:' + mls); return json({ ok: true, dates: [], dropped: dropped }, 200, origin); } // non-empty-but-all-invalid must not silently wipe availability (cycle 28, Claude M5)
         await env.LEADS.put('avail:' + mls, JSON.stringify({ dates: clean }));
-        return json({ ok: true, dates: clean }, 200, origin);
+        return json({ ok: true, dates: clean, dropped: dropped }, 200, origin); // R10-S12b: additive only — every other field unchanged
       }
 
       // ---- admin: tasks & reminders ----
