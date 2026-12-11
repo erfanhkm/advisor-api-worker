@@ -3290,6 +3290,22 @@ async function runUsageAlertWatchdog(env, opts) {
 }
 
 
+/* Pack WRITER-COUNTERS ROUND 5 (verdict M1): the shed LEVEL of a
+   d1writes bridge payload — 'debounce' (count >= 800: only the
+   debounce sheds, threshold flushes still land), 'full' (count >=
+   950: no counter put lands) or null. The payload's own shedLevel
+   (round 5+) wins; a payload from an older academy build carries
+   only headroomCount, so the level is derived from it against the
+   same two lines; the bare boolean alone maps to 'debounce' (the
+   least it ever meant). */
+function wcShedLevelOf(dw) {
+  try {
+    if (!dw) return null;
+    if (dw.shedLevel === 'debounce' || dw.shedLevel === 'full') return dw.shedLevel;
+    if (typeof dw.headroomCount === 'number') return dw.headroomCount >= WC_HEADROOM_FLUSH_SHED ? 'full' : (dw.headroomCount >= WC_HEADROOM_DEBOUNCE_SHED ? 'debounce' : null);
+    return dw.shedding ? 'debounce' : null;
+  } catch (e) { return null; }
+}
 /* Pack W-SAFETY-FIX (D1): reqCtx is the live Request (or hostname)
    when the caller has one — the /api/admin/usage-split route passes
    its request, so the academy bridge leg below applies HOSTNAME
@@ -3321,7 +3337,16 @@ async function buildUsageSplit(env, reqCtx) {
            whole pack. used includes this isolate's unflushed counts. */
         let wrS = null;
         try { wrS = await kvWriteUsage(env); } catch (e) {}
-        siteM.push({ key: 'kv_writes_self', label: 'LEADS KV writes (self-counted)', used: wrS ? wrS.count : null, limit: 1000, unit: 'writes', pct: wrS ? pctOf(wrS.count, 1000) : null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Spillway to R2 is LIVE on the site deployment: on a write-cap day, records divert to R2 and drain back into KV after the reset.', state: wrS ? 'ok' : 'unreadable', note: 'Counted by the worker itself (usage:writes, coalesced flush every 20 writes).', extra: wrS ? { families: wrS.families, puts: wrS.puts, deletes: wrS.deletes } : null });
+        siteM.push({ key: 'kv_writes_self', label: 'LEADS KV writes (self-counted)', used: (wrS && !wrS.readFailed) ? wrS.count : null, limit: 1000, unit: 'writes', pct: (wrS && !wrS.readFailed) ? pctOf(wrS.count, 1000) : null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Spillway to R2 is LIVE on the site deployment: on a write-cap day, records divert to R2 and drain back into KV after the reset.', state: (wrS && !wrS.readFailed) ? 'ok' : 'unreadable', note: 'Counted by the worker itself (usage:writes, coalesced flush every 20 writes).' + ((wrS && wrS.countStall) ? ' STALLED (round 11): the stored usage:writes doc for today has an INVALID count, so counter flushes from this isolate are being REFUSED (' + (wrS.countStallRefusals || 0) + ' so far today) and the doc cannot repair itself — the write gates fail closed until a human repairs the doc by hand (or the UTC day rolls over). No in-code writer produces an invalid count; the doc was written out-of-band.' : ''), extra: (wrS && !wrS.readFailed) ? { families: wrS.families, puts: wrS.puts, deletes: wrS.deletes } : null, countStall: !!(wrS && wrS.countStall), countStallRefusals: (wrS && typeof wrS.countStallRefusals === 'number') ? wrS.countStallRefusals : 0 }); /* ROUND 9 (verdict WRITER-COUNTERS-9, M2): the entry now reads the readFailed mark round 8 added — kvWriteUsage ALWAYS returns an object, so the old wrS-truthiness test showed state 'ok' with used = this isolate's pending on a FAILED read; a failed read now displays the unreadable shape (state 'unreadable', used/pct/extra null); ROUND 11 (verdict WRITER-COUNTERS-11, M1): the entry also carries the count-stall signal (countStall / countStallRefusals) OUTSIDE the readFailed-gated fields — in the stall the read IS failed, so gating the signal on !readFailed would hide exactly the condition it reports; the note names the stall and its refusal count */
+        /* Pack WRITER-COUNTERS: D1 write self-counter (eh-academy D1,
+           100k rows-written/day) — same monitor shape as kv_writes_self;
+           used = totalRows for today, tables + totalStmt in extra.
+           Portal-UI rendering beyond this monitor JSON is out of scope. */
+        /* Pack WRITER-COUNTERS FIX ROUND (verdict N1): the D1 write entry is
+           NOT read locally here — ACAD_DB and the academy KV namespace exist
+           only on the academy deployment, so a local read on the site
+           deployment could only fabricate a zero. The entry is rendered on
+           acadM below from the bridge payload (au.d1writes). */
         let spillB = null;
         try { spillB = await siteSpillBacklog(env); } catch (e) {}
         siteM.push({ key: 'spill_backlog', label: 'Site KV spill backlog', used: (spillB && spillB.available && !spillB.partial) ? spillB.total : null, limit: null, unit: 'entries', pct: null, resetText: 'Drips back at \u226425/hour outside the 00:00\u201301:00 UTC reset hour.', resetKind: 'none', fallback: 'This IS the fallback working \u2014 overflow records stay readable from R2 until drained.', state: (spillB && spillB.available && !spillB.partial) ? 'info' : 'unreadable', note: (spillB && spillB.partial) ? ('Only ' + spillB.answered + ' of ' + spillB.expected + ' spill families answered — the backlog sum (' + spillB.total + ') is partial, shown as unreadable rather than a clean total.') : ((spillB && spillB.available && spillB.total > 0) ? 'Entries waiting in the R2 overflow; the hourly drip replays \u226425 per tick.' : 'Empty — no spill waiting.'), extra: spillB ? { families: spillB.families, partial: !!spillB.partial, answered: (typeof spillB.answered === 'number' ? spillB.answered : null), expected: (typeof spillB.expected === 'number' ? spillB.expected : null) } : null });
@@ -3360,6 +3385,8 @@ async function buildUsageSplit(env, reqCtx) {
         } catch (e) { auErr = 'unreachable'; }
         if (au) {
           if (au.tutor) { const tutorUnreadableS = !!(au.tutor.unreadable || au.tutor.globalUsed === null || au.tutor.globalUsed === undefined); acadM.push({ key: 'tutor_credits', label: 'Tutor chat credits', used: tutorUnreadableS ? null : au.tutor.globalUsed, limit: au.tutor.globalCap, unit: 'credits', pct: tutorUnreadableS ? null : pctOf(au.tutor.globalUsed, au.tutor.globalCap), resetText: 'Resets midnight Vancouver (Vancouver day)', resetKind: 'vancouver-day', fallback: 'Dual-provider chain (Groq + Gemini) with Workers AI behind it; per-student cap ' + au.tutor.perStudentCap + '/day.', state: tutorUnreadableS ? 'unreadable' : 'ok', note: tutorUnreadableS ? 'Tutor usage counters could not be read this time — shown as unreadable rather than a false zero.' : undefined, extra: { perProvider: au.tutor.perProvider || {}, perStudentCap: au.tutor.perStudentCap, voiceUsed: au.tutor.voiceUsed } }); } // R10-S6 (H4): an unreadable tutor leg renders state:'unreadable' with used:null, never ok:true zeros.
+          if (au.d1writes && typeof au.d1writes.totalRows === 'number') acadM.push({ key: 'd1_writes_self', label: 'D1 writes (self-counted floor)', used: au.d1writes.lowConfidence ? null : au.d1writes.totalRows, limit: 100000, unit: 'rows', pct: au.d1writes.lowConfidence ? null : pctOf(au.d1writes.totalRows, 100000), resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'D1 writes are counted by the academy worker itself (cumulative usage:d1c keys, one put per 25 statements); at the cap, D1 writes fail until the UTC reset.', state: au.d1writes.lowConfidence ? 'unknown' : (wcShedLevelOf(au.d1writes) === 'full' ? 'shedding-full' : (wcShedLevelOf(au.d1writes) ? 'shedding' : (au.d1writes.stale ? 'stale' : 'ok'))), note: 'Lower bound (floor): statements whose rows D1 does not report are counted in extra.rowsUnknown, not in used. If extra.lowConfidence is set, the zero rests on an empty usage:d1c key list (no isolate flush has landed yet, or flushes are not landing) and is not a measured zero; the entry then reports state unknown with used null rather than a headline zero.' + (wcShedLevelOf(au.d1writes) === 'full' ? (au.d1writes.headroomUnknown ? ' The D1 counter is FULLY SHEDDING on a FAIL-CLOSED posture: its academy headroom count is UNKNOWN (the usage reads behind it are failing or stale), so it treats the 1,000/day pool as exhausted rather than risk the cap — extra.headroomCount is null because there is no measurement to report. It lands no further counter puts until a headroom read lands again or the 00:00 UTC reset, so this floor moves only via other isolates until then.' : ' The D1 counter is FULLY SHEDDING (extra.headroomCount counted academy KV writes today, of the 1,000/day cap — at/above the 950 full-shed line): it lands no further counter puts until the 00:00 UTC reset, so this floor moves only via other isolates until then.') : (wcShedLevelOf(au.d1writes) === 'debounce' ? ' The D1 counter is SHEDDING its DEBOUNCE flushes (extra.headroomCount counted academy KV writes today, of the 1,000/day cap — the 800 debounce line, below the 950 full-shed line): debounce puts have stopped, but THRESHOLD flushes (one put per 25 statements) still land, so this floor can still move via this isolate as well as others. Both sheds end at the 00:00 UTC reset.' : '')), extra: { tables: au.d1writes.tables || {}, totalStmt: au.d1writes.totalStmt, rowsUnknown: au.d1writes.rowsUnknown, keys: au.d1writes.keys, lowConfidence: !!au.d1writes.lowConfidence, counterPuts: (typeof au.d1writes.counterPuts === 'number') ? au.d1writes.counterPuts : null, headroomCount: (typeof au.d1writes.headroomCount === 'number') ? au.d1writes.headroomCount : null, headroomUnknown: !!au.d1writes.headroomUnknown, shedding: !!au.d1writes.shedding, shedLevel: wcShedLevelOf(au.d1writes) } });
+          else acadM.push({ key: 'd1_writes_self', label: 'D1 writes (self-counted floor)', used: null, limit: 100000, unit: 'rows', pct: null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'D1 writes are counted by the academy worker itself (cumulative usage:d1c keys, one put per 25 statements); at the cap, D1 writes fail until the UTC reset.', state: 'unreadable', note: 'The academy bridge returned no D1 write count this time; shown as unreadable rather than a false zero.', extra: null });
           if (typeof au.kvListsToday === 'number') acadM.push({ key: 'academy_kv_lists', label: 'ACADEMY KV list ops', used: au.kvListsToday, limit: 1000, unit: 'lists', pct: pctOf(au.kvListsToday, 1000), resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Reads are generous (100k/day); list calls are cached where it matters.', state: 'ok' });
           acadM.push({ key: 'academy_kv_writes', label: 'ACADEMY KV writes', used: null, limit: 1000, unit: 'writes', pct: null, resetText: RESET_UTC, resetKind: 'utc-day', fallback: 'Spillway to R2 (Pack KvSpillway) is LIVE — the video migration is complete and the spillway deployed on 2026-11-12 — so logins, sessions and progress saves keep working through a cap day, and the drain replays them after the reset.', state: 'provider-metered', note: 'No self-counter exists. This account hit the cap on 2026-11-12 (tutor seed + migration audit writes); student logins were blocked until the 17:00 Vancouver reset.' });
           if (au.r2) {
@@ -16713,48 +16740,113 @@ async function kvList(env, opts) { await countListOp(env); return env.LEADS.list
    Academy deployment's write behaviour is byte-identical. */
 const KV_WRITE_FLUSH_EVERY = 20;
 const kvWriteCountedBindings = new WeakMap();
-let kvWriteState = { day: '', pending: 0, puts: 0, deletes: 0, families: {}, chain: Promise.resolve() };
+let kvWriteState = { day: '', pending: 0, total: 0, puts: 0, deletes: 0, families: {}, chain: Promise.resolve() }; /* ROUND 9 (verdict WRITER-COUNTERS-9, M1): total = this isolate's per-day MONOTONIC counted-write tally (see noteKvWrite) — the headroom gate's exact pending-since-measurement source */
+let kvWriteCountStall = { day: '', refusals: 0 }; /* ROUND 11 (verdict WRITER-COUNTERS-11, M1): this isolate's invalid-stored-count flush refusals, by UTC day — the deliberate-stall signal (see flushKvWriteSnapshot). In-memory only: recording it and surfacing it add NO KV write and NO KV read; kvWriteUsage reads it when it reports and the monitor's kv_writes_self entry carries it. */
+function kvWriteNoteCountStall(day) {
+  try {
+    if (kvWriteCountStall.day === day) kvWriteCountStall.refusals++;
+    else kvWriteCountStall = { day: day, refusals: 1 };
+  } catch (e) {}
+}
 function kvWriteFamilyOf(key) { const s = String(key || ''); const i = s.indexOf(':'); return i > 0 ? s.slice(0, i) : (s || 'other'); }
+let kvWriteFlushEnv = null; /* Pack WRITER-COUNTERS FIX ROUND: env captured by countedKvEnv / wcAcademyKvEnv when they wrap, so a day-rollover snapshot can be flushed even though noteKvWrite has no env */
 function noteKvWrite(key, isDelete) {
-  if (typeof key !== 'string' || key.indexOf('usage:writes:') === 0) return;
+  if (typeof key !== 'string' || key.indexOf('usage:writes:') === 0) return; /* the KV counter's own doc key is never counted (its flush would count itself). ROUND 2 (verdict Q4 note): the D1 counter's usage:d1c: puts ARE counted — they are real writes against this namespace's budget, and excluding them made the KV census undercount by exactly the D1 counter's own traffic; they land in the 'usage' family. The v1 delta/fold key exclusions stay dropped — the pack never deployed, so no legacy keys exist */
   const day = utcDay();
-  if (kvWriteState.day !== day) { kvWriteState.day = day; kvWriteState.pending = 0; kvWriteState.puts = 0; kvWriteState.deletes = 0; kvWriteState.families = {}; }
-  kvWriteState.pending++;
+  if (kvWriteState.day !== day) {
+    const oldDay = kvWriteState.day;
+    if (oldDay && kvWriteState.pending > 0) {
+      /* Q3/F2 flush-before-reset: synchronously snapshot the old day, reset
+         for the new day, and chain a snapshot flush for the OLD day. */
+      const snap = { pending: kvWriteState.pending, puts: kvWriteState.puts, deletes: kvWriteState.deletes, families: Object.assign({}, kvWriteState.families) };
+      kvWriteState.day = day; kvWriteState.pending = 0; kvWriteState.total = 0; kvWriteState.puts = 0; kvWriteState.deletes = 0; kvWriteState.families = {};
+      if (kvWriteFlushEnv) {
+        try { const fenv = kvWriteFlushEnv; kvWriteState.chain = kvWriteState.chain.then(function () { return flushKvWriteSnapshot(fenv, oldDay, snap); }); } catch (e) {}
+      }
+    } else {
+      kvWriteState.day = day; kvWriteState.pending = 0; kvWriteState.total = 0; kvWriteState.puts = 0; kvWriteState.deletes = 0; kvWriteState.families = {};
+    }
+  }
+  kvWriteState.pending++; kvWriteState.total++; /* ROUND 9: total never resets at a flush (pending does) — it is the day's exact per-isolate write count */
   if (isDelete) kvWriteState.deletes++; else kvWriteState.puts++;
   const fam = kvWriteFamilyOf(key);
   kvWriteState.families[fam] = (kvWriteState.families[fam] || 0) + 1;
 }
-function kvWriteSnapMergeBack(snap) {
-  // R10-S4 (S4b/V5): flushPerf discipline (flush failure merges the
-  // delta back into the live buffer for the next flush) — a faulted
-  // flush must neither lose the snapshot nor overwrite the day doc.
-  kvWriteState.pending += snap.pending; kvWriteState.puts += snap.puts; kvWriteState.deletes += snap.deletes;
-  for (const f of Object.keys(snap.families)) kvWriteState.families[f] = (kvWriteState.families[f] || 0) + snap.families[f];
+async function flushKvWriteSnapshot(rawEnv, day, snap) {
+  try {
+    if (!rawEnv || !rawEnv.LEADS || !snap || !snap.pending) return true;
+    const cur = await rawEnv.LEADS.get('usage:writes:' + day, { type: 'json' }); /* REBASE R9 (production R10-S4 preserved): NO catch-to-null here — a faulted read throws into the catch below and returns false, so flushKvWriteCounter merges the snapshot back; the round-1..8 candidate's catch-to-null would have treated a faulted read as an empty doc and overwritten the cumulative day doc with one snapshot */
+    const doc = (cur && typeof cur === 'object' && !Array.isArray(cur)) ? cur : { count: 0, puts: 0, deletes: 0, families: {} };
+    /* ROUND 10 (verdict WRITER-COUNTERS-10, M1): the stored counters are
+       coerced + validated HERE, with the same rule kvWriteUsage applies
+       on the read side, BEFORE the snapshot is added. Round 9 hardened
+       only the reader: a stored string count survived this merge
+       untouched and CONCATENATED ("123" + 5 persisted as "1235"; "abc"
+       became "abc5", which the reader then marked readFailed for the
+       rest of the day — the writer manufactured the fail-closed day).
+       An invalid stored COUNT is a merge-back, never a write (return
+       false: flushKvWriteCounter re-queues the snapshot, exactly as
+       for a faulted read); puts/deletes and the family values take
+       the reader's fallback (an invalid figure counts as 0), so
+       THOSE fields self-heal on the next landed flush.
+       ROUND 11 (verdict WRITER-COUNTERS-11, M1): the self-heal does
+       NOT extend to count, and round 10's wording was wrong to let
+       it seem to: this guard blocks the ONLY write path, so while
+       the stored count stays invalid NO flush can land at all — the
+       day stalls (every flush merges back, the reader marks the day
+       readFailed, the headroom gates fail closed) until a human
+       repairs the doc by hand; the stall is DELIBERATE, and bounded
+       by the UTC day (the next day's doc starts absent, hence
+       valid). There is no automatic repair on purpose: resetting
+       count to 0 would let the flush land but would UNDERCOUNT
+       against the 1,000/day cap the counter exists to bound. The
+       stall is made VISIBLE instead: each refusal is recorded via
+       kvWriteNoteCountStall and kvWriteUsage surfaces it
+       (countStall / countStallRefusals) to the monitor. The writer
+       census (fix12 WRITER-CENSUS) finds no in-code producer of an
+       invalid stored count: from an absent or numeric stored count,
+       each writer writes a finite number; HEAD does not validate —
+       its flush adds the snapshot to (doc.count || 0) unvalidated,
+       so HEAD can PERSIST a malformed count from an already-malformed
+       doc, though it cannot ORIGINATE one — so a stalled doc was
+       written out-of-band (dashboard / wrangler / a foreign writer
+       sharing the namespace), which is exactly the case a human is
+       already involved in. ROUND 12 (verdict WRITER-COUNTERS-12, L1):
+       this wording replaces round 11's "always write a validated
+       number", which was overstated for HEAD. */
+    const rawFc = doc.count, fcN = Number(rawFc);
+    if (!((typeof rawFc === 'number' || (typeof rawFc === 'string' && rawFc.trim() !== '')) && Number.isFinite(fcN) && fcN >= 0)) { kvWriteNoteCountStall(day); return false; } /* ROUND 11: the refusal is RECORDED before the merge-back — the deliberate stall must be visible, not silent (see the ROUND 11 note in the comment above) */
+    const fpN = Number(doc.puts), fdN = Number(doc.deletes);
+    doc.count = fcN + snap.pending; doc.puts = ((Number.isFinite(fpN) && fpN >= 0) ? fpN : 0) + snap.puts; doc.deletes = ((Number.isFinite(fdN) && fdN >= 0) ? fdN : 0) + snap.deletes;
+    doc.families = (doc.families && typeof doc.families === 'object' && !Array.isArray(doc.families)) ? doc.families : {};
+    const sf = snap.families || {};
+    for (const f of Object.keys(sf)) { const fv = Number(doc.families[f]); doc.families[f] = ((Number.isFinite(fv) && fv >= 0) ? fv : 0) + sf[f]; }
+    doc.at = new Date().toISOString();
+    await rawEnv.LEADS.put('usage:writes:' + day, JSON.stringify(doc), { expirationTtl: 7 * 86400 });
+    return true;
+  } catch (e) { return false; }
 }
 async function flushKvWriteCounter(rawEnv) {
   if (!rawEnv || !rawEnv.LEADS || kvWriteState.pending === 0) return;
   const day = kvWriteState.day || utcDay();
   const snap = { pending: kvWriteState.pending, puts: kvWriteState.puts, deletes: kvWriteState.deletes, families: kvWriteState.families };
   kvWriteState.pending = 0; kvWriteState.puts = 0; kvWriteState.deletes = 0; kvWriteState.families = {};
-  let cur = null;
-  try { cur = await rawEnv.LEADS.get('usage:writes:' + day, { type: 'json' }); }
-  catch (e) { kvWriteSnapMergeBack(snap); return; } // R10-S4 (S4b/V5): a faulted read is NOT an empty doc — never let it become a fresh-doc overwrite of the cumulative day doc
-  const doc = (cur && typeof cur === 'object' && !Array.isArray(cur)) ? cur : { count: 0, puts: 0, deletes: 0, families: {} };
-  doc.count = (doc.count || 0) + snap.pending; doc.puts = (doc.puts || 0) + snap.puts; doc.deletes = (doc.deletes || 0) + snap.deletes;
-  doc.families = (doc.families && typeof doc.families === 'object') ? doc.families : {};
-  for (const f of Object.keys(snap.families)) doc.families[f] = (doc.families[f] || 0) + snap.families[f];
-  doc.at = new Date().toISOString();
-  // R10-S4 gate L2: at-least-once is the accepted trade on this merge-back — a put that
-  // throws may still have landed (response lost after commit), so the retry can double-count
-  // that snapshot; the base lost the delta on this path, and for a usage counter an
-  // occasional overcount beats silent loss.
-  try { await rawEnv.LEADS.put('usage:writes:' + day, JSON.stringify(doc), { expirationTtl: 7 * 86400 }); }
-  catch (e) { kvWriteSnapMergeBack(snap); } // R10-S4 (S4b/V5): a faulted put must not lose the zeroed snapshot — it rides the next flush
+  const ok = await flushKvWriteSnapshot(rawEnv, day, snap);
+  if (!ok && kvWriteState.day === day) {
+    /* FIX ROUND (chain-poison leg): a failed flush merges its snapshot back
+       so the next flush lands the exact total — the chain itself never
+       rejects, so later flushes are never skipped. */
+    kvWriteState.pending += snap.pending; kvWriteState.puts += snap.puts; kvWriteState.deletes += snap.deletes;
+    const sf = snap.families || {};
+    for (const f of Object.keys(sf)) kvWriteState.families[f] = (kvWriteState.families[f] || 0) + sf[f];
+  }
+  return ok;
 }
 function countedKvEnv(env) {
   if (!env || !env.LEADS || typeof env.LEADS.put !== 'function') return env;
   if (scopeOf(env) === 'academy') return env;
   if (env.__kvWriteCounted) return env;
+  try { kvWriteFlushEnv = env; } catch (e) {}
   let wrapped = kvWriteCountedBindings.get(env.LEADS);
   if (!wrapped) {
     const raw = env.LEADS;
@@ -16771,12 +16863,865 @@ function countedKvEnv(env) {
 async function kvWriteUsage(env) {
   const day = utcDay();
   let doc = null;
-  try { doc = await env.LEADS.get('usage:writes:' + day, { type: 'json' }); } catch (e) { return null; } // R10-S4 (S4a/H3): a THROWING read is unreadable, not zero — the caller (buildUsageSplit) already maps null to used:null + state:'unreadable'; a MISSING doc (null) stays a legitimate zero below
+  let readFailed = false;
+  try { doc = await env.LEADS.get('usage:writes:' + day, { type: 'json' }); } catch (e) { readFailed = true; }
   const out = { count: 0, puts: 0, deletes: 0, families: {} };
-  if (doc && typeof doc === 'object' && !Array.isArray(doc)) { out.count = doc.count || 0; out.puts = doc.puts || 0; out.deletes = doc.deletes || 0; out.families = Object.assign({}, doc.families || {}); }
+  let countInvalid = false; /* ROUND 11: set when THIS read found a stored doc whose count is invalid (as opposed to a thrown get) — the stall surface below keys on it */
+  if (readFailed) out.readFailed = true; /* WRITER-COUNTERS ROUND 8 (verdict WRITER-COUNTERS-8, M): a rejected read is MARKED, so a consumer can tell "the read failed and this count is only this isolate's pending" from "the read measured this count" — unmarked, the two were indistinguishable and the headroom refresh applied the synthesized pending (~0) as if measured. Additive: the key is present only on failure, and consumers that never look for it are unaffected. */
+  if (doc && typeof doc === 'object' && !Array.isArray(doc)) { const rawC = doc.count, dc = Number(rawC), dp = Number(doc.puts), dd = Number(doc.deletes); const cValid = (typeof rawC === 'number' || (typeof rawC === 'string' && rawC.trim() !== '')) && Number.isFinite(dc) && dc >= 0; if (cValid) out.count = dc; else { out.readFailed = true; countInvalid = true; } out.puts = (Number.isFinite(dp) && dp >= 0) ? dp : 0; out.deletes = (Number.isFinite(dd) && dd >= 0) ? dd : 0; out.families = Object.assign({}, doc.families || {}); } /* ROUND 9 (verdict WRITER-COUNTERS-9, I2): the stored counters are COERCED with Number(...) and validated here — a stored string count ("123") used to pass through unchanged (doc.count || 0 keeps a string) and then CONCATENATE with this isolate's pending ("123" + 5 = "1235"). A stored count that is missing, non-numeric, non-finite or negative is NOT a measurement: the result is marked readFailed (the read produced no usable count), so the headroom completion treats it like the round-7 numberless case (applies nothing) and the monitor displays it as unreadable, while the count/puts/deletes figures themselves fall back to 0 + pending for any consumer that only reads numbers */
+  if (countInvalid && kvWriteCountStall.day === day && kvWriteCountStall.refusals > 0) { out.countStall = true; out.countStallRefusals = kvWriteCountStall.refusals; } /* ROUND 11 (verdict WRITER-COUNTERS-11, M1): the deliberate stall, surfaced on the read that confirms it — present only while the stored count is invalid AND this isolate has refused flushes against it today (the readFailed convention: additive, present only in the condition, read by name by its consumers). After a repair the next read finds a valid count and the flag clears; the refusal figure is today's history against the stall, not a live gauge. NO new KV operation: this function still performs exactly its one get, and the stall record is in-memory. */
   if (kvWriteState.day === day && kvWriteState.pending > 0) { out.count += kvWriteState.pending; out.puts += kvWriteState.puts; out.deletes += kvWriteState.deletes; for (const f of Object.keys(kvWriteState.families)) out.families[f] = (out.families[f] || 0) + kvWriteState.families[f]; }
   return out;
 }
+/* ---- Pack WRITER-COUNTERS (improvement wave 1, line 4): academy-scope KV
+   counting + D1 write counters ----
+   A. wcAcademyKvEnv extends the Stage-3 counter above to the academy scope,
+   where countedKvEnv abstains. Same discipline: WeakMap-cached wrapped
+   binding, shallow env copy, the raw method runs FIRST and its result is
+   returned untouched, then noteKvWrite into the SHARED kvWriteState /
+   usage:writes:<day> doc (each deployment writes only its own namespace).
+   Threshold design (site behaviour unchanged): the shared
+   flushKvWriteCounter is scope-agnostic, so the academy wrap carries its
+   OWN trigger — it chains the shared flush only when pending >= 50 AND
+   the env is not a counted env (typeof env.__kvLeft === 'function' skips,
+   PACK-A M3 precedent); the site wrap keeps its every-20 trigger.
+   B. wcCountedDbEnv wraps env.ACAD_DB (present only on the academy config;
+   inert where the binding is absent). Classification and bumps are
+   fail-open try/catch AFTER the real call — the real result or throw
+   reaches the caller first and byte-identical. FIX ROUND: flush = ONE
+   cumulative key per isolate per day (usage:d1c:), overwritten on each
+   flush; no delta keys, no fold. */
+const WC_ACADEMY_FLUSH_EVERY = 50;
+const wcAcademyCountedBindings = new WeakMap();
+function wcAcademyKvEnv(env) {
+  if (!env || !env.LEADS || typeof env.LEADS.put !== 'function') return env;
+  if (scopeOf(env) !== 'academy') return env;
+  if (env.__kvWriteCounted || env.__wcKvCounted) return env;
+  try { kvWriteFlushEnv = env; } catch (e) {}
+  let wrapped = wcAcademyCountedBindings.get(env.LEADS);
+  if (!wrapped) {
+    const raw = env.LEADS;
+    const wcMaybeFlush = function () {
+      try {
+        if (kvWriteState.pending >= WC_ACADEMY_FLUSH_EVERY && typeof env.__kvLeft !== 'function') {
+          kvWriteState.chain = kvWriteState.chain.then(function () { return flushKvWriteCounter(env); });
+        }
+      } catch (e) {}
+    };
+    const target = {
+      get: function () { return raw.get.apply(raw, arguments); },
+      list: function () { return raw.list.apply(raw, arguments); },
+      put: function (key) { const r = raw.put.apply(raw, arguments); try { noteKvWrite(key, false); wcMaybeFlush(); } catch (e) {} return r; },
+      delete: function (key) { const r = raw.delete.apply(raw, arguments); try { noteKvWrite(key, true); wcMaybeFlush(); } catch (e) {} return r; }
+    };
+    /* Q2/F1 (FIX ROUND): Proxy pass-through like the D1 wrap — members the
+       target does not define (getWithMetadata, custom and symbol props)
+       reach the raw binding instead of being dropped. */
+    wrapped = new Proxy(target, {
+      get: function (t, p) {
+        if (p in t) return t[p];
+        const v = Reflect.get(raw, p, raw);
+        return typeof v === 'function' ? v.bind(raw) : v;
+      }
+    });
+    wcAcademyCountedBindings.set(env.LEADS, wrapped);
+  }
+  return Object.assign({}, env, { LEADS: wrapped, __wcKvCounted: true });
+}
+/* ---- Pack WRITER-COUNTERS FIX ROUND: D1 write counters (wcD1) ----
+   Cumulative-key design (owner verdict Q4, settled by the coordinator):
+   each isolate writes ONE key usage:d1c:<utcday>:<isoId> holding its
+   CUMULATIVE totals for that day, overwritten on each flush — at most
+   1 KV put per 25 statements on the academy namespace (ROUND 2: a
+   bound, not an exact rate — concurrent bursts coalesce into fewer
+   puts), ZERO deletes, no fold and
+   no folded doc (verdict N3 closed by construction). Reads list the
+   day's cumulative keys, get them in parallel, and sum them, plus this
+   isolate's unflushed remainder (cumTables - flushedTables). cumTables
+   are NEVER cleared on flush; a failed put changes NOTHING, so the next
+   trigger re-puts the same cumulative value (verdict N4 closed by
+   construction: no code path resets wcD1State.day on a failure).
+   Counting is a FLOOR (verdict N2): statements whose rows D1 does not
+   report (first/raw/exec/rejected, and run/all results without meta)
+   bump the per-table unknown counter instead of rows.
+   ROUND 2 (verdict WRITER-COUNTERS-2, one High): wcD1Flush COALESCES —
+   a flush already queued or in flight absorbs later triggers, and the
+   queued closure re-derives its delta (cum - flushed) before putting,
+   so a concurrent burst can no longer queue one put per bump (the
+   round-1 bytes measured 76 puts for a 100-statement batch at 30 ms
+   put latency against a design cost of 4). A debounced flush
+   (wcD1MaybeDebounceFlush, 600 s) lands sub-threshold tails on the
+   academy deployment, which has no [triggers] and therefore no
+   scheduled() flush; the fetch tail (wcCountersFetchTail) registers
+   both counter chains with ctx.waitUntil so rollover snapshot puts
+   are not cut off by the request lifecycle.
+   ROUND 3 (verdict WRITER-COUNTERS-3): the debounce is headroom-gated
+   and capped at one landed put per isolate per hour (<= 24/day) —
+   round 2's 145/day bound let ten trickling isolates project past
+   the academy's 1,000-writes/day cap (M1); the rollover snapshot is
+   staged as pending and retried until it lands — round 2 lost it on
+   a single failed put (M2); the fetch tail registers chain-IDLE
+   promises with ctx.waitUntil — round 2 registered a snapshot of the
+   chain, which a finally-requeue could outlive (L1); lowConfidence
+   keys on the key list alone (L2); and the fetch wrapper runs the
+   tail from a finally, so every exit path is covered (I1).
+   ROUND 4 (verdict WRITER-COUNTERS-4): the headroom refresh runs
+   only where the D1 counter is armed (M1 — round 3 refreshed on
+   every deployment, including the site scope where nothing consumes
+   the count); the refresh slot is CLAIMED at start, not stamped at
+   completion (L1 — a cold isolate, a post-midnight stale cache and
+   a never-landing read all left round 3's throttle open); a shed is
+   surfaced to the monitor via the bridge payload and lasts until
+   the 00:00 UTC reset — the counted total is cumulative within the
+   day, so there is no within-day recovery (M2); landed counter puts
+   are tallied in memory and ride the same payload, because the
+   monitor's family 'usage' cannot isolate them (M3); staged
+   snapshot retries carry a 60 s minimum interval and an 8-day
+   expiry (L3).
+   ROUND 5 (verdict WRITER-COUNTERS-5): the shed is reported at TWO
+   levels — debounce shed at >= 800, full shed at >= 950 — in
+   d1WriteUsage (shedLevel) and in the monitor entry (state
+   'shedding' / 'shedding-full', per-level note text), because the
+   round-4 report claimed a full shed from 800 while threshold
+   flushes still land until 950 (M1); each headroom refresh claim
+   carries a token and a completion applies only while its token is
+   still the current claim, so a slow first read can no longer
+   overwrite a newer same-day claim or move `at` backwards (L1);
+   the snapshot-drop comments state the drop as the deliberate
+   retry cap it is — the key TTL runs from the put time and the
+   bridge reader reads only the current day (L2).
+   ROUND 6 (verdict WRITER-COUNTERS-6): the refresh completion
+   guard compares against the last APPLIED claim instead of the
+   current claim, so a newer claim whose read never completes no
+   longer discards an earlier read that lands (L1); the L2
+   staging comment now says the only PRODUCTION reader (I2).
+   ROUND 7 (verdict WRITER-COUNTERS-7): the completion applies
+   only when the read produced a NUMERIC count — the claim-time
+   `keep` fallback is gone, so a numberless completion changes
+   nothing and can never regress the cached count to a stale
+   snapshot (L1). The same verdict's I1 (a rejected usage read
+   completes as this isolate's pending, ~0 — the gate fails
+   open) was verified from the kvWriteUsage source and is
+   recorded as a deploy-gate review line in STATUS.md; no code
+   change for it this round.
+   ROUND 8 (verdict WRITER-COUNTERS-8): the I1 settlement above
+   was REJECTED and the item upgraded to M — the per-isolate caps
+   are per-isolate, NOT account-wide, so they do not bound total
+   daily writes against the 1,000/day cap, and applying a
+   synthesized 0 cut against round 7's own principle (never apply
+   a value the read did not produce). FIXED this round: a rejected
+   read marks its result readFailed and the completion requires
+   !u.readFailed — a failed read applies nothing and does not
+   advance the applied claim. The same verdict's L tightens the
+   numeric test to a finite, non-negative count. */
+const WC_D1_FLUSH_EVERY = 25;
+const WC_D1_DEBOUNCE_MS = 600000; /* ROUND 2: debounced tail flush window (verdict N2) — bound arithmetic at wcD1MaybeDebounceFlush */
+const WC_D1_DEBOUNCE_MIN_INTERVAL_MS = 3600000; /* ROUND 3 (verdict M1(b)): at most one LANDED debounce put per isolate per hour */
+const WC_D1_DEBOUNCE_MAX_PER_DAY = 24; /* ROUND 3 (verdict M1(b)): hard daily cap on landed debounce puts per isolate — the hourly interval alone implies <= 24; the counter keeps the bound under clock skew */
+const WC_HEADROOM_DEBOUNCE_SHED = 800; /* ROUND 3 (verdict M1(a)): at/above this last-known usage:writes: count (of the academy's 1,000 writes/day free cap) the debounce sheds — it is the counter's most optional write */
+const WC_HEADROOM_FLUSH_SHED = 950; /* ROUND 3 (verdict M1(a)): at/above this count the threshold flush sheds too. The rollover snapshot is NOT gated: it is the old day's only record, and after the UTC reset its M2 retry draws on the new day's pool */
+const WC_HEADROOM_REFRESH_MS = 60000; /* ROUND 3: the fetch tail refreshes the cached usage:writes: count at most once a minute per isolate (one KV get — reads are not write-capped) */
+const WC_HEADROOM_STALE_MS = 300000; /* ROUND 9 (verdict WRITER-COUNTERS-9, M1): a cached measurement OLDER than this is treated as UNKNOWN and the gate fails closed — 5 missed cycles at the 60 s refresh cadence: far past the round-4 cache-lag bound (~one window), far below the hours-long sustained outage of the M1 scenario; it is also the bound that catches dropped completions, which record neither a success nor a failure. The bound is ARMED by an outstanding unapplied claim (pendAt) that is itself at least one refresh cycle old: with no refresh attempt since the measurement there is nothing to distrust — every counted-write path ends in a fetch tail that attempts the refresh, so such an isolate has landed no writes its tally delta does not cover — and a just-stamped claim is given its cycle to land before it can arm the bound */
+const WC_HEADROOM_MAX_FAILS = 5; /* ROUND 9: the same bound in attempts — 5 CONSECUTIVE failed refresh completions fail the gate closed; at the 60 s throttle that is >= ~4 minutes of sustained read outage, the same wall-clock bound as WC_HEADROOM_STALE_MS expressed in completions */
+const WC_D1_SNAPSHOT_RETRY_MS = 60000; /* ROUND 4 (verdict L3): minimum interval between staged rollover-snapshot retry attempts per entry — without it, a KV outage made every fetch tail / flush queue spend a failing put per staged day */
+const WC_D1_CUM_TTL = 8 * 86400;
+const wcD1CountedBindings = new WeakMap();
+const wcD1StmtClass = new WeakMap(); /* real or wrapped statement -> {table} | {unknown:true} | null */
+const wcD1StmtReal = new WeakMap(); /* wrapped statement -> real statement (for batch unwrap) */
+let wcD1State = { day: '', pendingStmt: 0, cumTables: {}, flushedTables: {}, unknownAnon: 0, flushedUnknownAnon: 0, chain: Promise.resolve(), env: null, flushInFlight: false, lastPutAt: 0, lastDebounceAt: 0, debounceDay: '', debounceCount: 0, pendingSnapshots: [], putTallyDay: '', putTally: 0 };
+let wcD1IsoId = null; /* lazy like perfIso: crypto at module scope is disallowed */
+function wcD1Iso() { if (!wcD1IsoId) wcD1IsoId = crypto.randomUUID(); return wcD1IsoId; }
+function wcD1CopyTables(src) {
+  const out = {};
+  if (src && typeof src === 'object') {
+    for (const t of Object.keys(src)) {
+      const e = src[t] || {};
+      out[t] = { stmt: Number(e.stmt) || 0, rows: Number(e.rows) || 0, unknown: Number(e.unknown) || 0 };
+    }
+  }
+  return out;
+}
+function wcD1TotalStmt(tables, anon) {
+  let n = Number(anon) || 0;
+  if (tables && typeof tables === 'object') for (const t of Object.keys(tables)) n += Number((tables[t] || {}).stmt) || 0;
+  return n;
+}
+function wcD1CleanTable(t) {
+  const s = String(t || '').toLowerCase();
+  if (!s || s === '__proto__' || s === 'constructor' || s === 'prototype') return null;
+  return s;
+}
+function wcD1ParseRef(s, idx) {
+  try {
+    const re = /\s*(?:[`"\[]?([A-Za-z0-9_]+)[`"\]]?\s*\.\s*)?[`"\[]?([A-Za-z0-9_]+)[`"\]]?/y;
+    re.lastIndex = idx;
+    const m = re.exec(s);
+    if (!m) return null;
+    return wcD1CleanTable(m[2]);
+  } catch (e) { return null; }
+}
+function wcD1Extract(kw, s, kwEnd) {
+  try {
+    if (kw === 'insert' || kw === 'replace') {
+      const im = /\binto\b/i.exec(s.slice(kwEnd));
+      if (!im) return null;
+      return wcD1ParseRef(s, kwEnd + im.index + im[0].length);
+    }
+    if (kw === 'update') {
+      let idx = kwEnd;
+      const om = /^\s+or\s+\w+\s+/i.exec(s.slice(idx));
+      if (om) idx += om[0].length;
+      return wcD1ParseRef(s, idx);
+    }
+    const fm = /\bfrom\b/i.exec(s.slice(kwEnd));
+    if (!fm) return null;
+    return wcD1ParseRef(s, kwEnd + fm.index + fm[0].length);
+  } catch (e) { return null; }
+}
+function wcD1Classify(sql) {
+  try {
+    if (typeof sql !== 'string') return null;
+    let s = sql;
+    for (;;) {
+      const t = s.replace(/^\s+/, '');
+      if (t.indexOf('--') === 0) { const nl = t.indexOf('\n'); s = nl < 0 ? '' : t.slice(nl + 1); continue; }
+      if (t.indexOf('/*') === 0) { const en = t.indexOf('*/'); s = en < 0 ? '' : t.slice(en + 2); continue; }
+      s = t; break;
+    }
+    if (!s) return null;
+    if (/^with\b/i.test(s)) {
+      let last = null;
+      const re = /\b(insert|update|delete|replace)\b/gi;
+      let mm;
+      while ((mm = re.exec(s)) !== null) last = mm;
+      if (!last) return { unknown: true };
+      const kw = last[1].toLowerCase();
+      const t = wcD1Extract(kw, s, last.index + last[1].length);
+      return t ? { table: t } : { unknown: true };
+    }
+    const m = /^(insert|update|delete|replace)\b/i.exec(s);
+    if (!m) return null;
+    const kw = m[1].toLowerCase();
+    const t = wcD1Extract(kw, s, m[1].length);
+    return t ? { table: t } : { unknown: true };
+  } catch (e) { return null; }
+}
+/* ---- Pack WRITER-COUNTERS ROUND 3: write-headroom gate (verdict M1) ----
+   The academy namespace lives under the Workers Free 1,000 writes/day
+   cap — the cap whose 2026-11-12 hit blocked student logins, i.e. the
+   incident this counter exists to attribute. Round 2's debounce could
+   land up to 145 puts per isolate-day; ten trickling isolates project
+   past the cap by themselves (reproduced from the pack's own S9
+   numbers: one trickling isolate lands 131 counter puts/day). The
+   counter therefore sheds its own OPTIONAL writes first as the pool
+   approaches the cap: the debounce at >= WC_HEADROOM_DEBOUNCE_SHED
+   counted writes, the threshold flush at >= WC_HEADROOM_FLUSH_SHED.
+   The signal is the worker's own usage:writes: count for today
+   (kvWriteUsage: the stored doc plus this isolate's pending), cached
+   by the fetch tail (wcRefreshWriteHeadroom — one KV get at most once
+   a minute; reads are not write-capped). ROUND 4 (verdict M1): the
+   refresh runs ONLY where the D1 counter is armed (wcD1State.env,
+   set by wcCountedDbEnv when it wraps ACAD_DB) — round 3 refreshed
+   on every deployment, so the site deployment and an academy
+   deployment without ACAD_DB each spent up to one read a minute per
+   isolate on a count nothing there consumes; kvWriteUsage performs
+   exactly ONE get (the usage:writes:<day> doc) and no list per call
+   (measured, harness S16). The cache is per-isolate and
+   the doc is eventually consistent, so the gate is a shed, not a hard
+   guarantee; combined with the per-isolate debounce cap (<= 24/day)
+   the worst case stays bounded. Floor consequence, stated plainly:
+   while a flush is shed, its statements stay in this isolate's
+   unflushed remainder — d1WriteUsage still reports them (the floor
+   is intact), but an isolate evicted before the UTC reset loses
+   that remainder, under the churn-scaled eviction bound as before.
+   ROUND 4 (verdict M2): the counted total is CUMULATIVE within the
+   UTC day, so a shed, once entered, lasts until the 00:00 UTC reset
+   — there is no within-day recovery for the gates to resume on; at
+   rollover the ungated snapshot put lands the old day's cumulative
+   and the new day starts from a fresh count. d1WriteUsage surfaces
+   the shed (fields shedding / shedLevel / headroomCount) so the
+   monitor reports it instead of a frozen ok figure. ROUND 5
+   (verdict M1): the surface is TWO-LEVEL — shedLevel 'debounce'
+   from WC_HEADROOM_DEBOUNCE_SHED (only the debounce sheds;
+   threshold flushes still land) and 'full' from
+   WC_HEADROOM_FLUSH_SHED (no counter put lands) — because the
+   round-4 boolean claimed the full shed from 800.
+   The usage:writes: flush itself is never gated: it is the signal's
+   own writer (1 put per 50 counted writes on academy) and shedding
+   it would blind the gate.
+   ROUND 9 (verdict WRITER-COUNTERS-9, M1): the round-8 form still
+   FROZE the gate for the length of a SUSTAINED read outage — a
+   failed completion is a no-op, so the cached count stood at its
+   last measured value while writes continued, and this isolate's
+   own writes during the outage never reached the gate at all
+   (wcHeadroomCount returned only the frozen count): the round-7
+   blind window in frozen form. The reader is now a hybrid (the
+   frozen measurement plus this isolate's exact writes since it,
+   via the kvWriteState.total tally delta) with a staleness bound
+   (WC_HEADROOM_STALE_MS / WC_HEADROOM_MAX_FAILS) past which the
+   count is treated as unknown and the gate fails closed. With
+   the sustained-outage leg (harness S26) passing on these bytes,
+   the round-7 blind-window review line is CLOSED in both its
+   forms. */
+let wcWriteHeadroom = { day: '', count: 0, at: 0, claim: 0, appliedClaim: 0, pendAt: 0 }; /* ROUND 9: pendAt = when the currently-unapplied claim was first stamped (0 when no claim is outstanding) — the arming signal for wcHeadroomCount's age bound */
+let wcHeadroomClaimSeq = 0; /* ROUND 5 (verdict L1): monotonic claim-token source — each refresh claim takes the next token. ROUND 6 (verdict WRITER-COUNTERS-6, L1): a completion applies when its token is greater than the last APPLIED claim (the state's appliedClaim field), not only while its token is still the current claim */
+function wcOwnWriteTally() {
+  try { return (kvWriteState.day === utcDay()) ? (kvWriteState.total || 0) : 0; } catch (e) { return 0; } /* ROUND 9: this isolate's exact counted writes so far today (kvWriteState.total — monotonic within the day, unlike pending) */
+}
+function wcHeadroomFailClosed() {
+  /* ROUND 10 (verdict WRITER-COUNTERS-10, M2): the fail-closed POSTURE
+     test, factored out of wcHeadroomCount so the posture has exactly
+     one definition: today's refresh has failed WC_HEADROOM_MAX_FAILS
+     completions in a row, or an unapplied claim chain is past the
+     WC_HEADROOM_STALE_MS age bound. wcHeadroomCount maps the posture
+     to its 1000 figure for the gate consumers; d1WriteUsage reports
+     it as headroomUnknown (with headroomCount null), so no surface
+     presents the posture figure as a measured count. */
+  try {
+    if (wcWriteHeadroom.day !== utcDay()) return false;
+    if ((wcWriteHeadroom.fails || 0) >= WC_HEADROOM_MAX_FAILS) return true;
+    if ((wcWriteHeadroom.pendAt || 0) > 0 && Date.now() - wcWriteHeadroom.pendAt >= WC_HEADROOM_REFRESH_MS && Date.now() - ((wcWriteHeadroom.okAt || 0) > 0 ? wcWriteHeadroom.okAt : wcWriteHeadroom.pendAt) > WC_HEADROOM_STALE_MS) return true;
+    return false;
+  } catch (e) { return false; }
+}
+function wcHeadroomCount() {
+  try {
+    if (wcWriteHeadroom.day !== utcDay()) return 0;
+    /* ROUND 9 (verdict WRITER-COUNTERS-9, M1) — the HYBRID of the reviewer's two fixes. (1) The effective count is the last MEASURED count PLUS this isolate's own counted writes since that measurement (the tally delta from the tallyBase stamped at the successful apply — exact per isolate, flush-invariant), so a frozen cache still sees this isolate's growth and the 800/950 sheds engage on it. (2) A staleness bound: at WC_HEADROOM_MAX_FAILS consecutive failed completions, or once a refresh attempt has stayed unapplied for longer than WC_HEADROOM_STALE_MS past the last successful measurement (the pendAt-armed age bound below), the count is treated as UNKNOWN and the gate fails closed at the cap (1,000 — the figure is a posture, not a measurement: every gate reads it as fully shed, and (ROUND 10, verdict M2) d1WriteUsage reports it as such — via the headroomUnknown flag, with headroomCount null; the 1000 itself is never presented as a measurement). Other isolates' writes during an outage stay invisible to any per-isolate signal — the bound, not the delta, is what closes that part of the window. */
+    if (wcHeadroomFailClosed()) return 1000;
+    /* the age bound, ARMED by an outstanding unapplied claim (pendAt): a measurement with NO refresh attempt since it is not stale in the outage sense — every counted-write path ends in a fetch tail that attempts the refresh, so an isolate with no attempt since its measurement has landed no writes the tally delta does not already cover (the hourly debounce leg, harness S9, depends on this); and a JUST-stamped claim does not arm it either — the bound requires the unapplied chain to be at least one full refresh cycle old (pendAt is carried across claims, so re-stamping does not reset it), which keeps a tail's own in-flight refresh from shedding the flush that same tail queued (wcD1Flush re-checks at run time, inside that window); once an attempt chain is a cycle old and the measurement is past the bound — failed, dropped or hanging reads — the count is unknown */
+    const grown = wcOwnWriteTally() - (wcWriteHeadroom.tallyBase || 0);
+    return (wcWriteHeadroom.count || 0) + (grown > 0 ? grown : 0);
+  } catch (e) { return 0; }
+}
+function wcRefreshWriteHeadroom(env) {
+  try {
+    if (!env || !env.LEADS) return null;
+    if (!wcD1State.env) return null; /* ROUND 4 (verdict M1): the count feeds ONLY the academy D1 counter's gates. wcD1State.env is set by wcCountedDbEnv when it wraps ACAD_DB; where that never happens (the site deployment, an academy deployment without ACAD_DB) nothing consumes the count, so the refresh must not run — round 3 spent up to one usage:writes: get a minute per isolate there (<= 1,440/isolate-day) on the production namespace */
+    const now = Date.now();
+    const today = utcDay();
+    if (wcWriteHeadroom.day === today && now - (wcWriteHeadroom.at || 0) < WC_HEADROOM_REFRESH_MS) return null;
+    /* ROUND 4 (verdict L1): the slot is CLAIMED synchronously — day and
+       at are stamped when the refresh STARTS, keeping the previous count
+       only when it belongs to the same day. Round 3 stamped day/at at
+       COMPLETION, so the throttle check (which requires day === today)
+       stayed open on a cold isolate, on a post-midnight stale cache and
+       whenever a read never landed: every request issued its own read.
+       With the claim stamped up front the proven behaviour matches the
+       claim: concurrent tails share the one in-flight read, exactly one
+       read runs per 60 s window per isolate, and a read that resolves
+       after midnight applies its count under its CLAIM day (the guard
+       below drops it if a newer claim has superseded) — wcHeadroomCount
+       therefore never carries yesterday's count into today.
+       ROUND 5 (verdict L1): the day guard alone was not enough — it
+       compares only the DAY, so within one day a first read slower
+       than the 60 s window let a second claim start, and the first
+       read's completion then overwrote the second's NEWER count with
+       its older one and moved `at` back to the first claim time
+       (reopening the throttle early). Each claim now carries a token
+       (wcHeadroomClaimSeq); a completion applies only while its token
+       is still the current claim, so completions land in claim order
+       or not at all: the count never regresses to an older read and
+       `at` never moves backwards.
+       ROUND 6 (verdict WRITER-COUNTERS-6, L1): "still the current
+       claim" was one claim too strict — a newer claim whose read
+       never completes (a dropped waitUntil, an evicted isolate)
+       discarded the earlier read when it landed a window later,
+       leaving the gate on the pre-A count for a second 60 s window
+       (past the round-4 I1 cache-lag bound). The guard now compares
+       the completing token against the last APPLIED claim
+       (appliedClaim): a completion applies when its token is
+       greater than that, and `at` becomes max(at, now). Claim
+       order is still enforced among completions that land — a lower
+       token landing after a higher one applied is dropped — but a
+       claim that never completes no longer blocks an earlier one.
+       ROUND 7 (verdict WRITER-COUNTERS-7, L1): a completion whose
+       read produced NO numeric count (u.count not a number) used
+       to apply anyway, with the claim-time `keep` as its count —
+       so a claim stamped before an older claim landed a fresher
+       count overwrote that count with its stale snapshot when it
+       landed numberless (Z applies 900 after A was stamped with
+       keep 700; A lands numberless and the cache regresses to
+       700). The settlement from the kvWriteUsage source: it
+       returns a numeric count on every path this worker can
+       produce (its only doc writer, flushKvWriteSnapshot,
+       accumulates integer counters), so the fallback was
+       defensive — but a numberless completion now applies
+       NOTHING: the state keeps the freshest applied count, and
+       appliedClaim is not advanced by a read that produced no
+       usable number.
+       ROUND 8 (verdict WRITER-COUNTERS-8, M + L): a completion
+       whose read FAILED (u.readFailed — the usage read rejected
+       and the count is this isolate's pending, not a measurement)
+       is now a no-op on the same terms: nothing applies and the
+       applied claim does not advance. Round 7's I1 disposition
+       (record-only, on a per-isolate bound argument) was rejected
+       by the verdict: the caps are per-isolate, not account-wide,
+       so they do not bound the total against the account cap.
+       The numeric test is also tightened from typeof number to a
+       FINITE, NON-NEGATIVE count — NaN and a hand-edited negative
+       count no longer pass the guard.
+       ROUND 9 (verdict WRITER-COUNTERS-9, M1): a completion that
+       does not apply now RECORDS the failure (fails + 1 on the
+       current state, under the same day + appliedClaim guard, so
+       a stale claim's failure cannot corrupt a newer state), and
+       a successful apply stamps the measurement metadata —
+       okAt (this claim's time), fails reset to 0, and tallyBase
+       (this isolate's counted-write tally at claim time).
+       wcHeadroomCount pairs the applied count with that base:
+       the count it returns is the measurement plus every write
+       this isolate has landed since, until the staleness bound
+       (WC_HEADROOM_MAX_FAILS consecutive failures, or a
+       measurement older than WC_HEADROOM_STALE_MS) makes it
+       treat the count as unknown and fail the gate closed. */
+    const keep = (wcWriteHeadroom.day === today) ? (wcWriteHeadroom.count || 0) : 0;
+    const claim = ++wcHeadroomClaimSeq; /* ROUND 5 (verdict L1): this claim's token */
+    const keepMeta = (wcWriteHeadroom.day === today) ? wcWriteHeadroom : null; /* ROUND 9: a same-day claim carries the measurement metadata (okAt / fails / tallyBase) over; a new day starts them fresh (tallyBase = the tally so far today) */
+    wcWriteHeadroom = { day: today, count: keep, at: now, claim: claim, appliedClaim: wcWriteHeadroom.appliedClaim || 0, okAt: keepMeta ? (keepMeta.okAt || 0) : 0, fails: keepMeta ? (keepMeta.fails || 0) : 0, tallyBase: keepMeta ? (keepMeta.tallyBase || 0) : wcOwnWriteTally(), pendAt: keepMeta ? (((keepMeta.claim || 0) > (keepMeta.appliedClaim || 0)) ? (keepMeta.pendAt || keepMeta.at || now) : now) : now }; /* ROUND 6: the claim stamp carries the last-applied token over. ROUND 9: ... and the last measurement's metadata (okAt / fails / tallyBase), plus pendAt — the first stamp time of the currently-unapplied claim chain (carried while a previous claim is still unapplied, reset to now when the previous claim had applied, 0 again once this claim applies) */
+    const tallyAtClaim = wcOwnWriteTally(); /* ROUND 9: this isolate's counted-write tally at claim time — if this claim's read applies, it becomes the tallyBase the frozen count is paired with. Captured at CLAIM time, so writes landing during the read itself also count in the grown delta until the next apply re-bases: a bounded overcount in the conservative (shedding) direction, self-correcting at the next successful refresh */
+    return (async function () {
+      try { const u = await kvWriteUsage(env); if (wcWriteHeadroom.day === today && claim > (wcWriteHeadroom.appliedClaim || 0)) { if (u && !u.readFailed && Number.isFinite(u.count) && u.count >= 0) wcWriteHeadroom = { day: today, count: u.count, at: Math.max(wcWriteHeadroom.at || 0, now), claim: wcWriteHeadroom.claim, appliedClaim: claim, okAt: now, fails: 0, tallyBase: tallyAtClaim, pendAt: 0 }; else wcWriteHeadroom = { day: wcWriteHeadroom.day, count: wcWriteHeadroom.count, at: wcWriteHeadroom.at, claim: wcWriteHeadroom.claim, appliedClaim: wcWriteHeadroom.appliedClaim, okAt: wcWriteHeadroom.okAt || 0, fails: (wcWriteHeadroom.fails || 0) + 1, tallyBase: wcWriteHeadroom.tallyBase || 0, pendAt: wcWriteHeadroom.pendAt || wcWriteHeadroom.at || 0 }; } } catch (e) {} /* ROUND 6 (verdict L1): apply iff this token is newer than the last APPLIED claim; at = max(at, now), so a late-landing earlier claim never moves the throttle clock back. ROUND 7 (verdict WRITER-COUNTERS-7, L1): the apply additionally requires a NUMERIC u.count — a numberless completion is a no-op (no count write, no appliedClaim advance), never a fall back to the claim-time keep. ROUND 8 (verdict WRITER-COUNTERS-8, M + L): the apply additionally requires !u.readFailed (a rejected read applies nothing — its count is this isolate's pending, not a measurement) and a FINITE, NON-NEGATIVE count (Number.isFinite + >= 0 replaces the bare typeof test, which accepted NaN and negative counts). ROUND 9 (verdict WRITER-COUNTERS-9, M1): an apply now also stamps okAt / fails: 0 / tallyBase: tallyAtClaim, and a completion that does not apply RECORDS the failure (fails + 1, above) instead of vanishing — the two facts wcHeadroomCount's staleness bound reads */
+    })();
+  } catch (e) { return null; }
+}
+/* ROUND 4 (verdict M3): in-memory tally of this isolate's LANDED
+   counter puts — usage:d1c: flush puts and rollover snapshot puts
+   only (the usage:writes: doc flush belongs to the shared Stage-3
+   counter, not to this pack). Round 3's canary kill threshold read
+   the monitor's family 'usage', but kvWriteFamilyOf files EVERY
+   usage:* key under 'usage' (usage:lists: and any other usage:*
+   writer included), and the per-isolate d1c key is overwritten, so
+   'keys' is an isolate count, not a put count: the threshold could
+   not be measured as written. The tally rides d1WriteUsage's bridge
+   payload (field counterPuts) and the redefined canary is stated in
+   DESIGN's round-4 addendum. Per-isolate by construction — the
+   bridge is served by one isolate, and the threshold is defined per
+   isolate accordingly. */
+function wcD1NoteLandedPut() {
+  try { const d = utcDay(); if (wcD1State.putTallyDay !== d) { wcD1State.putTallyDay = d; wcD1State.putTally = 0; } wcD1State.putTally++; } catch (e) {}
+}
+function wcD1ChainSnapshotPut(day, tablesSnap, anonSnap) {
+  const env = wcD1State.env;
+  if (!env || !env.LEADS || typeof env.LEADS.put !== 'function') return;
+  if (typeof env.__kvLeft === 'function') return;
+  /* ROUND 3 (verdict M2): the snapshot is STAGED as pending and leaves
+     wcD1State.pendingSnapshots only when its put LANDS. Round 2 chained
+     a single attempt whose catch (e) {} swallowed a failure, so a
+     failed snapshot lost the old day's tail for good (up to 24
+     statements uncounted). The staged copies survive the day-state
+     reset in wcD1Bump, so the cumulative state is never cleared
+     unlanded. Retries ride wcD1QueuePendingSnapshots — driven here,
+     by the fetch tail and by every wcD1Flush queue; the put is the
+     day's full cumulative under the day's own key, so a retry is
+     idempotent. Not headroom-gated (see the gate block above).
+     ROUND 4 (verdict L3): retries are rate-limited — each entry
+     carries lastAttemptAt and wcD1QueuePendingSnapshots attempts it
+     at most once per WC_D1_SNAPSHOT_RETRY_MS (60 s), and an entry
+     whose day is more than WC_D1_CUM_TTL (8 days) past is dropped
+     instead of retried forever. Round 3 had neither:
+     during a KV outage every driver spent a failing put per staged
+     day per request.
+     ROUND 5 (verdict L2): the drop is a DELIBERATE CAP on retries,
+     not a readability fact — round 4's wording claimed a late put
+     "could never be read back", but the key's expirationTtl runs
+     from the PUT time (a put landing on the last day would live a
+     further 8 days), and the only production reader (d1WriteUsage,
+     via the academy bridge) ever reads the CURRENT day. The honest
+     statement is the trade-off: past 8 days the entry is abandoned,
+     and that day's counts — whose only record the snapshot is —
+     are lost with it. */
+  let staged = false;
+  for (const e of wcD1State.pendingSnapshots) if (e && e.day === day) staged = true;
+  if (!staged) wcD1State.pendingSnapshots.push({ day: day, tables: tablesSnap, anon: anonSnap, inFlight: false, lastAttemptAt: 0 });
+  wcD1QueuePendingSnapshots(env);
+}
+function wcD1QueuePendingSnapshots(env) {
+  try {
+    if (!env || !env.LEADS || typeof env.LEADS.put !== 'function') return;
+    if (typeof env.__kvLeft === 'function') return;
+    for (const entry of wcD1State.pendingSnapshots.slice()) { /* ROUND 4: iterate a copy — the TTL drop below splices the live array synchronously, which would skip the next entry */
+      if (!entry || entry.inFlight) continue;
+      const dayMs = Date.parse(String(entry.day || '') + 'T00:00:00.000Z');
+      if (isFinite(dayMs) && (Date.now() - dayMs) > WC_D1_CUM_TTL * 1000) { const di = wcD1State.pendingSnapshots.indexOf(entry); if (di >= 0) wcD1State.pendingSnapshots.splice(di, 1); continue; } /* ROUND 4 (verdict L3) + ROUND 5 (verdict L2): the entry's day is more than 8 days past — dropped as a DELIBERATE CAP on retries (it discards the only record of that day's counts), not because a late put would be unreadable: expirationTtl runs from the put time and the bridge reader reads only the current day — see the staging comment at wcD1ChainSnapshotPut */
+      if (entry.lastAttemptAt && (Date.now() - entry.lastAttemptAt) < WC_D1_SNAPSHOT_RETRY_MS) continue; /* ROUND 4 (verdict L3): minimum retry interval — the staging call, every flush queue and every fetch tail all drive this loop, so without it a KV outage costs one failing put per staged day per request */
+      entry.inFlight = true; /* set synchronously at queue time (the round-2 High discipline): later drivers coalesce instead of queueing a second attempt */
+      entry.lastAttemptAt = Date.now(); /* ROUND 4 (verdict L3): the attempt stamps the retry clock at queue time, landed or not */
+      const key = 'usage:d1c:' + entry.day + ':' + wcD1Iso();
+      const body = JSON.stringify({ day: entry.day, at: new Date().toISOString(), tables: entry.tables, unknownAnon: entry.anon });
+      wcD1State.chain = wcD1State.chain.then(async function () {
+        try {
+          await env.LEADS.put(key, body, { expirationTtl: WC_D1_CUM_TTL });
+          wcD1State.lastPutAt = Date.now();
+          wcD1NoteLandedPut(); /* ROUND 4 (verdict M3): a landed snapshot put counts in the counter-put tally */
+          const i = wcD1State.pendingSnapshots.indexOf(entry);
+          if (i >= 0) wcD1State.pendingSnapshots.splice(i, 1);
+        } catch (e) { /* stays staged: retried by a later driver, at most once per WC_D1_SNAPSHOT_RETRY_MS (verdict L3) */ }
+        finally { entry.inFlight = false; }
+      });
+    }
+  } catch (e) {}
+}
+function wcD1Bump(cls, result, mode) {
+  try {
+    if (!cls) return;
+    const day = utcDay();
+    if (wcD1State.day !== day) {
+      const oldDay = wcD1State.day;
+      const hasOld = !!oldDay && (wcD1State.pendingStmt > 0 || Object.keys(wcD1State.cumTables).length > 0 || wcD1State.unknownAnon > 0);
+      const snapTables = hasOld ? wcD1CopyTables(wcD1State.cumTables) : null;
+      const snapAnon = wcD1State.unknownAnon;
+      wcD1State.day = day; wcD1State.cumTables = {}; wcD1State.flushedTables = {};
+      wcD1State.pendingStmt = 0; wcD1State.unknownAnon = 0; wcD1State.flushedUnknownAnon = 0;
+      if (hasOld) { try { wcD1ChainSnapshotPut(oldDay, snapTables, snapAnon); } catch (e) {} }
+    }
+    if (cls.unknown) {
+      wcD1State.unknownAnon++;
+      wcD1State.pendingStmt++;
+    } else if (cls.table) {
+      let e = wcD1State.cumTables[cls.table];
+      if (!e) e = wcD1State.cumTables[cls.table] = { stmt: 0, rows: 0, unknown: 0 };
+      e.stmt++;
+      wcD1State.pendingStmt++;
+      if (mode === 'unknown') { e.unknown++; }
+      else {
+        const rw = (result && result.meta && typeof result.meta.rows_written === 'number') ? result.meta.rows_written : NaN;
+        if (isFinite(rw)) e.rows += rw; else e.unknown++;
+      }
+    } else return;
+    if (wcD1State.pendingStmt >= WC_D1_FLUSH_EVERY && wcD1State.env && typeof wcD1State.env.__kvLeft !== 'function') wcD1Flush(wcD1State.env);
+  } catch (e) {}
+}
+function wcD1Flush(env, kind) {
+  try {
+    if (!env || !env.LEADS || typeof env.LEADS.put !== 'function') return wcD1State.chain;
+    if (typeof env.__kvLeft === 'function') return wcD1State.chain; /* counted env: never spend its budget on counter flushes */
+    try { wcD1QueuePendingSnapshots(env); } catch (e) {} /* ROUND 3 (verdict M2): every flush queue also drives staged rollover-snapshot retries */
+    if (kind !== 'debounce' && wcHeadroomCount() >= WC_HEADROOM_FLUSH_SHED) return wcD1State.chain; /* ROUND 3 (verdict M1(a)): the pool is nearly exhausted — the threshold flush sheds; the statements stay in the unflushed remainder (floor intact). ROUND 4 (verdict M2) wording correction: the counted total is cumulative within the UTC day, so the count does NOT recover within the day — the shed lasts until the 00:00 UTC reset, when the ungated rollover snapshot lands the old day's cumulative */
+    if (wcD1State.pendingStmt === 0) return wcD1State.chain;
+    if (wcD1State.flushInFlight) return wcD1State.chain; /* ROUND 2 (verdict High): a flush is already queued or running — it snapshots at run time, re-derives its delta before putting, and re-queues itself after a landed put while the threshold is still crossed, so extra triggers coalesce instead of each queueing a full put (round-1 bytes: 76 puts per 100-statement batch at 30 ms latency) */
+    const keyDay = wcD1State.day || utcDay();
+    wcD1State.flushInFlight = true;
+    wcD1State.chain = wcD1State.chain.then(async function () {
+      let landed = false;
+      try {
+        if (wcD1State.day !== keyDay) return; /* day rolled: the rollover snapshot put already covers the old day */
+        const delta = wcD1TotalStmt(wcD1State.cumTables, wcD1State.unknownAnon) - wcD1TotalStmt(wcD1State.flushedTables, wcD1State.flushedUnknownAnon);
+        if (delta <= 0) { wcD1State.pendingStmt = 0; return; } /* an earlier queued flush already landed this cumulative — never put the same value twice */
+        if (wcHeadroomCount() >= (kind === 'debounce' ? WC_HEADROOM_DEBOUNCE_SHED : WC_HEADROOM_FLUSH_SHED)) return; /* ROUND 3 (verdict M1(a)): re-checked at run time against the freshest cached count — shed WITHOUT touching flushed state or pendingStmt, so the next trigger re-puts the same cumulative. ROUND 4 (verdict I3), stated where the thresholds live: the line follows the flush's KIND, not its size — a debounce-kind closure that happens to be coalescing >= WC_D1_FLUSH_EVERY pending statements still re-checks at the 800 debounce line, not 950; the shed only delays that flush, because the next bump re-queues it (as a threshold flush, re-checked at 950). ROUND 4 (verdict M2): "next trigger" can mean the rollover — within the day the cumulative count does not fall */
+        const snapTables = wcD1CopyTables(wcD1State.cumTables);
+        const snapAnon = wcD1State.unknownAnon;
+        const key = 'usage:d1c:' + keyDay + ':' + wcD1Iso();
+        await env.LEADS.put(key, JSON.stringify({ day: keyDay, at: new Date().toISOString(), tables: snapTables, unknownAnon: snapAnon }), { expirationTtl: WC_D1_CUM_TTL });
+        landed = true;
+        wcD1NoteLandedPut(); /* ROUND 4 (verdict M3): every landed counter put (threshold or debounce) counts in the tally the canary reads */
+        wcD1State.flushedTables = snapTables;
+        wcD1State.flushedUnknownAnon = snapAnon;
+        wcD1State.lastPutAt = Date.now();
+        if (kind === 'debounce') { wcD1State.lastDebounceAt = wcD1State.lastPutAt; if (wcD1State.debounceDay === keyDay) wcD1State.debounceCount++; else { wcD1State.debounceDay = keyDay; wcD1State.debounceCount = 1; } } /* ROUND 3 (verdict M1(b)): only a LANDED debounce put stamps the hourly interval and the daily cap counters */
+        wcD1State.pendingStmt = Math.max(0, wcD1TotalStmt(wcD1State.cumTables, wcD1State.unknownAnon) - wcD1TotalStmt(wcD1State.flushedTables, wcD1State.flushedUnknownAnon));
+      } catch (e) { /* put failure: change NOTHING — the next trigger re-puts the same cumulative value */ }
+      finally {
+        wcD1State.flushInFlight = false;
+        if (landed && wcD1State.day === keyDay && wcD1State.pendingStmt >= WC_D1_FLUSH_EVERY) { try { wcD1Flush(env); } catch (e) {} } /* statements that crossed the threshold while this put was in flight queue exactly one follow-up flush; a FAILED put never re-queues here (no chain retry loop) — its retry rides the next bump, debounce or scheduled trigger */
+      }
+    });
+    return wcD1State.chain;
+  } catch (e) { return wcD1State.chain; }
+}
+/* ROUND 2 (verdict N2 open concern) + ROUND 3 (verdict M1): debounced
+   tail flush. The academy deployment ships WITHOUT a [triggers] block
+   (wrangler.academy.toml), so scheduled() never runs there and the
+   25-statement threshold was the ONLY flush path: an isolate evicted
+   with a sub-threshold tail recorded nothing. The fetch tail calls
+   this once per request; it flushes when statements are pending AND
+   at least WC_D1_DEBOUNCE_MS has passed since the last LANDED put of
+   any kind (threshold, debounce or rollover — each resets the clock).
+   ROUND 3 bounds (verdict M1): (b) a LANDED debounce put starts a
+   one-hour interval (WC_D1_DEBOUNCE_MIN_INTERVAL_MS) and counts
+   toward a hard cap of WC_D1_DEBOUNCE_MAX_PER_DAY landed debounce
+   puts per isolate-day (<= 24; the hourly interval alone implies the
+   same bound, the counter keeps it under clock skew) — round 2's
+   145/day bound (1 + 86400/600) is superseded, because ten trickling
+   isolates at that bound project past the academy's 1,000-writes/day
+   cap by themselves. (a) At a last-known usage:writes: count >=
+   WC_HEADROOM_DEBOUNCE_SHED the debounce sheds outright (see the
+   headroom block at wcD1ChainSnapshotPut). lastPutAt moves only on a
+   landed put, so under a persistent KV failure each fetch retries
+   (the in-flight flag prevents pile-up); attempts under failure are
+   bounded by request rate, not by this timer — stated plainly. */
+function wcD1MaybeDebounceFlush(env) {
+  try {
+    if (!env || !env.LEADS || typeof env.LEADS.put !== 'function') return false;
+    if (typeof env.__kvLeft === 'function') return false; /* counted env: never spend its budget on counter flushes */
+    if (wcD1State.pendingStmt <= 0) return false;
+    if (wcD1State.day && wcD1State.day !== utcDay()) return false; /* a stale day belongs to the rollover snapshot path, not the debounce */
+    const now = Date.now();
+    if (now - (wcD1State.lastPutAt || 0) < WC_D1_DEBOUNCE_MS) return false;
+    if (now - (wcD1State.lastDebounceAt || 0) < WC_D1_DEBOUNCE_MIN_INTERVAL_MS) return false; /* ROUND 3 (verdict M1(b)): one landed debounce put per isolate per hour */
+    if (wcD1State.debounceDay === utcDay() && wcD1State.debounceCount >= WC_D1_DEBOUNCE_MAX_PER_DAY) return false; /* ROUND 3 (verdict M1(b)): hard daily cap on landed debounce puts */
+    if (wcHeadroomCount() >= WC_HEADROOM_DEBOUNCE_SHED) return false; /* ROUND 3 (verdict M1(a)): the pool is near the cap — the counter sheds its most optional write first */
+    wcD1Flush(env, 'debounce');
+    return true;
+  } catch (e) { return false; }
+}
+function wcD1WrapStmt(stmt, cls) {
+  if (!stmt || typeof stmt !== 'object') return stmt;
+  const wrapMethod = function (name) {
+    return function () {
+      let r;
+      try { r = stmt[name].apply(stmt, arguments); }
+      catch (e) { try { wcD1Bump(cls, null, 'unknown'); } catch (e2) {} throw e; }
+      const mode = (name === 'first' || name === 'raw') ? 'unknown' : 'rows';
+      if (r && typeof r.then === 'function') return r.then(function (res) { wcD1Bump(cls, res, mode); return res; }, function (err) { wcD1Bump(cls, null, 'unknown'); throw err; });
+      wcD1Bump(cls, r, mode);
+      return r;
+    };
+  };
+  const target = {
+    bind: function () { const b = stmt.bind.apply(stmt, arguments); return wcD1WrapStmt(b, cls); },
+    run: wrapMethod('run'), first: wrapMethod('first'), all: wrapMethod('all'), raw: wrapMethod('raw')
+  };
+  const wrapped = new Proxy(target, {
+    get: function (t, p) {
+      if (p in t) return t[p];
+      const v = Reflect.get(stmt, p, stmt);
+      return typeof v === 'function' ? v.bind(stmt) : v;
+    }
+  });
+  try { wcD1StmtClass.set(wrapped, cls); wcD1StmtReal.set(wrapped, stmt); } catch (e) {}
+  return wrapped;
+}
+function wcD1BumpBatchOk(arr, res) {
+  try {
+    if (!Array.isArray(arr)) return;
+    for (let i = 0; i < arr.length; i++) {
+      const c = wcD1StmtClass.get(arr[i]);
+      if (c) wcD1Bump(c, Array.isArray(res) ? res[i] : null, 'rows');
+    }
+  } catch (e) {}
+}
+function wcD1BumpBatchUnknown(arr) {
+  try {
+    if (!Array.isArray(arr)) return;
+    for (let i = 0; i < arr.length; i++) {
+      const c = wcD1StmtClass.get(arr[i]);
+      if (c) wcD1Bump(c, null, 'unknown');
+    }
+  } catch (e) {}
+}
+function wcD1BumpExec(sql) {
+  try {
+    if (typeof sql !== 'string') return;
+    for (const line of sql.split(';')) { const c = wcD1Classify(line); if (c) wcD1Bump(c, null, 'unknown'); }
+  } catch (e) {}
+}
+function wcD1WrapDbLike(real) {
+  const target = {
+    prepare: function (sql) {
+      const stmt = real.prepare.apply(real, arguments);
+      let cls = null;
+      try { cls = wcD1Classify(sql); if (stmt && typeof stmt === 'object') wcD1StmtClass.set(stmt, cls); } catch (e) {}
+      return cls ? wcD1WrapStmt(stmt, cls) : stmt;
+    },
+    batch: function (arr) {
+      let realArr = arr;
+      try { if (Array.isArray(arr)) realArr = arr.map(function (st) { return wcD1StmtReal.get(st) || st; }); } catch (e) {}
+      let r;
+      try { r = real.batch.apply(real, [realArr]); }
+      catch (e) { wcD1BumpBatchUnknown(arr); throw e; }
+      if (r && typeof r.then === 'function') return r.then(function (res) { wcD1BumpBatchOk(arr, res); return res; }, function (err) { wcD1BumpBatchUnknown(arr); throw err; });
+      wcD1BumpBatchOk(arr, r);
+      return r;
+    },
+    exec: function (sql) {
+      let r;
+      try { r = real.exec.apply(real, arguments); }
+      catch (e) { wcD1BumpExec(sql); throw e; }
+      if (r && typeof r.then === 'function') return r.then(function (res) { wcD1BumpExec(sql); return res; }, function (err) { wcD1BumpExec(sql); throw err; });
+      wcD1BumpExec(sql);
+      return r;
+    }
+  };
+  if (typeof real.withSession === 'function') {
+    target.withSession = function () {
+      const sess = real.withSession.apply(real, arguments);
+      return (sess && typeof sess === 'object' && typeof sess.prepare === 'function') ? wcD1WrapDbLike(sess) : sess;
+    };
+  }
+  const wrapped = new Proxy(target, {
+    get: function (t, p) {
+      if (p in t) return t[p];
+      const v = Reflect.get(real, p, real);
+      return typeof v === 'function' ? v.bind(real) : v;
+    }
+  });
+  return wrapped;
+}
+function wcCountedDbEnv(env) {
+  if (!env || typeof env !== 'object') return env;
+  const db = env.ACAD_DB;
+  if (!db || typeof db !== 'object' || typeof db.prepare !== 'function') return env;
+  if (env.__wcDbCounted) return env;
+  let wrapped = wcD1CountedBindings.get(db);
+  if (!wrapped) {
+    wrapped = wcD1WrapDbLike(db);
+    wcD1CountedBindings.set(db, wrapped);
+  }
+  try { wcD1State.env = env; } catch (e) {}
+  return Object.assign({}, env, { ACAD_DB: wrapped, __wcDbCounted: true });
+}
+/* Pack WRITER-COUNTERS FIX ROUND: D1 read — cumulative keys for the day
+   (listed, then gotten in PARALLEL chunks of 50) summed, plus this
+   isolate's unflushed remainder. Read-only: list/get only. N1 rule: when
+   this deployment cannot see the database (env.ACAD_DB absent) AND no
+   cumulative keys were found AND this isolate holds nothing for the
+   day, return null — never a fabricated zero. A failed key list also
+   returns null; a failed individual get sets stale:true and is skipped.
+   ROUND 2 (verdict N1 note): the return also carries keys (how many
+   cumulative keys the sum rests on) and lowConfidence — true when the
+   total is 0 AND the key list was empty, i.e. the zero rests on an
+   empty list rather than on summed keys (no isolate has flushed yet,
+   or flushes are not landing); a reader must not present that zero
+   as a measured zero.
+   ROUND 3 (verdict L2): lowConfidence is true whenever the key list
+   is empty — not only when the total is also 0. A read whose only
+   content is this isolate's unflushed remainder (keys 0, totalStmt
+   > 0, totalRows possibly 0) was unflagged before, so the monitor
+   showed its 0 as a headline measured zero; now the flag is set and
+   the monitor entry reports state 'unknown' with used null.
+   ROUND 4 (verdict M2 + M3): today's read also carries shedding
+   (the cached headroom count is at/above the 800 debounce shed line,
+   so this isolate's counter is shedding its optional flushes until
+   the 00:00 UTC reset), headroomCount (that cached count itself)
+   and counterPuts (this isolate's in-memory tally of LANDED counter
+   puts today — the only surface from which counter puts can be
+   counted at all: the KV census files every usage:* key under the
+   family 'usage', and the d1c keys are per-isolate overwrites, not
+   a put count). For a past-day read shedding is false, headroomCount
+   and counterPuts are null — never a fabricated figure.
+   ROUND 5 (verdict M1): the shed surface is TWO-LEVEL — the return
+   also carries shedLevel: 'debounce' when the count is at/above
+   WC_HEADROOM_DEBOUNCE_SHED but below WC_HEADROOM_FLUSH_SHED (only
+   the debounce sheds; threshold flushes still land), 'full' at/
+   above WC_HEADROOM_FLUSH_SHED (no counter put lands), null below
+   800 and on past-day reads. Round 4's boolean alone claimed the
+   full shed from 800.
+   ROUND 10 (verdict WRITER-COUNTERS-10, M2): the return also
+   carries headroomUnknown — true when today's headroom figure
+   is the FAIL-CLOSED posture (wcHeadroomFailClosed), in which
+   case headroomCount is null: round 9's wcHeadroomCount comment
+   claimed this function "reports it as such", but the payload
+   carried the posture figure 1000 as headroomCount and the
+   monitor printed it as a measured count. shedding / shedLevel
+   are unchanged — in the posture the gates genuinely sit at the
+   full shed, so the LEVEL is a fact; only the COUNT was not. */
+async function d1WriteUsage(env, dayOpt) {
+  if (!env || !env.LEADS) return null;
+  const day = (typeof dayOpt === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dayOpt)) ? dayOpt : utcDay();
+  let keys = [];
+  try {
+    let cursor;
+    do {
+      const page = await env.LEADS.list({ prefix: 'usage:d1c:' + day + ':', limit: 1000, cursor: cursor });
+      for (const k of page.keys) { const n = String((k && k.name) || ''); if (n) keys.push(n); }
+      cursor = page.list_complete ? undefined : page.cursor;
+    } while (cursor);
+  } catch (e) { return null; }
+  const tables = {};
+  let anonTotal = 0;
+  let stale = false;
+  const addTables = function (src, anon) {
+    if (src && typeof src === 'object') {
+      for (const t of Object.keys(src)) {
+        if (t === '__proto__' || t === 'constructor' || t === 'prototype') continue;
+        const e = src[t];
+        if (!e || typeof e !== 'object') continue;
+        const cur = tables[t] || { stmt: 0, rows: 0, unknown: 0 };
+        const s = Number(e.stmt), r = Number(e.rows), u = Number(e.unknown);
+        if (isFinite(s) && s > 0) cur.stmt += Math.floor(s);
+        if (isFinite(r)) cur.rows += r;
+        if (isFinite(u) && u > 0) cur.unknown += Math.floor(u);
+        tables[t] = cur;
+      }
+    }
+    const a = Number(anon);
+    if (isFinite(a) && a > 0) anonTotal += Math.floor(a);
+  };
+  for (let i = 0; i < keys.length; i += 50) {
+    const chunk = keys.slice(i, i + 50);
+    const vals = await Promise.all(chunk.map(async function (name) {
+      try { return await env.LEADS.get(name, { type: 'json' }); }
+      catch (e) { stale = true; return null; }
+    }));
+    for (const v of vals) { if (v && typeof v === 'object' && !Array.isArray(v)) addTables(v.tables, v.unknownAnon); }
+  }
+  if (wcD1State.day === day) {
+    const rem = {};
+    for (const t of Object.keys(wcD1State.cumTables)) {
+      const c = wcD1State.cumTables[t] || {};
+      const f = wcD1State.flushedTables[t] || {};
+      const d = { stmt: (Number(c.stmt) || 0) - (Number(f.stmt) || 0), rows: (Number(c.rows) || 0) - (Number(f.rows) || 0), unknown: (Number(c.unknown) || 0) - (Number(f.unknown) || 0) };
+      if (d.stmt > 0 || d.rows > 0 || d.unknown > 0) rem[t] = { stmt: Math.max(0, d.stmt), rows: Math.max(0, d.rows), unknown: Math.max(0, d.unknown) };
+    }
+    addTables(rem, Math.max(0, wcD1State.unknownAnon - wcD1State.flushedUnknownAnon));
+  }
+  const hasIsolate = wcD1State.day === day && (wcD1State.pendingStmt > 0 || Object.keys(wcD1State.cumTables).length > 0 || wcD1State.unknownAnon > 0);
+  if (!env.ACAD_DB && keys.length === 0 && !hasIsolate) return null;
+  let totalStmt = anonTotal, totalRows = 0, rowsUnknown = anonTotal;
+  for (const t of Object.keys(tables)) { totalStmt += tables[t].stmt; totalRows += tables[t].rows; rowsUnknown += tables[t].unknown; }
+  const isToday = (day === utcDay());
+  const hc5 = isToday ? wcHeadroomCount() : null;
+  const hcUnknown = isToday ? wcHeadroomFailClosed() : false; /* ROUND 10 (verdict M2): the fail-closed posture is reported AS a posture — headroomCount null + headroomUnknown, never the posture figure as a count */
+  return { day: day, tables: tables, totalStmt: totalStmt, totalRows: totalRows, rowsUnknown: rowsUnknown, stale: stale, keys: keys.length, lowConfidence: (keys.length === 0), shedding: isToday ? (hc5 >= WC_HEADROOM_DEBOUNCE_SHED) : false, shedLevel: isToday ? (hc5 >= WC_HEADROOM_FLUSH_SHED ? 'full' : (hc5 >= WC_HEADROOM_DEBOUNCE_SHED ? 'debounce' : null)) : null, headroomCount: hcUnknown ? null : hc5, headroomUnknown: hcUnknown, counterPuts: isToday ? ((wcD1State.putTallyDay === day) ? wcD1State.putTally : 0) : null };
+}
+/* Pack WRITER-COUNTERS ROUND 2 + ROUND 3: fetch-tail hook for both
+   write counters. (a) Debounce: land a pending D1 tail when the
+   debounce window has passed (wcD1MaybeDebounceFlush — the academy
+   deployment has no [triggers], so without this a sub-threshold tail
+   could sit until eviction). (b) Rollover retries: drive any staged
+   pending snapshot (wcD1QueuePendingSnapshots — ROUND 3, verdict M2).
+   (c) Headroom: refresh the cached usage:writes: count the M1 gates
+   read (wcRefreshWriteHeadroom — ROUND 3). (d) Lifecycle: register
+   both counters' flush chains with ctx.waitUntil — the Q3/F2
+   rollover snapshot puts are chained from bump paths that never see
+   ctx, so before this hook nothing kept the isolate alive for them
+   past the response. ROUND 3 (verdict L1): the registered promise
+   LOOPS UNTIL THE CHAIN IS IDLE (wcChainIdlePromise) — round 2
+   registered the chain value existing at request end, and a requeue
+   appended by a flush's finally after that snapshot was not covered
+   by it, so an eviction at that point could still cut the requeued
+   put. Both chains never reject (every flush body catches
+   internally), so waitUntil cannot surface an unhandled rejection.
+   A hard isolate eviction can still cut a put; the deploy gate
+   carries a live-runtime canary for exactly this landing. The
+   wrapper calls this hook from a finally (ROUND 3, verdict I1), so
+   it runs on every exit path of the fetch handler. */
+function wcChainIdlePromise(getChain) {
+  return (async function () {
+    let prev = null;
+    for (let n = 0; n < 1000; n++) { /* the cap is a safety valve only: each pass awaits at least one real flush link, and the chain grows only from bounded flush queueing */
+      let cur;
+      try { cur = getChain(); } catch (e) { return; }
+      if (cur === prev) return; /* the chain did not move while we awaited it: idle */
+      prev = cur;
+      try { await cur; } catch (e) {}
+    }
+  })();
+}
+function wcCountersFetchTail(env, ctx) {
+  try { if (wcD1State.env) wcD1MaybeDebounceFlush(wcD1State.env); } catch (e) {}
+  try { if (wcD1State.env) wcD1QueuePendingSnapshots(wcD1State.env); } catch (e) {}
+  try {
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      try { const rp = wcRefreshWriteHeadroom(env); if (rp) ctx.waitUntil(rp); } catch (e) {}
+      try { ctx.waitUntil(wcChainIdlePromise(function () { return kvWriteState.chain; })); } catch (e) {}
+      try { ctx.waitUntil(wcChainIdlePromise(function () { return wcD1State.chain; })); } catch (e) {}
+    } else {
+      try { wcRefreshWriteHeadroom(env); } catch (e) {}
+    }
+  } catch (e) {}
+}
+
 // ---- automatic whole-site backup (Cloudflare cron trigger) ----
 // Erfan's rule (2026-10-23): from 2026-12-01 the worker backs ITSELF up
 // nightly with zero human or agent involvement — a full dump of the LEADS
@@ -31892,6 +32837,7 @@ async function handleRequest(request, env, ctx) {
       } else uout.r2 = null;
       try { const lvU = await env.LEADS.get('usage:lists:' + utcDay(), { type: 'json' }); uout.kvListsToday = (typeof lvU === 'number') ? lvU : ((lvU && typeof lvU.count === 'number') ? lvU.count : 0); } catch (e) { uout.kvListsToday = null; }
       try { const b2u = await academyB2Cfg(env); uout.b2 = { configured: !!(b2u && b2u.keyId && b2u.appKey) }; } catch (e) { uout.b2 = { configured: false }; } // Pack R8-U13FIX2: merged view
+      try { uout.d1writes = await d1WriteUsage(env); } catch (e) { uout.d1writes = null; } /* Pack WRITER-COUNTERS FIX ROUND (N1): the academy's own D1 write count rides this read-only bridge payload (d1WriteUsage performs only list/get); null on failure, never a fabricated zero */
       return json(uout, 200, origin);
     }
     /* Pack R2MigProxy (2026-11-12): R2 migration, INTERNAL family —
@@ -45239,7 +46185,10 @@ async function handleRequest(request, env, ctx) {
 
 export default {
   async fetch(request, env, ctx) {
+    try { /* Pack WRITER-COUNTERS ROUND 3 (verdict I1): the whole wrapper body runs inside try/finally so wcCountersFetchTail fires on EVERY exit path. Census of this handler, from source (round 3): exactly ONE return statement (the return resp; below, now inside the try), no throw statements in the body, and every post-preamble block already individually try-guarded — the only uncovered exits were throws from the three preamble env wraps below, which sat outside any guard. The finally also covers any early return a future edit adds to this wrapper. */
     env = countedKvEnv(env); // Pack AdvisorKvFix: write self-counter choke point (no-op on academy scope)
+    env = wcAcademyKvEnv(env); // Pack WRITER-COUNTERS: academy-scope KV counting (pass-through on site scope)
+    env = wcCountedDbEnv(env); // Pack WRITER-COUNTERS: D1 write counters (inert without env.ACAD_DB)
     /* Pack W-SAFETY-FIX (D1): stamp THIS request's hostname onto the
        per-request env copy (countedKvEnv returns a fresh shallow copy
        per fetch on the site scope, so concurrent requests do not
@@ -45299,6 +46248,7 @@ export default {
       }
     } catch (e) {}
     return resp;
+    } finally { try { wcCountersFetchTail(env, ctx); } catch (e) {} } /* Pack WRITER-COUNTERS ROUND 2 (Q3/F2 + N2), moved by ROUND 3 (verdict I1): the tail — debounce-flush a pending D1 tail (the academy deployment has no cron), staged-snapshot retries, the headroom refresh, and the chain-idle ctx.waitUntil registrations — runs from finally, so rollover snapshot puts chained during this request are covered on every exit path, not only the normal return */
   },
   // Pack E (R-03 N2/L4): ONE sequential chain instead of four
   // concurrent waitUntil blocks — the jobs share the invocation's
@@ -45313,11 +46263,13 @@ export default {
   // idxReconcile's 23h guard is still claimed before its work.)
   async scheduled(event, env, ctx) {
     env = countedKvEnv(env); // Pack AdvisorKvFix: write self-counter choke point (no-op on academy scope)
+    env = wcAcademyKvEnv(env); // Pack WRITER-COUNTERS: academy-scope KV counting (pass-through on site scope)
+    env = wcCountedDbEnv(env); // Pack WRITER-COUNTERS: D1 write counters (inert without env.ACAD_DB)
     /* Free Split (2026-11-10): the ACADEMY deployment ships WITHOUT a
        [triggers] block, and even if one were added by mistake its
        scheduled bundle (folds, automations, reconcile, backup) is
        site-side machinery — no-op outright. */
-    if (scopeOf(env) === 'academy') return;
+    if (scopeOf(env) === 'academy') { try { await wcD1Flush(env); } catch (e) { console.error(e); } return; } /* Pack WRITER-COUNTERS FIX ROUND: the academy scheduled bundle otherwise no-ops outright (Free Split note below); its D1 counters still flush here (cumulative usage:d1c key — the fold is gone, verdict Q4) */
     const cronStr = (event && typeof event.cron === 'string') ? event.cron : '';
     const minuteField = cronStr ? cronStr.trim().split(/\s+/)[0] : '';
     const fixedMinute = /^\d+$/.test(minuteField) ? parseInt(minuteField, 10) : null;
@@ -45344,6 +46296,7 @@ export default {
          00:00–01:00 UTC (the reset hour). */
       try { await siteSpillDrip(env); } catch (e) { console.error(e); }
       try { await ebBrainUseFlush(env); } catch (e) {} /* PACK-A: land buffered brain accounting at the end of every scheduled run (reads through ebBrainConsumerGet are unaffected) */
+      try { await wcD1Flush(env); } catch (e) {} /* Pack WRITER-COUNTERS: land this isolate's pending D1 delta at the end of the watchdog run (flush only — the fold stays in the nightly chain) */
     })()); return; }
     ctx.waitUntil((async function () {
       /* Pack EB-7-FIX-P0 (verdict §5): the nightly heartbeat is
@@ -45374,6 +46327,7 @@ export default {
       // outstanding 'brain:d:'/'brain:logd:' key (brainFold is the sole
       // writer of brain:usage:<day> and brain:log).
       try { await flushBrain(env); await brainFold(env); } catch (e) { console.error(e); }
+      try { await wcD1Flush(env); } catch (e) { console.error(e); } /* Pack WRITER-COUNTERS FIX ROUND: flush only — cumulative usage:d1c keys need no fold (verdict Q4) */
       // Automations (feature build 2026-10-29; Pack A runner): queue
       // saved-search alerts + viewing reminders through the shared
       // runner — lock, proven-fresh catalog, sequential isolation,
