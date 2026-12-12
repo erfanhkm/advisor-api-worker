@@ -17566,7 +17566,56 @@ function dealDeadlines(deal, today) {
   return out;
 }
 const DEAL_TASK_KEYS = ['subjects-removal', 'subjects-removal-soon', 'deposit-due', 'adjustments-review', 'funds-check', 'possession', 'title-followup'];
-async function dealSyncTasks(env, deal) {
+async function dealSyncTasks(env, deal, guard) {
+  // Pack REG-DEAL-DO-SERIALISE R3 (verdict-REG-DEAL-DO-02 M1):
+  // the OPTIONAL cancellation guard. The per-record DO passes
+  // a guard object and flips guard.live to false when its 15 s
+  // sync race times out; every write below (task put/delete,
+  // index write, Web Push) is preceded by a syncStale() check,
+  // so a timed-out sync issues NO further writes — on the R2
+  // bytes its late writes landed after a later op's sync and
+  // overwrote the newer task values (and a late push fired).
+  // A write already in flight at the flip cannot be recalled
+  // (a KV write cannot be cancelled), but it is registered on
+  // the guard (trackWrite, below) and the DO awaits its
+  // settlement — bounded by DEAL_RECORD_KV_TIMEOUT_MS —
+  // before the queue releases, so it cannot land after a
+  // later op's write (R4, verdict-REG-DEAL-DO-03 M1). Every
+  // write not yet issued is skipped. Callers that pass no
+  // guard (every route call site) get the original behaviour
+  // exactly: syncStale() is always false.
+  const syncStale = function () { return !!(guard && guard.live === false); };
+  // R4 (verdict-REG-DEAL-DO-03 M1): in-flight write tracking.
+  // Every state write below is issued through trackWrite: with
+  // a guard present it registers the write's promise on
+  // guard.inflight (clearing the registration when the write
+  // settles, if it is still the registered one), so when the
+  // DO's sync race times out, the DO can await THAT write's
+  // settlement — bounded by DEAL_RECORD_KV_TIMEOUT_MS —
+  // before the queue releases, and the write cannot land
+  // after a later op's write to the same key. Without a guard
+  // the promise is returned untouched: the route call sites'
+  // behaviour is the base's, byte for byte. The writes inside
+  // this function are awaited in sequence, so at most one is
+  // ever in flight.
+  // R5 (verdict-REG-DEAL-DO-04 I1): the guarded path first
+  // wraps the write in Promise.resolve(p) before registering
+  // it. Verify-first on the base bytes: siteKvPut,
+  // siteKvDelete, idxAdd and idxRemove are all async function
+  // declarations, so each ALWAYS returns a native promise,
+  // and Promise.resolve of a native promise returns that same
+  // promise object — the wrap is behaviour-identical on the
+  // real bytes (same registered object, same identity check,
+  // same return value) and makes the assumption explicit
+  // instead of silent.
+  const trackWrite = function (p) {
+    if (!guard) return p;
+    p = Promise.resolve(p);
+    guard.inflight = p;
+    const clearInflight = function () { if (guard.inflight === p) guard.inflight = null; };
+    p.then(clearInflight, clearInflight);
+    return p;
+  };
   // Materialise the engine's deadlines as ordinary tasks (rule:'deal')
   // so Today / Follow-ups surface them unchanged. Done tasks are never
   // touched; a moved date updates the open task; a vanished deadline
@@ -17588,21 +17637,22 @@ async function dealSyncTasks(env, deal) {
     seen[t.id] = 1;
     if (t.done) continue;
     const w = want[t.id];
-    if (!w) { await siteKvDelete(env, 'task:' + t.id); await idxRemove(env, 'tasks', t.id); continue; }
-    if (t.due !== w.date || t.email !== email) { t.due = w.date; t.email = email; t.text = 'Deal deadline: ' + w.label + ' — ' + addr; await siteKvPut(env, 'task:' + t.id, JSON.stringify(t)); }
+    if (!w) { if (syncStale()) return deal; await trackWrite(siteKvDelete(env, 'task:' + t.id)); if (syncStale()) return deal; await trackWrite(idxRemove(env, 'tasks', t.id)); continue; }
+    if (t.due !== w.date || t.email !== email) { if (syncStale()) return deal; t.due = w.date; t.email = email; t.text = 'Deal deadline: ' + w.label + ' — ' + addr; await trackWrite(siteKvPut(env, 'task:' + t.id, JSON.stringify(t))); }
   }
   for (const id of Object.keys(want)) {
     if (seen[id]) continue;
     const w = want[id];
     const t = { id: id, email: email, text: 'Deal deadline: ' + w.label + ' — ' + addr, due: w.date, done: false, created_at: new Date().toISOString(), rule: 'deal', dealId: deal.id };
-    await siteKvPut(env, 'task:' + id, JSON.stringify(t));
-    await idxAdd(env, 'tasks', id);
+    if (syncStale()) return deal; await trackWrite(siteKvPut(env, 'task:' + id, JSON.stringify(t)));
+    if (syncStale()) return deal; await trackWrite(idxAdd(env, 'tasks', id));
   }
   // One Web Push per deal when its overdue/due-today set changes.
   const hot = dealDeadlines(deal, today).filter(function (x) { return x.status !== 'upcoming' && DEAL_TASK_KEYS.indexOf(x.key) !== -1; });
   if (hot.length && deal.stage !== 'closed' && deal.stage !== 'collapsed') {
     const mark = today + '|' + hot.map(function (x) { return x.key + '@' + x.date; }).join(',');
     if (deal.pushMark !== mark) {
+      if (syncStale()) return deal;
       deal.pushMark = mark;
       try { await puNotifyPush(env, { title: 'Deal deadline — ' + addr, body: hot[0].label + ' — ' + hot[0].date + (hot.length > 1 ? ' (+' + (hot.length - 1) + ' more)' : ''), url: 'https://ehrealtybc.com/portal-9f3k7x2q.html' }); } catch (e) {}
     }
@@ -29282,6 +29332,27 @@ async function runPastClientTouches(env) {
         const pcEngTouches = JSON.parse(JSON.stringify(rec.touches || {}));
         const pcTouches0Obj = JSON.parse(pcTouches0);
         const pcChangedKeys = Object.keys(pcEngTouches).filter(function (tk) { return JSON.stringify(pcEngTouches[tk]) !== JSON.stringify(pcTouches0Obj[tk]); });
+        let pcTouchDone = false;
+        if (env && env.EB_DEAL_RECORD_DO && typeof env.EB_DEAL_RECORD_DO.get === 'function') {
+          /* Pack REG-DEAL-DO-SERIALISE: the stamp commits inside
+             the record's DO (op touch-commit) — the guard lock,
+             the re-read/rebase loop and the byte-verify below
+             are the binding-absent fallback only. An op that
+             answers applied:false with reason absent/invalidated
+             is the settled drop, exactly as the KV path treats
+             it; a failed call counts an error (the stamp is not
+             confirmed — never a silent success, charter L3) and
+             does NOT fall through to the KV commit: the
+             deterministic mail keys make a later run re-prepare
+             and re-commit. */
+          pcTouchDone = true;
+          const pcChangedMap = {};
+          for (const tk of pcChangedKeys) pcChangedMap[tk] = pcEngTouches[tk];
+          let tOut = null, tErr = false;
+          try { tOut = await dealDoCall(env, 'pclient:' + rec.id, { op: 'touch-commit', id: rec.id, changed: pcChangedMap, closing0: pcClosing0, paused0: pcPaused0 }); } catch (e) { tErr = true; }
+          if (tErr || !tOut || tOut.status !== 200 || !tOut.body || tOut.body.ok !== true) out.errors++;
+        }
+        if (!pcTouchDone) {
         let pcLockTok = null;
         for (let pcLockTry = 0; pcLockTry < 10 && !pcLockTok; pcLockTry++) { pcLockTok = await wsafGuardAcquire(env, 'pclient:' + rec.id, 15); if (!pcLockTok && pcLockTry < 9) await wsafRmwPause(700); }
         if (!pcLockTok) { out.errors++; }
@@ -29324,6 +29395,7 @@ async function runPastClientTouches(env) {
             }
             if (!pcSettled) out.errors++;
           } finally { await wsafGuardRelease(env, 'pclient:' + rec.id, pcLockTok); }
+        }
         }
       }
     } catch (e) { out.errors++; }
@@ -35436,6 +35508,566 @@ async function ebKvDayPairs(env, day) {
   return pairs;
 }
 // EBDO-END
+// DEALDO-BEGIN
+/* Pack REG-DEAL-DO-SERIALISE (2026-12-11; committed follow-up
+   to the JOINT LIVE-06+06b deploy, owner decision 2026-12-09
+   option الف): the deal-record family's writers are serialised
+   through a per-record Durable Object (class EbDealRecordDO,
+   binding EB_DEAL_RECORD_DO), on the LIVE-05 round-3 pattern.
+   This closes the two residuals the JOINT shipped as
+   explicitly accepted: GATE1-RES-L06 (deal PATCH vs the
+   pushMark persist loop) and H1-RES-1 (past-client owner
+   PATCH vs the touch engine's commit) — both the same class:
+   two writers racing one KV record across the measured
+   1,561 ms cross-request visibility bound, where no bounded
+   verify window removes the loss. Serialisation does: one DO
+   instance per record (idFromName on the record's own key)
+   performs the whole read-modify-write against its
+   strongly-consistent storage, and KV remains the published
+   projection in the settled shape the existing read paths
+   consume.
+   Writers routed here (the complete census — no other writer
+   of these families exists in this file): the deal PATCH
+   route, the deal DELETE route (the I3 existence guard,
+   below), the past-client PATCH route, and the touch
+   engine's final stamp section in runPastClientTouches.
+   Creates keep their direct puts (fresh random ids — no
+   contention to serialise), and every branch below falls
+   back to the JOINT KV code, byte for byte, when the binding
+   is absent: the unprovisioned posture, stated here and at
+   each branch — never silent. With the binding present, a
+   failed DO call NEVER falls back to KV (a fallback could
+   double-apply beside a serialised op whose outcome is
+   merely unconfirmed); the PATCH routes answer the
+   owner-decided exhaustion contract (200 + the standing
+   record + applied:false, NOT CONFIRMED APPLIED) and the
+   engine counts an honest error.
+   I3 (verdict-LIVE06-04): PATCH racing DELETE could
+   resurrect a deal — both re-reads null, the handler fell
+   back to the route-entry snapshot and put. The delete op
+   below runs in this same DO and leaves a content-free
+   tombstone; every later op refuses with not_found before
+   any read or write, so no stale snapshot can re-create the
+   record. Design record:
+   packs/ADMIN-PORTAL-AUDIT/ROUND9/REG-DEAL-DO-SERIALISE/DESIGN.md.
+   R2 fold (verdict-REG-DEAL-DO-01, APPROVE WITH NOTES
+   C0 H0 M5 L1 I8; fold record FOLD-RECORD-REG-DEAL-DO-R2.md):
+   M1 — the deal PATCH route's exhaustion re-reads now THROW
+   (a faulted read answers 503 storage_unavailable, never a
+   false 404; the fix lives in the route branch). M2 — the
+   DO's own KV writes are awaited to settlement on a timeout
+   (_kvWrite), so a late-landing put can never clobber a
+   later op's publish. M3 — the envelope keeps a ring of the
+   last 8 own-publish strings (adoption recognises any of
+   them, at any updated_at tie) and updated_at is stamped
+   DO-side, monotonic per record. M4 — dealSyncTasks is
+   raced at DEAL_RECORD_SYNC_TIMEOUT_MS inside the lock.
+   M5 — the sync runs on a clone BEFORE the op's single
+   publish (no same-key double-put; one KV write saved per
+   push-triggering PATCH). L1 — proven unreachable (the
+   engine reaches its commit section only with a non-empty
+   changed set; the proof is in the fold record), no code
+   change.
+   R3 fold (verdict-REG-DEAL-DO-02, APPROVE WITH NOTES
+   C0 H0 M1 L1 I3; fold record FOLD-RECORD-REG-DEAL-DO-R3.md):
+   M1 — the R2 sync race bounded the op but did not cancel
+   the sync: a sync stalled past the 15 s bound kept writing
+   after its op returned, and its late writes overwrote a
+   later op's newer task values (a late Web Push fired too).
+   The DO now threads a cancellation guard into dealSyncTasks
+   and flips it on the timeout; every write inside the sync
+   is preceded by a liveness check, so a timed-out sync
+   issues no further writes. L1 — the _patchDeal comment now
+   states syncFailed's true storage (a local in the op's
+   response body, discarded by the route).
+   R4 fold (verdict-REG-DEAL-DO-03, APPROVE WITH NOTES
+   C0 H0 M1 L1 I2; fold record FOLD-RECORD-REG-DEAL-DO-R4.md):
+   M1 — the R3 guard stopped writes not yet issued, but a
+   write already IN FLIGHT at the flip still landed, and
+   could land after the next op's write to the same task:
+   key (A's stale due date over B's newer one). Shape (a):
+   the guarded sync now registers every state write it
+   issues on the guard (trackWrite in dealSyncTasks), and
+   _syncTasks, after the flip, awaits that write's
+   settlement — bounded by DEAL_RECORD_KV_TIMEOUT_MS —
+   before the op returns and the queue releases. The
+   tracking exists only when a guard is passed; the route
+   call sites (two arguments each, the create site included
+   — verified this round) stay byte-for-byte the base's.
+   L1 — the timeout comments now state the true budget: the
+   caller's 30 s bounds its WAIT, not the op (the abort is
+   advisory; fetch never reads request.signal), and the
+   op's own worst case is the sum stated at
+   DEAL_RECORD_SYNC_TIMEOUT_MS. I2 — _kvWrite's unbounded
+   settlement wait is recorded in the charter's operations
+   notes; no change. */
+const DEAL_RECORD_CALL_TIMEOUT_MS = 30000; /* dealDoCall end-to-end WAIT bound (queue wait + op + body read) — a bound on the caller's wait, NOT on the op: ctl.abort() is advisory only (EbDealRecordDO.fetch never reads request.signal), so at 30 s the caller stops waiting and answers the exhaustion contract (applied:false, "not confirmed") while the op runs to completion inside the DO (L1, verdict-REG-DEAL-DO-03) */
+const DEAL_RECORD_KV_TIMEOUT_MS = 10000; /* per-KV-call bound inside the DO */
+const DEAL_RECORD_SYNC_TIMEOUT_MS = 15000; /* M4: dealSyncTasks bound inside the lock — generous for a task materialisation (normally sub-second). L1 (verdict-REG-DEAL-DO-03): the honest OP budget is a SUM, not the caller's 30 s — _load up to ~20.4 s worst case (two 10 s KV reads plus the 400 ms re-read pause) + _publish's 10 s plus its settlement wait (M2) + this 15 s sync bound (plus the R4 in-flight settlement extension, up to 10 s more) — so an op can run past 45 s, and past 55 s in the deepest corner. That is safe NOT because of the 30 s: the caller's bound only ends its own wait (the abort is advisory), and safety rests on the _q queue's order — ops still serialise, a later op simply waits — and on the exhaustion contract's wording: the caller never claims an application it did not see confirmed. */
+async function dealDoCall(env, key, payload) {
+  /* msDoCall-shaped client: binding check, AbortController,
+     end-to-end timeout race, response-shape validation. Any
+     failure throws; callers map it per §7 of the design record
+     (PATCH routes: the exhaustion contract; DELETE: 503;
+     engine: an honest error count). The abort is ADVISORY
+     (L1): it ends this caller's wait and rejects the
+     client-side fetch, but it cannot reach into the DO —
+     EbDealRecordDO.fetch never reads request.signal — so an
+     op already running completes regardless; the caller's
+     applied:false means exactly "not confirmed", and the
+     DO's queue order is what keeps that honest. */
+  if (!env || !env.EB_DEAL_RECORD_DO || typeof env.EB_DEAL_RECORD_DO.get !== 'function') throw new Error('do_unavailable');
+  const stub = env.EB_DEAL_RECORD_DO.get(env.EB_DEAL_RECORD_DO.idFromName(key));
+  const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const call = (async function () {
+    const resp = await stub.fetch('https://eb-deal-record-do/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctl ? ctl.signal : undefined });
+    return await resp.json();
+  })();
+  let out = null;
+  try { out = await msTimeout(call, DEAL_RECORD_CALL_TIMEOUT_MS); }
+  catch (e) { if (ctl) { try { ctl.abort(); } catch (e2) {} } throw e; }
+  if (!out || typeof out.status !== 'number' || !out.body) throw new Error('do_bad_response');
+  return out;
+}
+function pcApplyPatch(rec, d) {
+  /* Pack REG-DEAL-DO-SERIALISE: the past-client owner PATCH
+     mutation, extracted from the route with its semantics
+     verbatim (validation order and field rules identical to
+     the JOINT route body, which remains the binding-absent
+     fallback) so the DO op applies it to the authoritative
+     record. Returns { error: field } on a validation failure
+     (nothing applied), else { rec, cdChanged }.
+     The closingDate cycle reset: the route's L1/T3 gate
+     (reset iff the new date differs from the value originally
+     read AND from the fresh record's date) collapses here to
+     its exact serialised meaning — the record this op mutates
+     IS the fresh record, so the reset applies iff the body's
+     date differs from the authoritative record's current
+     closingDate. A same-value resend is a no-op resend: no
+     touches reset, no re-assertion (charter L1).
+     lastPreparedAt is KEPT across a reset so the 60-day
+     cadence guard still protects the client; held drafts
+     already queued are untouched (the owner reviews them in
+     the outbox). */
+  const out = JSON.parse(JSON.stringify(rec));
+  let cdChanged = false;
+  if (d.paused !== undefined) out.paused = d.paused === true;
+  if (d.notes !== undefined) out.notes = cleanText(d.notes, 1000);
+  if (d.name !== undefined) { const nm = cleanText(d.name, 120); if (!nm) return { error: 'name' }; out.name = nm; }
+  if (d.phone !== undefined) out.phone = cleanText(d.phone, 24);
+  if (d.lang !== undefined) out.lang = validLang(d.lang);
+  if (d.closingPrice !== undefined) {
+    const cp2 = Math.round(Number(d.closingPrice));
+    if (!isFinite(cp2) || cp2 < 1000 || cp2 > 100000000) return { error: 'closingPrice' };
+    out.closingPrice = cp2;
+  }
+  if (d.closingDate !== undefined) {
+    const cd = String(d.closingDate || '').slice(0, 10);
+    if (!pcParseYmd(cd) || cd < '1990-01-01' || cd > addDaysYmd(todayVancouver(), 366)) return { error: 'closingDate' };
+    if (cd !== out.closingDate) {
+      out.closingDate = cd;
+      out.touches = { lastPreparedAt: (out.touches || {}).lastPreparedAt || null, lastType: null, anniv: null, equity: null };
+      cdChanged = true;
+    }
+  }
+  if (d.property && typeof d.property === 'object') {
+    const pin2 = d.property, cur = out.property || {};
+    const num2 = function (v, max) { const n = Number(v); return isFinite(n) && n >= 0 && n <= max ? n : 0; };
+    if (pin2.address !== undefined) cur.address = cleanText(pin2.address, 200);
+    if (pin2.city !== undefined) cur.city = cleanText(pin2.city, 80);
+    if (pin2.type !== undefined) cur.type = cleanText(pin2.type, 40);
+    if (pin2.postal !== undefined) cur.postal = cleanText(pin2.postal, 10).toUpperCase();
+    if (pin2.sqft !== undefined) cur.sqft = Math.round(num2(pin2.sqft, 200000));
+    if (pin2.beds !== undefined) cur.beds = Math.round(num2(pin2.beds, 40));
+    if (pin2.baths !== undefined) cur.baths = num2(pin2.baths, 40);
+    out.property = cur;
+  }
+  return { rec: out, cdChanged: cdChanged };
+}
+export class EbDealRecordDO {
+  constructor(state, env) { this.state = state; this.env = env; this._q = null; }
+  _kv(p) { return msTimeout(p, DEAL_RECORD_KV_TIMEOUT_MS); }
+  async _kvWrite(p) {
+    /* M2 (verdict-REG-DEAL-DO-01): msTimeout RACES the promise
+       it bounds — it does not cancel it, and a KV write cannot
+       be cancelled. Releasing the queue on the race's timeout
+       would let this write land AFTER a later op's publish and
+       silently revert the projection (a lost update under a
+       200 response). So on a timeout the op waits for the
+       write's own settlement before returning: the write
+       either lands (and this op's publish stands in queue
+       order) or rejects (and the op fails honestly, storage
+       untouched). The price is queue latency on a pathological
+       write; the caller's 30 s end-to-end bound keeps that
+       visible as the exhaustion contract, never a silent
+       wedge, and DO eviction remains the platform backstop
+       for a write that never settles. */
+    try { await msTimeout(p, DEAL_RECORD_KV_TIMEOUT_MS); }
+    catch (e) {
+      if (e && e.message === 'ms_timeout') { await p; return; }
+      throw e;
+    }
+  }
+  async _syncTasks(work) {
+    /* M4 (verdict-REG-DEAL-DO-01): dealSyncTasks' own awaits
+       (the task list/gets/puts, index writes, the Web Push)
+       are NOT bounded by the per-KV-call timeout — only this
+       DO's direct KV calls are. Inside the lock an unbounded
+       sync would hold every later op on this record hostage,
+       so the sync is raced at DEAL_RECORD_SYNC_TIMEOUT_MS; a
+       timeout surfaces exactly like a sync throw (patch:
+       syncFailed; delete: sync_failed).
+       R3 (verdict-REG-DEAL-DO-02 M1): the race alone did NOT
+       stop the sync — msTimeout cannot cancel it, and on the
+       R2 bytes a sync stalled past the bound resumed after
+       its op returned and its late task writes overwrote the
+       NEXT op's newer values (a late Web Push fired too).
+       The sync now runs under a cancellation guard: the guard
+       object is threaded into dealSyncTasks (its optional
+       third parameter — every route caller passes two
+       arguments and keeps the original behaviour exactly),
+       every write the sync makes is preceded by a liveness
+       check, and on the timeout the guard flips, so the
+       stalled sync issues NO further writes. A write already
+       in flight at the flip cannot be recalled (the M2
+       limit); it is one write, issued while its op was still
+       live. The 15 s bound itself is unchanged — the guard
+       still flips at the bound. (R5 restatement, verdict-
+       REG-DEAL-DO-04 L1: the R3 sentence that stood here
+       said the queue "still releases at the bound; it does
+       not wait for the sync's settlement" — that stopped
+       being true in R4: the release now waits, bounded, on
+       the one in-flight write's settlement, as the R4
+       paragraph below states. The bound and the flip are
+       R3's; the settlement wait is this chunk's.) A sync
+       that THREW needs no flip: it
+       has already exited, and every write it issued was
+       awaited in sequence, so none is still in flight.
+       R4 (verdict-REG-DEAL-DO-03 M1): one case above was
+       still open — a write IN FLIGHT at the flip is in
+       flight precisely because it has not settled, and on
+       the R3 bytes it landed after the next op's write to
+       the same task: key (the stale due date standing until
+       the next PATCH). The guarded sync registers each
+       state write it issues on guard.inflight (trackWrite);
+       the catch below, after flipping the guard, awaits
+       that one write's settlement — bounded by
+       DEAL_RECORD_KV_TIMEOUT_MS, a bounded extension of
+       this op, NOT _kvWrite's unbounded settlement wait —
+       before rethrowing, so the queue never releases under
+       an in-flight sync write. If the write still has not
+       settled at that bound, the op returns anyway: the
+       write is beyond recall (the M2 limit, now 25 s deep),
+       and that residual is recorded in the design record
+       (§5). The write's own rejection is swallowed here:
+       the sync's await surfaces it on its side of the race,
+       and this op's posture is syncFailed either way. A
+       sync parked on a read, or between writes, has
+       inflight null (or already settled): no wait is added. */
+    const guard = { live: true };
+    try { return await msTimeout(dealSyncTasks(this.env, work, guard), DEAL_RECORD_SYNC_TIMEOUT_MS); }
+    catch (e) {
+      if (e && e.message === 'ms_timeout') {
+        guard.live = false;
+        const inflight = guard.inflight;
+        if (inflight) { try { await msTimeout(inflight, DEAL_RECORD_KV_TIMEOUT_MS); } catch (e2) {} }
+      }
+      throw e;
+    }
+  }
+  _ringOf(st) {
+    /* M3: the recent own-publish ring. Envelopes settled by
+       the R1 build carry only pub/prevPub; the ring seeds
+       from them, so the first R2 publish/load already
+       recognises both. */
+    if (st && Array.isArray(st.ring) && st.ring.length) return st.ring.slice(-8);
+    const r = [];
+    if (st && st.prevPub) r.push(st.prevPub);
+    if (st && st.pub) r.push(st.pub);
+    return r;
+  }
+  _stampMonotonic(rec, wantIso) {
+    /* M3: updated_at is stamped DO-side, monotonic per
+       record. The route captures patchTs at route entry,
+       BEFORE the op queues, so two ops can arrive with their
+       timestamps inverted; stamping the raw value would run
+       the record's updated_at backwards and widen the
+       adoption tie window. The stamp is the wanted value when
+       it is strictly newer than the authoritative record's,
+       else the authoritative value + 1 ms. */
+    const prevMs = Date.parse((rec && rec.updated_at) || '') || 0;
+    let ms = Date.parse(wantIso || '') || 0;
+    if (!ms) ms = Date.now();
+    if (ms <= prevMs) ms = prevMs + 1;
+    return new Date(ms).toISOString();
+  }
+  async fetch(request) {
+    let payload = null;
+    try { payload = await request.json(); } catch (e) {}
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return new Response(JSON.stringify({ status: 400, body: { ok: false, reason: 'bad_request' } }), { headers: { 'Content-Type': 'application/json' } });
+    const self = this;
+    /* Serialise on the SETTLEMENT of _handle itself (the
+       MarketStatsDO / EbPromiseActDO pattern): the next op on
+       this record does not begin until the previous one has
+       actually finished, so ops never run beside each other,
+       even across KV awaits. The true bound, stated honestly
+       (M4, verdict-REG-DEAL-DO-01 — this comment previously
+       claimed the queue "cannot wedge silently" on the
+       strength of the KV timeouts alone): every await inside
+       _handle is a DO storage call, a KV call bounded by the
+       per-call timeout (the DO's own writes: bounded by their
+       own settlement — M2), or dealSyncTasks under
+       DEAL_RECORD_SYNC_TIMEOUT_MS. A sync that times out
+       keeps running beside the next op, but under a dead
+       cancellation guard (R3, verdict-REG-DEAL-DO-02 M1):
+       it issues no further writes; the at-most-one write
+       already in flight at the flip is awaited to settlement
+       (bounded by DEAL_RECORD_KV_TIMEOUT_MS — R4,
+       verdict-REG-DEAL-DO-03 M1) before the timed-out op
+       returns, so it cannot land after a later op's write;
+       and its record mutations land on the discarded clone —
+       so no two writes WITHIN a single _syncTasks
+       invocation interleave on this record's families
+       (that invocation's writes are awaited in sequence,
+       so at most one of them is ever in flight), the claim
+       this queue exists to keep. Across ops the claim is
+       the narrower one the sentences above actually make,
+       not blanket serialisation (R5 qualification,
+       verdict-REG-DEAL-DO-04 L2): two _syncTasks
+       invocations CAN interleave across ops — a timed-out
+       sync keeps running beside the next op — and what
+       fences that interleave is the dead guard plus the
+       bounded settlement wait, not this queue. A KV write that never
+       settles can still hold the queue; the caller's own 30 s
+       bound makes any such hold visible as a failed call,
+       which the routes answer with the exhaustion contract —
+       never a KV double-apply — and eviction is the
+       platform's backstop. */
+    const prev = this._q || Promise.resolve();
+    const job = prev.then(function () { return self._handle(payload); }, function () { return self._handle(payload); });
+    this._q = job.then(function () {}, function () {});
+    try { const r = await job; return new Response(JSON.stringify(r), { headers: { 'Content-Type': 'application/json' } }); }
+    catch (e) { return new Response(JSON.stringify({ status: 500, body: { ok: false, reason: 'do_error' } }), { headers: { 'Content-Type': 'application/json' } }); }
+  }
+  async _handle(payload) {
+    const op = payload.op;
+    if (op === 'status') {
+      /* Storage-only (the LIVE-05 L2 shape): no KV read, so the
+         answer is never a lagging projection. The op queues
+         behind any in-flight op on this record, so a 'live'
+         answer means the previous op really completed. */
+      let st = null;
+      try { st = await this.state.storage.get('st'); } catch (e) { return { status: 500, body: { ok: false, reason: 'storage_unavailable' } }; }
+      if (!st) return { status: 200, body: { ok: true, phase: 'none' } };
+      return { status: 200, body: { ok: true, phase: st.phase || 'none', at: st.at || null } };
+    }
+    const fam = (op === 'patch-deal' || op === 'delete-deal') ? 'deal' : (op === 'patch-pclient' || op === 'touch-commit') ? 'pclient' : null;
+    if (!fam) return { status: 400, body: { ok: false, reason: 'bad_request' } };
+    const id = (typeof payload.id === 'string' || typeof payload.id === 'number') ? String(payload.id) : '';
+    if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) return { status: 400, body: { ok: false, reason: 'bad_request' } };
+    const key = fam + ':' + id;
+    if (op === 'patch-deal') return this._patchDeal(key, payload);
+    if (op === 'delete-deal') return this._deleteDeal(key);
+    if (op === 'patch-pclient') return this._patchPclient(key, payload);
+    return this._touchCommit(key, payload);
+  }
+  async _load(key) {
+    /* The in-lock load: DO storage is the authority once
+       seeded; one KV read inside the lock reconciles outside
+       moves (design record §3). Returns { rec } | { absent:
+       true } | { deleted: true }; throws on a storage fault or
+       a corrupt value (L3: an error, never a silent skip). */
+    const store = this.state.storage;
+    let st = null;
+    try { st = await store.get('st'); } catch (e) { throw new Error('storage_unavailable'); }
+    if (st && st.phase === 'deleted') return { deleted: true };
+    let raw = null;
+    try { raw = await this._kv(this.env.LEADS.get(key)); } catch (e) { throw new Error('storage_unavailable'); }
+    if (st && st.rec) {
+      if (raw === null || raw === undefined) {
+        /* An outside delete (the EB-7 erasure never gathers
+           these families and no route deletes outside this DO,
+           so this is an operator act): the stored copy is
+           cleared. NOT a tombstone — §4's tombstone is only
+           this DO's own delete op. */
+        try { await store.put('st', { phase: 'gone', at: Date.now() }); } catch (e) {}
+        return { absent: true };
+      }
+      if (raw === st.pub || raw === st.prevPub || this._ringOf(st).indexOf(raw) !== -1) return { rec: st.rec };
+      let kvRec = null; try { kvRec = JSON.parse(raw); } catch (e) { kvRec = null; }
+      if (!kvRec || typeof kvRec !== 'object' || Array.isArray(kvRec)) throw new Error('corrupt');
+      const kvMs = Date.parse(kvRec.updated_at || '') || 0, stMs = Date.parse(st.rec.updated_at || '') || 0;
+      if (kvMs >= stMs) {
+        /* An outside move (rollback window / operator edit —
+           in steady state no outside writer exists): adopt it
+           as the stored record rather than overwrite it. The
+           adopted string joins the ring (it is now a string
+           this DO has settled), so a later lagging read of it
+           is recognised, not re-adopted as a move. */
+        try { await store.put('st', { phase: 'live', rec: kvRec, pub: raw, prevPub: st.pub || null, ring: this._ringOf(st).concat([raw]).slice(-8), at: Date.now() }); } catch (e) {}
+        return { rec: kvRec };
+      }
+      /* A stale-base outside write or a deep-lag read of an
+         older state: never adopted — the stored record stands
+         and this op's publish overwrites it. That refusal IS
+         the serialisation cure. */
+      return { rec: st.rec };
+    }
+    if (raw === null || raw === undefined) {
+      /* Unseeded + absent: one re-read after a pause (the house
+         N-2 shape) — a just-created record's put may not be
+         visible yet. */
+      await wsafRmwPause(400);
+      try { raw = await this._kv(this.env.LEADS.get(key)); } catch (e) { throw new Error('storage_unavailable'); }
+      if (raw === null || raw === undefined) return { absent: true };
+    }
+    let rec = null; try { rec = JSON.parse(raw); } catch (e) { rec = null; }
+    if (!rec || typeof rec !== 'object' || Array.isArray(rec)) throw new Error('corrupt');
+    try { await store.put('st', { phase: 'live', rec: rec, pub: raw, prevPub: null, ring: [raw], at: Date.now() }); } catch (e) { throw new Error('storage_unavailable'); }
+    return { rec: rec };
+  }
+  async _publish(key, rec) {
+    /* Publish to KV first (the projection every read path
+       consumes), then settle storage. The KV put goes through
+       _kvWrite (M2): on a timeout the op waits for the put's
+       own settlement, so the queue never releases while this
+       publish is still in flight. If the KV put throws after
+       landing (an ambiguous commit), storage still holds the
+       PREVIOUS record and the next op's reconciliation read
+       sees a string that is neither pub nor prevPub nor in
+       the ring with a newer updated_at — it adopts it, so the
+       landed publish is recognised, never overwritten. If the
+       put throws without landing, storage is untouched and
+       the op fails honestly; the publish is retried by the
+       caller's own retry, never by a silent second path. A
+       storage fault after a landed put degrades the same way:
+       the next load adopts the KV record. The settled
+       envelope carries the M3 ring: the last 8 strings this
+       DO published (or adopted), so _load recognises a
+       lagging read of ANY recent own publish — the R1
+       pub/prevPub pair forgot everything older than two
+       publishes, and same-timestamp republishes (the
+       pushMark publish, touch-commit) made those forgotten
+       strings adoptable at the >= tie. */
+    const s = JSON.stringify(rec);
+    const store = this.state.storage;
+    let st = null;
+    try { st = await store.get('st'); } catch (e) { st = null; }
+    await this._kvWrite(this.env.LEADS.put(key, s));
+    const ring = this._ringOf(st); ring.push(s);
+    try { await store.put('st', { phase: 'live', rec: rec, pub: s, prevPub: st ? (st.pub || null) : null, ring: ring.slice(-8), at: Date.now() }); } catch (e) {}
+    return rec;
+  }
+  async _patchDeal(key, payload) {
+    const body = (payload.body && typeof payload.body === 'object' && !Array.isArray(payload.body)) ? payload.body : {};
+    let cur = null;
+    try { cur = await this._load(key); } catch (e) { return { status: 500, body: { ok: false, reason: (e && e.message) || 'storage_unavailable' } }; }
+    if (cur.deleted || cur.absent) return { status: 404, body: { ok: false, reason: 'not_found' } };
+    const s = dealSanitize(body, cur.rec);
+    if (s.error) return { status: 400, body: { ok: false, reason: 'validation', field: s.error } };
+    const upd = s.deal;
+    upd.updated_at = this._stampMonotonic(cur.rec, (typeof payload.patchTs === 'string' && payload.patchTs) ? payload.patchTs : new Date().toISOString());
+    /* dealSyncTasks on the settled record, INSIDE the lock
+       (the charter's pair: owner PATCH vs the pushMark persist
+       loop — the loop is retired on this path; the sync runs
+       once per PATCH, serialised, on the record the op itself
+       settled). M5 (verdict-REG-DEAL-DO-01): the sync runs on
+       a CLONE of the settled record BEFORE the publish, and
+       the op publishes ONCE. The R1 shape published first,
+       then ran the sync, then published AGAIN when pushMark
+       moved — a same-key put milliseconds after the first,
+       inside KV's ~1 write/second/key limit: a rejected second
+       put left the mark unpersisted, and the next PATCH
+       re-fired the Web Push the mark exists to prevent.
+       Publishing once also removes one KV write from every
+       push-triggering PATCH. If the sync throws (or times
+       out — M4), the op falls back to the pre-sync record:
+       the PATCH still publishes (the JOINT posture — a sync
+       failure never unpublishes a saved patch). syncFailed
+       is a LOCAL in this op's response body (L1,
+       verdict-REG-DEAL-DO-02): the route reads only
+       body.deal and discards it — it is not stored on any
+       internal field. Behaviour stays correct because the
+       next PATCH re-runs the idempotent sync against the
+       settled record. The
+       sync's task side effects now precede the record
+       publish; a publish failure after a landed sync answers
+       500 and the caller's retry re-runs the same
+       deterministic sync. */
+    let syncFailed = false;
+    let finalRec = upd;
+    try {
+      const work = JSON.parse(JSON.stringify(upd));
+      await this._syncTasks(work);
+      finalRec = work;
+    } catch (e) { syncFailed = true; }
+    try { await this._publish(key, finalRec); } catch (e) { return { status: 500, body: { ok: false, reason: 'storage_unavailable' } }; }
+    return { status: 200, body: { ok: true, deal: finalRec, syncFailed: syncFailed } };
+  }
+  async _deleteDeal(key) {
+    let cur = null;
+    try { cur = await this._load(key); } catch (e) { return { status: 500, body: { ok: false, reason: (e && e.message) || 'storage_unavailable' } }; }
+    if (cur.deleted || cur.absent) return { status: 404, body: { ok: false, reason: 'not_found' } };
+    /* The collapse-sync runs BEFORE the delete, as the route
+       does today (stage 'collapsed' clears the deal's open
+       tasks); a sync throw — or its M4 timeout — fails the op
+       here, the record stands, and a retry is safe. The audit
+       line stays in the route (it precedes the op, exactly as
+       it precedes the collapse today). The KV delete goes
+       through _kvWrite (M2): the tombstone below is written
+       only after the delete has actually settled. */
+    const work = JSON.parse(JSON.stringify(cur.rec));
+    work.stage = 'collapsed';
+    try { await this._syncTasks(work); } catch (e) { return { status: 500, body: { ok: false, reason: 'sync_failed' } }; }
+    try { await this._kvWrite(this.env.LEADS.delete(key)); } catch (e) { return { status: 500, body: { ok: false, reason: 'storage_unavailable' } }; }
+    /* The I3 tombstone: written after the KV delete, replacing
+       the stored record wholesale — the record's data exists
+       nowhere in this DO from this moment, and every later op
+       refuses in _load before any read or write. If this put
+       itself fails, the op still answers ok: the KV record is
+       gone, and the next op's load finds storage holding a
+       record whose KV read is absent and clears it as an
+       outside delete — the same not_found answer, by the other
+       door. */
+    try { await this.state.storage.put('st', { phase: 'deleted', at: Date.now() }); } catch (e) {}
+    return { status: 200, body: { ok: true } };
+  }
+  async _patchPclient(key, payload) {
+    const body = (payload.body && typeof payload.body === 'object' && !Array.isArray(payload.body)) ? payload.body : {};
+    let cur = null;
+    try { cur = await this._load(key); } catch (e) { return { status: 500, body: { ok: false, reason: (e && e.message) || 'storage_unavailable' } }; }
+    if (cur.deleted || cur.absent) return { status: 404, body: { ok: false, reason: 'not_found' } };
+    const r = pcApplyPatch(cur.rec, body);
+    if (r.error) return { status: 400, body: { ok: false, reason: 'validation', field: r.error } };
+    r.rec.updated_at = this._stampMonotonic(cur.rec, new Date().toISOString());
+    try { await this._publish(key, r.rec); } catch (e) { return { status: 500, body: { ok: false, reason: 'storage_unavailable' } }; }
+    return { status: 200, body: { ok: true, client: r.rec } };
+  }
+  async _touchCommit(key, payload) {
+    /* The touch engine's final stamp section, serialised: the
+       mail preparation stayed outside (its awaits can run for
+       seconds; nothing here waits on anything but storage and
+       one KV publish). The guard lock, the re-read/rebase loop
+       and the byte-verify are all retired on this path — the
+       record this op overlays IS the current record, by
+       construction. The publish does NOT advance updated_at
+       (the binding-absent engine commit never stamps one
+       either — parity); its adoption guard is the M3 ring,
+       not the timestamp. */
+    let cur = null;
+    try { cur = await this._load(key); } catch (e) { return { status: 500, body: { ok: false, reason: (e && e.message) || 'storage_unavailable' } }; }
+    if (cur.deleted || cur.absent) return { status: 200, body: { ok: true, applied: false, reason: 'absent' } };
+    const rec = cur.rec;
+    if (rec.closingDate !== payload.closing0 || (!!rec.paused && !payload.paused0)) return { status: 200, body: { ok: true, applied: false, reason: 'invalidated' } };
+    const changed = (payload.changed && typeof payload.changed === 'object' && !Array.isArray(payload.changed)) ? payload.changed : {};
+    const mt = Object.assign({}, rec.touches || {});
+    for (const tk of Object.keys(changed)) mt[tk] = changed[tk];
+    rec.touches = mt;
+    try { await this._publish(key, rec); } catch (e) { return { status: 500, body: { ok: false, reason: 'storage_unavailable' } }; }
+    return { status: 200, body: { ok: true, applied: true } };
+  }
+}
+// DEALDO-END
 
 
 async function handleRequest(request, env, ctx) {
@@ -43591,6 +44223,36 @@ async function handleRequest(request, env, ctx) {
       }
       const pcm = path.match(/^\/api\/admin\/past-clients\/([A-Za-z0-9_-]{1,80})$/);
       if (pcm && request.method === 'PATCH') {
+        if (env && env.EB_DEAL_RECORD_DO && typeof env.EB_DEAL_RECORD_DO.get === 'function') {
+          /* Pack REG-DEAL-DO-SERIALISE: the whole PATCH runs
+             inside the record's DO (op patch-pclient — the
+             mutation is pcApplyPatch, in the DEALDO block); the
+             guard-lock body below is the binding-absent fallback
+             only, and the 409 in_flight shape stays retired on
+             this route in both postures. A failed call (or a
+             failure status) means the outcome is UNCONFIRMED:
+             the route answers the owner-decided exhaustion
+             contract — 200 + the standing record + applied:false
+             (NOT CONFIRMED APPLIED) — from the same best-effort
+             standing-record read the guard-exhaustion path below
+             uses (thrown read retried once, then 503
+             storage_unavailable; absent, this route's 404). */
+          let pdoBody = null; try { pdoBody = await request.json(); } catch (e) {}
+          pdoBody = pdoBody || {};
+          let pdo = null, pdErr = false;
+          try { pdo = await dealDoCall(env, 'pclient:' + pcm[1], { op: 'patch-pclient', id: pcm[1], body: pdoBody }); } catch (e) { pdErr = true; }
+          if (!pdErr && pdo && pdo.status === 400) return json({ ok: false, error: 'validation', field: (pdo.body && pdo.body.field) || 'body' }, 400, origin);
+          if (!pdErr && pdo && pdo.status === 404) return json({ ok: false, error: 'not_found' }, 404, origin);
+          if (!pdErr && pdo && pdo.status === 200 && pdo.body && pdo.body.ok && pdo.body.client) return json({ ok: true, client: pdo.body.client }, 200, origin);
+          let pdExRaw = null, pdExErr = false;
+          try { pdExRaw = await siteKvGet(env, 'pclient:' + pcm[1]); } catch (e) { pdExErr = true; }
+          if (pdExErr) { pdExErr = false; try { pdExRaw = await siteKvGet(env, 'pclient:' + pcm[1]); } catch (e) { pdExErr = true; } }
+          if (pdExErr) return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
+          if (pdExRaw === null || pdExRaw === undefined) return json({ ok: false, error: 'not_found' }, 404, origin);
+          let pdExRec = null; try { pdExRec = JSON.parse(pdExRaw); } catch (e) { pdExRec = null; }
+          if (!pdExRec) return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
+          return json({ ok: true, client: pdExRec, applied: false }, 200, origin);
+        }
         /* Pack R10-S10 (C2, owner side) + JOINT LIVE-06/06b FOLD
            (2026-12-10; GATE-FOLD-RECORD-LIVE06-04 §3, live06b fold
            record §7.1): per-record guard — the SAME
@@ -43842,6 +44504,20 @@ async function handleRequest(request, env, ctx) {
         if (request.method === 'GET') return json({ ok: true, deal: dealPublic(deal) }, 200, origin);
         if (request.method === 'DELETE') {
           await academyAudit(env, 'deal.delete', deal.id, ip, {}); // Pack W-SAFETY (C-03): audit before the collapse/delete
+          if (env && env.EB_DEAL_RECORD_DO && typeof env.EB_DEAL_RECORD_DO.get === 'function') {
+            /* Pack REG-DEAL-DO-SERIALISE: the delete runs in the
+               record's DO (collapse-sync, KV delete, I3 tombstone
+               — see the DEALDO block). A failed call answers 503
+               storage_unavailable and nothing is deleted here:
+               no KV fallback that could race the serialised op.
+               The audit above precedes the op exactly as it
+               precedes the collapse below. */
+            let delOut = null, delErr = false;
+            try { delOut = await dealDoCall(env, 'deal:' + dealM[1], { op: 'delete-deal', id: dealM[1] }); } catch (e) { delErr = true; }
+            if (!delErr && delOut && delOut.status === 200 && delOut.body && delOut.body.ok) return json({ ok: true }, 200, origin);
+            if (!delErr && delOut && delOut.status === 404) return json({ ok: false, error: 'not_found' }, 404, origin);
+            return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
+          }
           deal.stage = 'collapsed'; // reuse the sync to clear its open tasks
           await dealSyncTasks(env, deal);
           await env.LEADS.delete('deal:' + deal.id);
@@ -43849,6 +44525,58 @@ async function handleRequest(request, env, ctx) {
         }
         let d = null; try { d = await request.json(); } catch (e) {}
         d = d || {};
+        if (env && env.EB_DEAL_RECORD_DO && typeof env.EB_DEAL_RECORD_DO.get === 'function') {
+          /* Pack REG-DEAL-DO-SERIALISE: the whole PATCH —
+             sanitize, publish, dealSyncTasks and the pushMark
+             persist — runs inside the record's DO (op
+             patch-deal); the write-verify-retry loop below is
+             the binding-absent fallback only. A failed call (or
+             a failure status) means the outcome is UNCONFIRMED:
+             the route answers the owner-decided exhaustion
+             contract — 200 + the standing record + applied:false
+             (NOT CONFIRMED APPLIED; owner decision 2026-12-09,
+             option الف) — from one best-effort re-read with the
+             R5-W1 N-2 retry; a still-absent record is this
+             route's own 404, and a read that THROWS (retried
+             once) is 503 storage_unavailable — never a false
+             404 (M1, verdict-REG-DEAL-DO-01). Never a KV
+             fallback write: a fallback could double-apply
+             beside the serialised op. */
+          let dpo = null, dpErr = false;
+          try { dpo = await dealDoCall(env, 'deal:' + dealM[1], { op: 'patch-deal', id: dealM[1], body: d, patchTs: new Date().toISOString() }); } catch (e) { dpErr = true; }
+          if (!dpErr && dpo && dpo.status === 400) return json({ ok: false, error: 'validation', field: (dpo.body && dpo.body.field) || 'body' }, 400, origin);
+          if (!dpErr && dpo && dpo.status === 404) return json({ ok: false, error: 'not_found' }, 404, origin);
+          if (!dpErr && dpo && dpo.status === 200 && dpo.body && dpo.body.ok && dpo.body.deal) return json({ ok: true, deal: dealPublic(dpo.body.deal) }, 200, origin);
+          /* M1 (verdict-REG-DEAL-DO-01): the standing-record
+             read must distinguish a THROWN read from an absent
+             record. dealGet swallows a throw into null, so the
+             R1 shape answered a false 404 for an existing deal
+             whenever the DO failure coincided with a KV read
+             fault (the correlated outage). The reads below are
+             the same expression dealGet wraps, kept THROWING,
+             each retried once on a throw — the pclient branch's
+             shape — and a still-throwing read answers 503
+             storage_unavailable. A genuinely absent record
+             keeps the N-2 pause + re-read before the 404. */
+          const dealReadStanding = async function () {
+            try { return { rec: await env.LEADS.get('deal:' + dealM[1], { type: 'json' }) }; }
+            catch (e) {
+              try { return { rec: await env.LEADS.get('deal:' + dealM[1], { type: 'json' }) }; }
+              catch (e2) { return { err: true }; }
+            }
+          };
+          let xr = await dealReadStanding();
+          if (xr.err) return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
+          let xDeal = xr.rec;
+          if (!xDeal) {
+            await wsafRmwPause(wsafRmwJitter());
+            xr = await dealReadStanding();
+            if (xr.err) return json({ ok: false, error: 'storage_unavailable' }, 503, origin);
+            xDeal = xr.rec;
+          }
+          if (!xDeal) return json({ ok: false, error: 'not_found' }, 404, origin);
+          return json({ ok: true, deal: dealPublic(xDeal), applied: false }, 200, origin);
+        }
         /* Pack R9-LIVE-06 (u34 U-3b; U-4 lives in LIVE-06b): bounded
            write-verify-retry (max 3 attempts), the house W1b / R4-W1
            discipline already used by waThreadTouch and the task PATCH

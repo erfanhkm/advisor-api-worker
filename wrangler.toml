@@ -110,3 +110,36 @@ class_name = "Live07BanProbeDO"
 [[migrations]]
 tag = "v1-live07-ban-probe-do"
 new_sqlite_classes = ["Live07BanProbeDO"]
+
+# ---- REG-DEAL-DO-SERIALISE (2026-12-12): delta as shipped ----
+# Pack REG-DEAL-DO-SERIALISE (2026-12-11) — wrangler delta for the
+# advisor worker. Apply ON TOP of the repo's current wrangler.toml
+# AND wrangler.academy.toml, which already carry the MARKET_STATS_DO
+# block (2026-12-02) and the EB_LEDGER_DO block (PACK-D, 2026-12-08)
+# in exactly this shape. The binding + migration + class
+# (EbDealRecordDO in worker.js) + the routing code must ship in the
+# SAME deploy (the house rule from all three DO packs). Provision
+# NOTHING before the deploy window: no binding exists until this
+# file is deployed. The parity-staging deployment
+# (advisor-api-staging) needs the same two blocks before this pack's
+# staging battery, or that battery would exercise the KV fallback
+# path instead of the serialised path. The academy deployment's
+# instance stays DORMANT (its scope gate 404s the deal/past-client
+# routes), exactly the EB_LEDGER_DO posture: the binding exists so
+# the shared worker.js artefact's class is provisioned identically
+# on both deployments.
+
+# Pack REG-DEAL-DO-SERIALISE (2026-12-11): the Durable Object that
+# serialises the deal-record family's writers (class EbDealRecordDO
+# in worker.js). One instance per record (idFromName on the record's
+# own key, 'deal:' + id / 'pclient:' + id) performs the whole
+# read-modify-write against its strongly-consistent storage; the
+# LEADS KV record stays the published projection every read path
+# already consumes.
+[[durable_objects.bindings]]
+name = "EB_DEAL_RECORD_DO"
+class_name = "EbDealRecordDO"
+
+[[migrations]]
+tag = "v1-eb-deal-record-do"
+new_sqlite_classes = ["EbDealRecordDO"]
