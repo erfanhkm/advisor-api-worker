@@ -173,6 +173,791 @@ function ipKey(ip) {
   return a.concat(fill, b).slice(0, 4).map(function (x) { return parseInt(x || '0', 16).toString(16); }).join(':') + '::';
 }
 
+/* Pack R9-LIVE-07 (Admin Portal Audit Round 9, FINDINGS-R9 section 4):
+   per-attempt login-failure counting — the U2FIX reconciliation pattern
+   applied to the two advisor-side login counters. KV has no atomic
+   increment, so the old single-record read-modify-write counters
+   (lf:<email> and loginlock:<ip>) lost parallel failures: every spray
+   request read the same stale record and overwrote the others' +1
+   (R8 battery u49: 10 parallel failures settled lf="3", threshold 10).
+   The fix never RMWs a counter. Each failed attempt writes ONE small
+   key of its own — '<counter>:<attemptPrefix>:<revTs13>-<randHex(6)>',
+   where revTs13 is the REVERSED timestamp (9999999999999 - ts, see
+   live07AttemptSuffix): KV lists names ascending, so the bounded
+   scan meets the NEWEST attempts first and stale keys (out-of-window
+   or covered by a clear marker) can no longer crowd the window out
+   of the scan (LIVE-07 fix round 3, L2) —
+   so parallel writers can never collide or overwrite each other, and
+   the reader COUNTS the attempt keys inside the window (bounded list
+   scan, see live07AttemptTs) instead of trusting a stored total. The
+   legacy single record is still read as a seed (see the two call
+   sites), so counters in flight at deploy keep their value. A success
+   writes ONE clear marker ('lfclear:' / 'loginlockclear:', value =
+   success timestamp); the reader ignores attempts at or before it,
+   which resets the counter with a constant one write instead of a
+   delete per attempt key, and also covers attempt keys a concurrent
+   spray wrote just before the success but that a delete-listing could
+   have missed. The marker is written on EVERY success (LIVE-07
+   fix round 3, L1): the round-1 guard that skipped it on a clean
+   pre-read is reversed on the numbers in
+   FIX-ROUND-RECORD-LIVE07-R3.md — a success already costs at least
+   two KV writes (legacy delete + session record), successful
+   logins need valid credentials so the write is no stranger lever,
+   and a gated marker silently failed the coverage claimed here.
+   Fix round 4 (verdict-LIVE07-04) adds, in the helpers and routes
+   below: a per-isolate LOCK MEMO (a derived lock is memoised for a
+   capped 60 s, so a locked identity costs zero counter lists while
+   the memo is live — H1); the outage latch moved ABOVE the banned
+   branch on the user route (a banned email no longer answers 401
+   while every other email answers the latch's 429 — M1); the user
+   route's legacy seed gated on the clear marker for both counting
+   and re-put, mirroring the admin route (a success can no longer
+   be followed by a resurrected seed re-locking the user — M2); and
+   a scan page that reports list_complete:false with no cursor now
+   marks the scan truncated instead of exact (L1). M3/M4 of that
+   verdict are disclosure/register items, carried in
+   FIX-ROUND-RECORD-LIVE07-R4.md.
+   Fix round 5 (verdict-LIVE07-05) restructures the count path
+   around a per-identity KV LOCK FLAG ('lflock:<email>' /
+   'loginlockflag:<ip>', value = the derived lock expiry, TTL =
+   the remaining lock): every attempt spends ONE flag get; the
+   counter LIST now runs ONLY on the failure path (the derivation),
+   which writes or refreshes the flag — successful logins and
+   locked attempts cost zero lists, and derivations are bounded
+   globally per identity by the lock cadence instead of per
+   isolate per memo window (H1/H2). The scan also gains an
+   explicit capHit flag (a complete final page whose cap is
+   reached mid-page now counts as truncated — M1), a truncated
+   scan with no parsed timestamp boundary is UNKNOWN, not zero
+   (M2), the seed re-put is skipped when the clear-marker read
+   itself failed (L1), and the lock memo evicts oldest-first
+   (L2). The full arithmetic the owner decision prices is in
+   FIX-ROUND-RECORD-LIVE07-R5.md.
+   Fix round 6 (verdict-LIVE07-06) is a gate-fold of the flag
+   shape, not a restructure: the flag's marker cross-check now
+   invalidates ONLY on a later success (an expired marker no
+   longer self-invalidates a live lock — M1); the success-path
+   flag delete is spent only when a flag record was actually
+   read, and the user route's legacy delete is guarded like
+   the admin route's (M2 — deletes draw on the same single
+   1,000/day account write pool as puts; there is no separate
+   delete cap); live07FlagSet floors its TTL at the platform's
+   60 s minimum (M3); the memo set is delete-then-set (L1);
+   the user route's attempt-key puts are guarded like the
+   admin route's (I6). The corrected owner arithmetic is in
+   FIX-ROUND-RECORD-LIVE07-R6.md.
+   Fix round 7 (verdict-LIVE07-07) is the second gate-fold: the
+   round-6 code was confirmed sound, and the fold corrects the
+   owner block's write accounting and one overstated claim.
+   In code: the legacy delete on both success paths is spent
+   only when a legacy record was actually read on the attempt
+   (M1 — the unconditional delete was the same waste round 6
+   removed from the flag delete, and the clear-marker put is
+   now counted as the new per-success write it is); the memo
+   set deletes its key before the capacity check, so a refresh
+   at capacity evicts nothing unrelated (L1); and no flag is
+   seeded from an unreadable clear marker — every flag set is
+   gated on the derivation's marker read having succeeded
+   (L2). The corrected owner arithmetic is in
+   FIX-ROUND-RECORD-LIVE07-R7.md.
+   Fix round 8 (verdict-LIVE07-08) closes the exhaustion oracle
+   (H1): rounds 6-7 guarded the failure path’s writes and let
+   the success path’s session/token put throw, so under
+   write-pool exhaustion a wrong password answered its normal
+   401 while a correct one answered 500 — the response itself
+   verified the password, with lockout counting stopped. Every
+   distinguishing response is now gated on a counter-family
+   write having landed (the failure path’s attempt key; at a
+   settled lock, the flag write with the attempt key as its
+   fallback; the success path’s clear marker, then the
+   session/token record), and when no such write can land the
+   attempt answers the uniform 503 (live07Unavailable) on both
+   routes and arms the write-outage latch below. The corrected
+   owner arithmetic — against BOTH the HEAD baseline and a
+   no-legacy-delete design — and the exhaustion census are in
+   FIX-ROUND-RECORD-LIVE07-R8.md.
+   Fix round 9 (verdict-LIVE07-09) closes the selective-failure
+   remainder of the round-8 contract: the success path now
+   spends an ATTEMPT-FAMILY write of its own (a gate stamp in
+   the lf:/loginlock: attempt-key family, carrying the clear
+   marker’s own timestamp so the reader retires it with the
+   marker, never counted as a failure), so a failure of only
+   the attempt keys gates correct and wrong passwords
+   identically (H1); the ban answer sits behind the outage
+   latches and a write probe, so ban status no longer leaks
+   in an outage (M1); the exhaustion 503’s retry hint names the true wait
+   to the UTC reset (M2); and the single-session purge runs
+   after the fresh session lands, excluding it, so a
+   success-side 503 can no longer revoke every session and
+   mint none (L1). The repriced owner arithmetic — a clean
+   success is now 3 writes against HEAD’s 2, net +1 per
+   successful login — is in FIX-ROUND-RECORD-LIVE07-R9.md.
+   Fix round 10 (verdict-LIVE07-10) folds the reviewer’s two
+   pre-deploy notes: the banned-attempt probe is memoised per
+   isolate per banned email for 60 s, so it is no longer an
+   unbounded write lever (M1); and the success gate no longer
+   arms the isolate-wide write-outage latch on a marker-only
+   failure — the latch arms only when the unique-key gate
+   stamp also fails, and a marker-only failure (the same-key
+   1-write/second collision is its realistic cause) answers
+   503 for that request alone (M2). The exhaustion hint is
+   quota-kind-gated (L1), the ban read sits below the latches
+   again (L2), and the session purge deletes only sessions
+   older than its own mint, so the latest parallel login
+   always survives (I2). FIX-ROUND-RECORD-LIVE07-R10.md.
+   Fix round 11 (verdict-LIVE07-11) folds the two owner-ruled
+   Highs: the session purge now reports an overtake — when a
+   login’s purge finds a session minted strictly after its
+   own, the newer login wins, the overtaken login deletes its
+   own session and answers a retryable 503 (H1); and the
+   ban-probe memo is RETIRED — the banned branch again spends
+   its probe on every banned attempt, so during an outage the
+   probe fails and banned and unbanned attempts alike end at
+   the identical 503 (H2; a health-gated memo was built first
+   and its reproduction still showed the split — see the
+   record). A marker-only success-gate failure now
+   best-effort deletes its gate stamp, so the stamp cannot
+   sit unretired and count as a fabricated failure (L1). The
+   probe lever is repriced in the record with an explicit
+   isolate-count assumption (M1).
+   FIX-ROUND-RECORD-LIVE07-R11.md.
+   Fix round 12 (verdict-LIVE07-12) folds the three Mediums:
+   the overtake 503 now takes an explicit short hint and the
+   write-outage latch retires its recorded quota kind when
+   it lapses, so no stale 24-hour hint survives (M1); the
+   purge’s per-key delete is contained and its overtake
+   self-delete runs in a finally, so a failing delete can
+   no longer leave the overtaken login answering 200 with
+   two sessions alive (M2); and the probe-lever pricing is
+   CORRECTED — the round-11 claim that every login attempt
+   carries the same bound is withdrawn (unbanned failures
+   mostly write nothing; the banned branch writes on every
+   attempt with no per-identity cap) and HEAD’s banned
+   branch is censused at zero writes, so the probe is a
+   cost this pack ADDS, re-priced for the owner’s
+   re-confirmation (M3). FIX-ROUND-RECORD-LIVE07-R12.md.
+   Fix round 13 (the M3 mitigation — MITIGATION-DESIGN.md,
+   owner-approved الف 2026-12-10) caps the ban probe: the
+   banned branch now asks a per-identity Durable Object
+   (Live07BanProbeDO, one object per banned address,
+   keyed by the sha256 of the same normEmail normalisation
+   isBanned applies) for a probe budget — 5 probes per
+   identity per UTC hour, checked-and-incremented
+   atomically inside the object — before spending its
+   probe write. Over budget it answers its byte-identical
+   401 from its own ban knowledge and spends NOTHING; a
+   Durable Object failure, or the binding absent, fails
+   closed down the same path, so the uncapped probe
+   exists in no code path of this build. A sustained
+   single-identity burn is capped at ≤120 landed
+   writes/day (12% of the shared pool) instead of the
+   whole 1,000; a no-attack day is unchanged. The one
+   residual (over-budget + outage + an isolate whose
+   latch has not armed) is documented in the record,
+   not closed. FIX-ROUND-RECORD-LIVE07-R13.md.
+   Fix round 14 (verdict-LIVE07-13, H1) closes the last
+   false-success path in the overtake contract: the
+   purge now ALSO writes the overtake into an
+   out-parameter the login route passes in, at the
+   moment the scan observes it — so when the scan
+   THROWS after the overtake (a page-2 list rejection
+   under the list-cap residual), the route still
+   answers the retryable 503 instead of building a 200
+   over a session the purge’s finally already deleted.
+   The round-13 mitigation bytes are untouched.
+   FIX-ROUND-RECORD-LIVE07-R14.md.
+   Fix round 15 (verdict-LIVE07-14, C0 H1 M1 L2 I1)
+   folds the mitigation’s own review: the budget call
+   is bounded by a timeout and its answer is a
+   tri-state (admit / refused / failed); an
+   over-budget refusal is cached per isolate for the
+   rest of the UTC hour, so a sustained burn costs at
+   most (budget + 1) budget requests per identity per
+   isolate per hour instead of one per attempt. The
+   DO-failure fail-safe (Finding 1) is the owner’s
+   choice and is NOT in these bytes — ‘failed’ keeps
+   the round-13/14 fall-through until it lands.
+   FIX-ROUND-RECORD-LIVE07-R15.md.
+   Fix round 16 (verdict-LIVE07-14 Finding 1 — the
+   owner chose (a) on 2026-12-10): a FAILED budget
+   answer now answers the uniform retryable 503 at
+   the branch instead of falling through to the 401,
+   so the DO-failure + outage + unlatched-isolate
+   cell is closed with no prerequisite. The stated
+   cost: while the budget object is down and the
+   pool is healthy, banned attempts receive the 503
+   rather than the 401. FIX-ROUND-RECORD-LIVE07-R16.md.
+   Fix round 17 (verdict-LIVE07-15, C0 H0 M2 L3 I4)
+   closes the delta review’s two Mediums and three
+   Lows: the probe budget gains an AGGREGATE cap (one
+   global budget object inside the same admit call —
+   the whole banned branch is now bounded at 120
+   landed probe writes/day, not 120 per identity);
+   the closed cell’s 503 is pinned at BODY level (a
+   first-attempt outage answer on the user login route
+   never carries the fresh error’s hint kind, so the
+   fail-safe’s 503 and an unbanned first attempt’s 503
+   are byte-identical under a quota failure too); the
+   budget object buckets by its own clock; and the
+   2,000 ms bound now covers the budget reply’s body.
+   FIX-ROUND-RECORD-LIVE07-R17.md.
+   Fix round 18 (verdict-LIVE07-16, C0 H1 M1 L1 I3)
+   closes the delta review’s High: round 17’s body-
+   parity fix split the user login route’s OWN forms —
+   the wrong-password gates moved to the short hint
+   while the four success-path gates kept the with-
+   error form, so a correct password under a quota
+   outage answered the seconds-to-reset where a wrong
+   one answered 60 (a password-correctness oracle).
+   All four success-path gates now return the short-
+   hint form: every first-attempt outage answer on
+   the user route is the short form, and the recorded
+   kind governs only latch-armed follow-ons. The same
+   verdict’s Medium is text only: the accepted over-
+   budget residual’s precondition is restated for the
+   round-17 aggregate budget in the budget helper’s
+   comment and in the re-confirmation text (the R18
+   record §8 supersedes the R17 §8 wholesale).
+   FIX-ROUND-RECORD-LIVE07-R18.md.
+   Write discipline: a failed login costs ONE put for
+   its attempt key (the same as the old counter put), plus — only
+   while a legacy record survives — one unchanged re-put of that
+   record, so a failure during the transition costs two puts, not
+   one. Reads are NOT uncapped either: the counter's prefix list is
+   a capped resource (KV list: 1,000/day account-level on the free
+   tier), which is why the scan is bounded and why no route lists
+   more than once per attempt. Round 5 (H1): no route lists at
+   all except on the failure path — one derivation list per
+   failed attempt on an identity whose lock flag is not live. */
+const LIVE07_LIST_CAP = 200;
+/* Reversed-timestamp base for attempt-key names (LIVE-07 fix round 3,
+   L2; the same pattern LIVE-08 uses for feedback-vote ids): names
+   sort newest-first under KV's ascending list, so the bounded scan
+   spends its cap on the attempts that can still count. These keys
+   are written ONLY by this pack and LIVE-07 has never deployed, so
+   no production key carries the old forward format. */
+const LIVE07_REV_BASE = 9999999999999;
+function live07AttemptSuffix(nowMs) { return String(Math.max(0, LIVE07_REV_BASE - nowMs)).padStart(13, '0') + '-' + randHex(6); }
+/* Bounded prefix scan of one counter's attempt keys. Returns the
+   attempt timestamps parsed from the key names (no per-key get), how
+   many keys were examined, and whether the scan hit the cap with more
+   keys possibly unseen (truncated), and the OLDEST timestamp the
+   scan actually examined (the boundary the truncation floor in
+   live07Count is judged against). Parse failures and foreign keys
+   under the prefix are skipped (they consume scan budget but never
+   move the boundary). The list goes through kvList, so login-route
+   lists are counted in the platform's usage:lists:<day> accounting
+   like every other consumer — the number the hourly usage watchdog
+   already reports as kv_lists against the 1,000/day account cap
+   (LIVE-07 fix round 3, H1: the login path was the one list
+   consumer that accounting could not see). A list error yields ok:false with an
+   empty set — that is an UNKNOWN count, never a zero count: new
+   failures write only attempt keys, so the legacy seed alone is a
+   frozen pre-deploy snapshot, not the pre-fix read path (the old
+   record was also the write target and grew with every failure).
+   Both login callers therefore check listOk and FAIL CLOSED on
+   ok:false — a 429 'rate_limit' with a short retryAfterSec, before
+   any password verification — rather than reading the empty set as
+   "no failures" (LIVE-07 fix round 2, C1). Round 4 (L1): a page
+   that reports list_complete:false but returns NO cursor ends the
+   scan early with fewer than the cap examined; the old shape read
+   that as a complete scan and took the count as exact — a
+   fail-open hole, since the service is declaring keys unseen. Such
+   a stall now marks the scan truncated, and the boundary rule in
+   live07Count decides whether the floor applies, exactly as for a
+   cap-truncated scan. Round 5 (M1): truncation is detected by an
+   explicit capHit flag — the loop exits with keys still
+   unexamined — so a COMPLETE final page whose cap is reached
+   mid-page also counts as truncated (the old formula required
+   !complete and silently dropped those keys). Round 5 (M2): a
+   truncated scan that examined NO parsed timestamp (oldest stays
+   0 — an empty stalled page, or foreign keys only) has no
+   boundary at all, so live07Count returns it as UNKNOWN
+   (listOk:false), not as an exact zero.
+   Round 5 (H1): the count now runs ONLY on the failure path of
+   each login route (the derivation that writes the KV lock
+   flag). listOk:false there records the attempt, arms the outage
+   latch and answers the failure — a correct password never
+   reaches the scan, and a settled lock is carried by the flag,
+   so C1's guarantee (guessing never unlocks during an outage)
+   is preserved by the flag plus the latch rather than by a
+   pre-verify scan. */
+async function live07AttemptTs(env, prefix) {
+  const out = { ts: [], truncated: false, ok: true, oldest: 0, capHit: false };
+  if (!env || !env.LEADS || typeof env.LEADS.list !== 'function') { out.ok = false; return out; }
+  let cursor = undefined; let examined = 0; let complete = false; let stalledIncomplete = false; let capHit = false;
+  try {
+    do {
+      const page = await kvList(env, { prefix: prefix, limit: LIVE07_LIST_CAP, cursor: cursor });
+      if (!page || !Array.isArray(page.keys)) { out.ok = false; return out; }
+      complete = !!page.list_complete;
+      for (const k of page.keys) {
+        if (examined >= LIVE07_LIST_CAP) { capHit = true; break; } // LIVE-07 fix round 5 (M1): the cap was reached with keys in this page still unexamined — truncated whatever list_complete says.
+        examined++;
+        const name = String((k && k.name) || k);
+        if (name.indexOf(prefix) !== 0) continue;
+        const m = /^(\d{10,})-/.exec(name.slice(prefix.length));
+        if (m) { const t = LIVE07_REV_BASE - parseInt(m[1], 10); out.ts.push(t); if (!out.oldest || t < out.oldest) out.oldest = t; }
+      }
+      if (examined >= LIVE07_LIST_CAP) { if (!complete) capHit = true; break; } // the cap was reached exactly at a page end with more pages declared — keys remain unexamined.
+      if (!page.list_complete && !page.cursor) stalledIncomplete = true; // LIVE-07 fix round 4 (L1): the service declares more keys but gives no way to fetch them — the scan is incomplete however few keys were examined.
+      cursor = (!page.list_complete && page.cursor) ? page.cursor : undefined;
+    } while (cursor);
+  } catch (e) { out.ok = false; return out; }
+  out.capHit = capHit;
+  out.truncated = capHit || stalledIncomplete; // LIVE-07 fix round 5 (M1): capHit subsumes the old (examined >= cap && !complete) term — every path that reached the cap with keys unseen sets it, including a complete final page (see the loop).
+  return out;
+}
+async function live07ClearTs(env, clearKey) {
+  /* LIVE-07 fix round 5 (L1): the return carries clearReadOk. A
+     FAILED marker read still yields ts 0 — the seed counts, the
+     fail-closed direction the earlier rounds chose — but callers
+     must be able to tell "no marker" from "marker unreadable":
+     the seed RE-PUT guards skip the re-put when ok is false, so a
+     read error can no longer refresh a possibly-resurrecting
+     legacy copy. */
+  try { const v = parseInt((await env.LEADS.get(clearKey)) || '0', 10); return { ts: isFinite(v) ? v : 0, ok: true }; } catch (e) { return { ts: 0, ok: false }; }
+}
+/* The reconciled count for one counter: attempt keys strictly after
+   the clear marker and strictly inside the trailing window. A
+   truncated scan used to floor the count at the cap unconditionally;
+   with newest-first key names that over-locked — 200 stale keys
+   (out-of-window, or covered by the clear marker) filled the scan
+   and floored a count whose true in-window value was near zero.
+   The floor now applies ONLY when the oldest timestamp the scan
+   actually examined is itself countable (strictly after the clear
+   marker AND inside the window): the unseen keys are all older
+   than the boundary, so a countable boundary proves more countable
+   keys may be unseen, while a stale boundary proves every unseen
+   key is stale too and the counted value is exact (LIVE-07 fix
+   round 3, L2). The spray case is unchanged: 200 in-window keys
+   still floor and lock. */
+async function live07Count(env, prefix, clearKey, windowMs, nowMs) {
+  const clr = await live07ClearTs(env, clearKey);
+  const clear = clr.ts;
+  const scan = await live07AttemptTs(env, prefix);
+  let count = 0, latest = 0; const counted = [];
+  for (const t of scan.ts) {
+    if (t <= clear) continue;
+    if (nowMs - t >= windowMs) continue;
+    count++; counted.push(t); if (t > latest) latest = t;
+  }
+  const floored = !!(scan.truncated && scan.oldest > clear && (nowMs - scan.oldest) < windowMs);
+  if (floored) count = Math.max(count, LIVE07_LIST_CAP);
+  /* counted/oldest ride along for the round-4 lock memo: the caller
+     derives the lock's own expiry from the counted timestamps (or,
+     on a floored scan, from the boundary) without a second scan.
+     clearReadOk rides along for the round-5 re-put guards (L1). */
+  /* LIVE-07 fix round 5 (M2): a TRUNCATED scan that examined no
+     parsed timestamp (oldest === 0 — an empty stalled page, or a
+     page of foreign keys only) has NO boundary: the boundary rule
+     above cannot prove the unseen keys stale, so the count is
+     UNKNOWN, never an exact zero. Reported as listOk:false, the
+     same fail-closed shape as a list error (the round-3 precedent:
+     fail closed rather than floor, because a floor fabricates a
+     count) — the callers' outage handling then governs. The
+     countable-boundary rule for non-empty scans is unchanged. */
+  if (scan.truncated && scan.oldest === 0) return { count: 0, latest: 0, clear: clear, clearReadOk: clr.ok, truncated: scan.truncated, floored: false, listOk: false, unknown: true, counted: [], oldest: 0 };
+  return { count: count, latest: latest, clear: clear, clearReadOk: clr.ok, truncated: scan.truncated, floored: floored, listOk: scan.ok, unknown: false, counted: counted, oldest: scan.oldest };
+}
+/* LIVE-07 fix round 3 (M1): per-isolate list-outage latch. In the
+   round-2 shape an outage answered by EXISTENCE: a known email's
+   attempt ran the (failing) count and got 429, while an unknown,
+   Google-only or unparseable email was answered 401 by the lookup
+   that precedes the count — status and timing both leaked which
+   accounts exist, for the whole outage. The latch BOUNDS the
+   signal on any isolate that has seen a failure — it does not
+   mathematically remove it; the residual is stated at the end of
+   this comment (LIVE-07 fix round 4, L2). The first failed
+   scan arms it for LIVE07_OUTAGE_LATCH_MS, and while it is armed
+   BOTH login routes answer every attempt with the identical
+   short-retry 429 BEFORE any lookup, list or legacy read — so no
+   per-email difference survives. It costs nothing in normal
+   operation (no list is spent to learn the state; the state is
+   learned from counts the routes already run) and it is honestly
+   bounded: the latch is per-isolate memory, so an isolate that has
+   not yet seen a failure still answers its first counted attempt
+   from the scan itself (429 on failure) and its records-nothing
+   branches 401 — the oracle is degraded to at most the first
+   counted attempt per isolate per latch window, not mathematically
+   eliminated; eliminating it outright would need the list check
+   before the lookup on EVERY attempt, re-spending the stranger
+   list lever verdict-LIVE07-02 M1 removed. While armed, counted
+   attempts do not run, so the latch lapses 60 s after the last
+   observed failure even if the outage continues; the next counted
+   attempt re-arms it. Legitimate logins are refused for at most
+   that window per isolate — the same fail-closed posture as the
+   C1 guard, bounded and self-recovering. */
+const LIVE07_OUTAGE_LATCH_MS = 60000;
+let live07OutageUntil = 0;
+function live07OutageActive(nowMs) { return nowMs < live07OutageUntil; }
+function live07OutageNote(listOk, nowMs) { if (!listOk) live07OutageUntil = nowMs + LIVE07_OUTAGE_LATCH_MS; }
+/* LIVE-07 fix round 8 (verdict-LIVE07-08, H1): the WRITE-outage
+   latch and the uniform exhaustion answer. The list-outage latch
+   above bounds the LIST failure’s signal; this one bounds the
+   WRITE failure’s. It is armed by live07WriteOutageNote(false)
+   from every gated counter write in the two login routes, and
+   while it is armed both routes answer every attempt with
+   live07Unavailable BEFORE any lookup, read or count — the same
+   per-isolate 60 s bound, the same honest limit: an isolate that
+   has not yet seen a write failure still answers its first gated
+   attempt from the gate itself (503 when the write fails), so the
+   password oracle is closed by the gates on EVERY attempt, and
+   the latch only collapses the follow-on signals (account
+   existence included) on isolates that have seen a failure. */
+let live07WriteOutageUntil = 0;
+function live07WriteOutageActive(nowMs) { if (nowMs < live07WriteOutageUntil) return true; if (live07WriteOutageUntil) { live07WriteOutageUntil = 0; live07WriteOutageQuota = false; } return false; } // LIVE-07 fix round 12 (M1): when the latch LAPSES, the quota kind recorded with it is retired too — verdict-LIVE07-12 showed the flag was only ever assigned (in live07WriteOutageNote) and never reset, so a bare live07Unavailable on this isolate could inherit a stale 24-hour hint class from a failure hours earlier (the overtake return was exactly that bare call). The reset lives here, at the one place every route passes when it observes the lapse.
+let live07WriteOutageQuota = false; // LIVE-07 fix round 10 (L1): the quota-kind of the failure that armed the latch, recorded so a latch-armed 503 (which has no fresh error of its own) can carry the right hint class.
+function live07WriteOutageNote(writeOk, nowMs, err) { if (!writeOk) { live07WriteOutageUntil = nowMs + LIVE07_OUTAGE_LATCH_MS; if (err !== undefined) live07WriteOutageQuota = live07QuotaKind(err); } } // LIVE-07 fix round 10 (L1): callers that caught the triggering error pass it as the third argument; the latch then remembers whether that failure was the daily-quota kind.
+/* LIVE-07 fix round 11 (H2): the ban-probe memo is RETIRED.
+   Round 10 memoised a successful probe per isolate per banned
+   email for 60 s (verdict-LIVE07-10, M1), capping the probe’s
+   cost at ~1 write/min/isolate/email. Verdict-LIVE07-11
+   showed the memo re-opened the ban-status oracle during an
+   outage: a memoised banned attempt answered 401 spending NO
+   write, while an unbanned attempt met the exhausted pool and
+   answered 503 — the split round 9 claimed to close. The
+   owner ruled (Erfan, 2026-12-10): during outages the banned
+   branch RE-PROBES; the memo applies only while the pool is
+   healthy. But pool health cannot be proven without spending
+   the very write the memo exists to save: any memo service
+   rests on health evidence gathered BEFORE the outage began,
+   so the first post-outage banned attempt on an isolate that
+   has observed no failure yet is indistinguishable from a
+   healthy one. A health-gated memo (entries voided by the
+   isolate’s own outage notes) was built first this round;
+   its reproduction STILL showed the split in exactly that
+   ordering (repro-r11-gated-variant.log). The branch
+   therefore probes on EVERY banned attempt — the round-9
+   posture: the ban’s 401 exists only behind a probe write
+   that has just landed; a failed probe lands nothing (a
+   rejected write is not one of the pool’s 1,000 successful
+   writes a day), so re-probing during an outage costs the
+   pool nothing, and the probe’s failure returns the uniform
+   503 — banned and unbanned attempts indistinguishable
+   again. The probe’s healthy-pool cost (one landed write
+   per banned attempt) is priced in
+   FIX-ROUND-RECORD-LIVE07-R11.md (M1: explicit isolate-count
+   assumption; a non-KV throttle is considered and rejected
+   there — any throttle that skips the probe re-opens this
+   oracle, and any that answers 503 while the pool is healthy
+   leaks ban status in the other direction). */
+/* The uniform exhaustion answer: 503, one identical body on both
+   routes, for correct and wrong passwords alike. During
+   exhaustion NO login completes — that is the honest
+   availability price of closing the oracle, priced in the owner
+   block (FIX-ROUND-RECORD-LIVE07-R8.md). LIVE-07 fix round 9
+   (M2): the hint names the wait to the pool’s UTC reset.
+   LIVE-07 fix round 10 (L1): that long hint is sent ONLY when
+   the triggering failure is the DAILY-QUOTA kind (see
+   live07QuotaKind) — a transient or per-key rejection keeps
+   the short 60 s hint, because an immediate retry can work
+   and a front end honouring an 86,400 s hint would lock a
+   user out for hours over a one-second collision. */
+function live07SecondsToUtcReset(nowMs) { const d = new Date(nowMs); return Math.max(1, Math.ceil((Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() + 1) - nowMs) / 1000)); }
+/* LIVE-07 fix round 10 (L1): the daily-quota signal. The code
+   distinguishes the quota kind from the ERROR SHAPE, and the
+   test is deliberately narrow: the stringified error (message
+   + name, plus any code/status fields) must carry QUOTA-
+   SPECIFIC wording — quota / daily / exhaust / limit exceeded
+   — or the KV quota error code 10048. A bare 429 is NOT
+   enough: Cloudflare KV answers the per-key 1-write/second
+   limit with the same "429 Too Many Requests" shape, and that
+   failure is transient by construction, so an ambiguous error
+   falls to the short hint — the safe direction for a hint. */
+function live07QuotaKind(e) { const s = String((e && (e.message || e.name)) || e || '') + ' ' + String((e && (e.code !== undefined ? e.code : (e.status !== undefined ? e.status : ''))) || ''); return /quota|daily|exhaust|10048|limit exceeded/i.test(s); }
+function live07Unavailable(origin, err, shortHint) { const quota = shortHint ? false : (err !== undefined ? live07QuotaKind(err) : live07WriteOutageQuota); return json({ ok: false, error: 'unavailable', retryAfterSec: quota ? live07SecondsToUtcReset(Date.now()) : 60 }, 503, origin); } // LIVE-07 fix round 10 (L1): with no fresh error (a latch-armed answer), the hint class recorded when the latch armed governs. LIVE-07 fix round 12 (M1): a caller that is not reporting an outage at all passes shortHint (the overtake return) — its 503 ALWAYS carries the short 60 s hint, whatever the latch last recorded; and the latch-lapse reset in live07WriteOutageActive retires the recorded kind with the latch, so no bare answer can inherit a stale 24-hour hint once the window has passed.
+/* LIVE-07 fix round 13 (the M3 mitigation — MITIGATION-DESIGN.md,
+   owner-approved الف 2026-12-10): the per-identity probe budget.
+   Round 12’s corrected census (FIX-ROUND-RECORD-LIVE07-R12.md
+   §M3) left the banned branch spending one landed probe write
+   on EVERY banned attempt with no per-identity cap — the only
+   limiter was per-source-IP per-isolate, and sources are
+   unbounded, so a known banned address could burn the shared
+   1,000-writes/day pool. The branch now asks the budget object
+   below whether a probe may be spent; the object enforces
+   LIVE07_BAN_PROBE_BUDGET probes per identity per UTC hour.
+   Under budget the probe is spent exactly as round 11 spends
+   it. Over budget NO probe is spent: the branch answers its
+   byte-identical 401 from the ban knowledge it already holds.
+   That is not the oracle round 11 (H2) closed — H2 was
+   OUTAGE-time distinguishability, and during an outage the
+   latches above the branch answer the uniform 503 before the
+   branch is reached; on a healthy pool a banned 401 is
+   indistinguishable from a wrong-password 401. The one
+   conjunction where a 401 can still slip is the OVER-BUDGET
+   one (over-budget + outage + an isolate whose latch has
+   not yet armed) — the design’s documented residual,
+   strictly smaller than the round-10 memo’s split, and it
+   is NOT closed here. Since fix round 17 the over-budget
+   state has TWO producers, and the second is wider than
+   round 13’s premise (fix round 18, verdict-LIVE07-16,
+   M1; completed by fix round 19, verdict-LIVE07-17, M1 —
+   both restatements are text only; the behaviour is
+   unchanged and stands for the owner’s re-confirmation):
+   the budget is spent at ADMIT time, not when the probe
+   lands, so the over-budget state is produced by ANY 5
+   admissions inside the UTC hour, whether or not the
+   probe landed — INCLUDING admissions during an outage
+   itself: ordinary banned retries inside an outage
+   exhaust banprobe:global with zero landed writes, and
+   no attacker is required; exhaustion and outage can
+   occur in either order. The two producers: (1) the
+   identity’s own budget, spent by ≥5 admitted attempts
+   on THAT identity inside the hour; and (2) the
+   AGGREGATE budget — ANY banned identity’s 5 admissions
+   inside the hour, from ANY isolate, exhaust
+   banprobe:global and make EVERY banned identity refused
+   for the rest of that hour, so the sacrificial attempts
+   need no longer be on the target itself, nor on the
+   answering isolate; then, under outage + a fresh
+   isolate, a banned target answers this 401 while an
+   unbanned attempt answers 503. A failed probe consumes
+   no KV pool — it lands no write — but it DOES consume
+   budget, and in a sustained outage the budget
+   re-exhausts every UTC hour. The
+   budget-FAILURE conjunction is
+   the other path, and it IS closed (fix round 16: a failed
+   ask answers the uniform 503 — see the DO-failure note
+   below). A budget refusal
+   is NOT a write failure: it must never call
+   live07WriteOutageNote, or healthy over-budget answers
+   would start answering 503 and CREATE a healthy-pool split.
+   DO failure — a throw, a non-OK or malformed reply, or the
+   binding absent (this code deployed without its wrangler
+   delta) — makes the helper answer ‘failed’, and since fix
+   round 16 the branch answers the UNIFORM retryable 503 for
+   ‘failed’ (the owner’s choice (a)): no probe is spent, so
+   the uncapped probe exists in no code path, and ‘refused’
+   alone falls through to the branch’s 401. */
+/* LIVE-07 fix round 15 (verdict-LIVE07-14 Findings 2 and 4): the budget call is
+   BOUNDED (LIVE07_BAN_PROBE_TIMEOUT_MS) — a hung object can no longer hold a
+   banned login open; a timeout is a FAILED ask (the caller spends nothing; the
+   object may still have counted the admission, which errs toward fewer probes,
+   never more). And an over-budget REFUSAL is cached per isolate for the rest of
+   the UTC hour (live07BanProbeRefusals): a sustained burn then costs at most
+   (budget + 1) budget requests per identity per isolate per hour, not one per
+   attempt. The cache is keyed by the object name, holds only banned identities
+   (the branch is reached only for them), and a stale-hour entry is inert — the
+   hour check misses and the next refusal overwrites it. A FAILED ask is never
+   cached: failure is not refusal. */
+const LIVE07_BAN_PROBE_TIMEOUT_MS = 2000; // LIVE-07 fix round 15: bound on the ban-probe budget call (verdict-LIVE07-14 Finding 4) — a banned login’s worst-case added wait for the budget answer.
+const live07BanProbeRefusals = new Map(); // LIVE-07 fix round 15: per-isolate over-budget refusal cache — object name -> UTC hour epoch of the refusal (verdict-LIVE07-14 Finding 2).
+const LIVE07_BAN_PROBE_BUDGET = 5; // probes per identity per UTC hour — enforced inside Live07BanProbeDO; the priced constant of MITIGATION-DESIGN.md §1.3
+const LIVE07_BAN_PROBE_GLOBAL_BUDGET = 5; // LIVE-07 fix round 17 (verdict-LIVE07-15, M1): the AGGREGATE probe budget — all banned identities together, enforced by the single global object inside the same admit call. 5 per UTC hour ⇒ at most 120 landed probe writes/day from the whole banned branch (12% of the shared pool — the figure the owner accepted per identity in round 13, now a hard aggregate): a normal day (≈540 writes) plus a maximal burn (120) stays at ≈660 of 1,000.
+const LIVE07_BAN_PROBE_GLOBAL_NAME = 'banprobe:global'; // LIVE-07 fix round 17 (M1): the fixed name of the aggregate budget object — never a sha256hex output (64 hex chars), so it cannot collide with an identity object.
+async function live07BanProbeAdmit(env, email) {
+  // LIVE-07 fix round 15: TRI-STATE answer. 'admit' — the budget object granted
+  // budget; the caller spends the probe. 'refused' — the object answered and the
+  // budget is spent for this UTC hour (or this isolate cached that refusal
+  // earlier in the hour); nothing is probed. 'failed' — the budget could not be
+  // asked: the name derivation threw, the binding is absent, the call threw,
+  // timed out, or replied non-OK / malformed. Rounds 13–14 returned a bare
+  // boolean in which 'refused' and 'failed' were indistinguishable;
+  // verdict-LIVE07-14 Finding 1 makes the distinction load-bearing — the
+  // fail-safe for 'failed' is the owner's choice, taken 2026-12-10: (a) the
+  // uniform 503 — landed in fix round 16 as one edit in the login branch.
+  // 'refused' alone still falls through to the branch's 401.
+  let name;
+  try { name = 'banprobe:' + (await sha256hex(normEmail(email))); } catch (e) { return 'failed'; }
+  const hourEpoch = Math.floor(Date.now() / 3600000);
+  if (live07BanProbeRefusals.get(name) === hourEpoch) return 'refused';
+  let out;
+  try {
+    const ns = env && env.LIVE07_BAN_PROBE_DO;
+    if (!ns || typeof ns.idFromName !== 'function' || typeof ns.get !== 'function') return 'failed';
+    const stub = ns.get(ns.idFromName(name));
+    let timer = null;
+    const bound = new Promise((resolve, reject) => { timer = setTimeout(() => reject(new Error('live07 ban-probe budget call timed out')), LIVE07_BAN_PROBE_TIMEOUT_MS); });
+    const ask = (async () => { const r = await stub.fetch('https://live07-banprobe-do/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'admit', nowMs: Date.now() }) }); if (!r || !r.ok) return null; return await r.json(); })(); // LIVE-07 fix round 17 (verdict-LIVE07-15, L3): the reply BODY read is inside the raced promise — rounds 15–16 raced only the fetch, so an object that returned headers and stalled the body held the login open past the 2,000 ms bound the round-15 record claimed; a timeout is still a FAILED ask, and a late resolution or rejection of the abandoned ask is inert (Promise.race keeps its handlers attached).
+    try { out = await Promise.race([ask, bound]); }
+    finally { if (timer !== null) clearTimeout(timer); }
+    if (!out) return 'failed';
+  } catch (e) { return 'failed'; }
+  if (!out || out.ok !== true) return 'failed';
+  if (out.admit === true) return 'admit';
+  if (out.admit === false) { live07BanProbeRefusals.set(name, hourEpoch); return 'refused'; }
+  return 'failed';
+}
+/* LIVE-07 fix round 4 (H1): per-isolate LOCK MEMO. Verdict-04's H1:
+   a locked account still burned one counter LIST per attempt,
+   because both routes run the count BEFORE the threshold check —
+   the lock did not stop the burn, so ~1,000 attempts on one locked
+   account could still exhaust the account-level list cap and take
+   all logins down until the UTC reset. When a route DERIVES a lock
+   it now memoizes that derived state per isolate: while the memo
+   is live, attempts on the identity are refused with the route's
+   own locked answer BEFORE any legacy get, user lookup or list —
+   zero lists. The memo is keyed on the same identity the lock uses
+   (lf:<email> / loginlock:<ip>) and stores the DERIVED lock expiry
+   (until) for the response shape, but its own validity is CAPPED
+   at LIVE07_LOCK_MEMO_MS — deliberately shorter than the lock
+   duration (up to 900 s). The bound, stated plainly: the clear
+   marker IS cross-isolate (a success on another isolate deletes
+   the seed and writes the marker into KV, and a fresh derivation
+   anywhere honours it at once), but a memo is isolate memory — at
+   full lock duration it would keep refusing a user on THIS isolate
+   for up to the whole remaining lock after they had already
+   succeeded elsewhere (or after the counted set decayed below the
+   threshold in KV), making the lock strictly longer-lived than
+   the KV state it mirrors. Capped at 60 s — the outage latch's own
+   bound, and the same order as KV's propagation horizon — the
+   extension after a cross-isolate success is at most 60 s, and
+   the price is at most ONE re-deriving list per memo window per
+   isolate for a still-locked identity (versus one list per
+   attempt without the memo). A success on the SAME isolate clears
+   the identity's memo on the success path, so an in-flight attempt
+   that passed its checks before a concurrent derivation set the
+   memo never leaves a stale refusal behind. Removing the coupling
+   entirely (rather than bounding it) stays the reopening
+   condition: REG-LIVE07-DO-SUCCESSOR. The map is an optimisation
+   only — losing it (the size guard below) costs lists, never
+   correctness.
+   Round 5 (H1) restates the memo's role against the flag shape:
+   the memo now sits IN FRONT of the KV lock flag (see
+   live07FlagGet below). Inside its 60 s window a repeat locked
+   attempt costs zero KV operations at all; once it lapses, the
+   flag's single get carries the lock to its true expiry, at one
+   get per attempt, globally — the memo is no longer the
+   mechanism that bounds derivations (the flag is), it is a
+   local accelerator that also covers the flag's own
+   write-propagation gap on the deriving isolate. Its eviction
+   is oldest-first (round 5, L2): the round-4 guard cleared the
+   WHOLE map at 1,024 entries, and since the keys are
+   attacker-influenceable identities, one flush forced every
+   locked identity to re-derive at once. Round 6 (L1): the set
+   is delete-then-set, so a repeat set refreshes the key's
+   insertion position and eviction order is genuinely
+   last-set order — the round-5 bytes set in place, so a
+   re-set live lock kept its original slot and could be
+   evicted first, contrary to the round-5 record's wording. */
+const LIVE07_LOCK_MEMO_MS = 60000;
+const live07LockMemo = new Map();
+function live07LockMemoHit(key, nowMs) {
+  const e = live07LockMemo.get(key);
+  if (!e) return null;
+  if (nowMs >= e.exp) { live07LockMemo.delete(key); return null; }
+  return e;
+}
+function live07LockMemoSet(key, until, nowMs) {
+  if (!(until > nowMs)) return;
+  live07LockMemo.delete(key); // LIVE-07 fix round 7 (L1): the delete runs FIRST, before the capacity check below — round 6's delete-then-set still ran the purge first, so refreshing an existing key while the map stood at 1,024 evicted an unrelated oldest entry to free a slot this delete was about to free anyway. Deleted first, a refresh at capacity frees its own slot and the purge serves only genuinely new keys.
+  if (live07LockMemo.size >= 1024) {
+    for (const [k, e] of live07LockMemo) if (nowMs >= e.exp) live07LockMemo.delete(k);
+    while (live07LockMemo.size >= 1024) { const k0 = live07LockMemo.keys().next().value; if (k0 === undefined) break; live07LockMemo.delete(k0); } // LIVE-07 fix round 5 (L2): evict OLDEST-first (Map insertion order) — the round-4 clear() dropped every memo at once, so one attacker-driven flush forced simultaneous re-derivation for all locked identities.
+  }
+  live07LockMemo.set(key, { until: until, exp: Math.min(until, nowMs + LIVE07_LOCK_MEMO_MS) }); // the key was deleted at the top of this function (round 6's delete-then-set, moved ahead of the capacity check in round 7), so this set lands at the newest insertion position.
+}
+function live07LockMemoClear(key) { live07LockMemo.delete(key); }
+/* The derived lock expiry for a counted set: the moment the total
+   (seed + counted attempt keys) falls below the threshold as the
+   counted keys age out of the window — the (threshold - seed)-th
+   newest counted key + the window. A seed at or above the
+   threshold has no observable expiry of its own (its record's TTL
+   is not readable), so the bound returned is one full window from
+   now; the memo cap above makes that over-estimate harmless. */
+function live07LockUntil(counted, seed, threshold, windowMs, nowMs) {
+  const need = threshold - seed;
+  if (need <= 0) return nowMs + windowMs;
+  if (!counted || counted.length < need) return 0;
+  const desc = counted.slice().sort((a, b) => b - a);
+  return desc[need - 1] + windowMs;
+}
+/* LIVE-07 fix round 5 (H1): per-identity KV LOCK FLAG. Verdict-05's
+   H1: even with the round-4 memo, BOTH routes ran the counter LIST
+   before the password check, so EVERY attempt — successful,
+   failed, locked — cost an account-level list, and ordinary
+   legitimate volume alone could exhaust the 1,000/day cap and
+   trip the C1 guard into refusing all logins. The lock state now
+   lives in ONE small KV record per identity — 'lflock:<email>' /
+   'loginlockflag:<ip>', value = the derived lock expiry (ms),
+   TTL = the remaining lock (capped at 3600 s, the admin legacy
+   record's own TTL horizon; derived locks run 900 s) — checked
+   with ONE GET on every attempt:
+     flag live (value > now)  -> refuse with the route's locked
+        answer, after the marker cross-check described below;
+        zero lists.
+     flag absent or expired   -> verify the password.
+     password FAILURE         -> the derivation (the ONLY list in
+        the login path) runs, derives the lock state from the
+        settled keys, and writes or refreshes the flag when the
+        identity is locked.
+     password SUCCESS         -> the flag is deleted alongside the
+        legacy record (and the memo cleared), exactly as the
+        success path already deletes the seed.
+   Neither route had a suitable pre-existing flag record: the user
+   route's lf:<email> is the bare-integer legacy SEED (counted,
+   never a lock state), and the admin route's loginlock:<ip>
+   record is the same kind of seed — its stored 'until' is a
+   pre-pack value the reader only honours after reconciling it
+   against the clear marker and the attempt keys, so it cannot
+   serve as the flag without the derivation it is meant to
+   replace. The flag is therefore a new record inside this pack's
+   envelope. Write discipline: flag puts happen ONLY on
+   derivation/lock events (a failure-path derivation that finds
+   the identity locked, and the admin in-response threshold
+   crossing) — never per attempt; a flag delete happens only on
+   success. A flag READ failure returns -1 and the routes fail
+   closed (429 rate_limit, retryAfterSec 60) before any password
+   check: an unreadable lock state is an UNKNOWN lock state, the
+   same posture as the round-3 admin legacy-read fix — never a
+   silent pass. Derivations are now bounded GLOBALLY per identity
+   by the lock cadence (the flag's own expiry): the arithmetic,
+   including the multi-identity residual, is priced in
+   FIX-ROUND-RECORD-LIVE07-R5.md (H2).
+   The flag's value is JSON { until, at, clear }: 'clear' is the
+   clear-marker value the derivation read. A flag is a CACHE of
+   a derivation, and the marker is its invalidation signal: at
+   read time, a LIVE flag is cross-checked against the current
+   marker (one extra get, only when a flag is actually live —
+   attempts with no flag cost exactly the one flag get), and if
+   the marker is LATER than the value the derivation read
+   (marker ts > flag.clear), a success has landed after the
+   flag was derived and the flag is stale: it is deleted and
+   the attempt proceeds. Round 6 (M1): the test is a strict
+   later-than, NOT a difference — an EXPIRED marker reads 0,
+   which differs from any real derivation value, so round 5's
+   equality test also invalidated a flag whose marker had
+   simply aged out (the user marker's 900 s TTL is always
+   shorter than the derived lock it precedes), silently
+   opening the lock at the marker's own expiry; an absent or
+   older marker is not a success and keeps the flag honoured,
+   exactly as a failed marker read does. This is what keeps the
+   round-4 M2 resurrection fix intact under the flag shape: a
+   failure whose derivation raced a concurrent success on stale
+   evidence (the seed and marker both still invisible to it) can
+   set a flag after that success's own flag-delete, but the very
+   next read sees the landed marker, invalidates the flag, and
+   the lock does not outlive the success (REG-LIVE07-FLAG-BOUND).
+   Round 7 (L3) bounds that sentence: invalidation at the first
+   subsequent read holds only while the success's marker LIVES
+   (900 s user / 3,600 s admin TTL). A raced flag whose first
+   subsequent read comes after the marker has expired reads
+   marker ts 0 — not later than its clear — and is honoured to
+   its own until instead; the overhang past the marker's expiry
+   is bounded by the race gap itself plus up to ~60 s of the
+   flag record's TTL-floor overhang (round 6, M3), and a flag's
+   until never exceeds the derived lock it caches.
+   If the marker read itself fails, the flag is honoured — the
+   fail-closed direction for a locked identity. */
+async function live07FlagGet(env, flagKey) {
+  try {
+    const raw = await env.LEADS.get(flagKey);
+    if (!raw) return null;
+    try { const o = JSON.parse(raw); if (o && typeof o.until === 'number') return { until: o.until, at: o.at || 0, clear: (typeof o.clear === 'number' ? o.clear : 0) }; } catch (e) {}
+    const v = parseInt(raw || '0', 10);
+    return isFinite(v) && v > 0 ? { until: v, at: 0, clear: 0 } : null;
+  } catch (e) { return -1; }
+}
+async function live07FlagSet(env, flagKey, until, nowMs, clearSeen) {
+  if (!(until > nowMs)) return true; // LIVE-07 fix round 8 (H1): the return reports whether the flag write LANDED — true also when no write was needed (an expired lock writes nothing and fails nothing); the failure-path settle branches gate their distinguishing lock answer on it (see the two routes).
+  const ttl = Math.min(3600, Math.max(60, Math.ceil((until - nowMs) / 1000))); // LIVE-07 fix round 6 (M3): KV rejects expirationTtl below 60 — round 5's Math.max(1, ...) computed a TTL the platform refuses for a lock with <60 s remaining, and the catch below swallowed the rejection, so the flag was silently never written (only the deriving isolate's memo covered the lock; every other isolate re-derived at one list each). The 60 s floor is harmless: readers compare the stored until against now, so a record that outlives its lock value reads as expired.
+  try { await env.LEADS.put(flagKey, JSON.stringify({ until: until, at: nowMs, clear: clearSeen || 0 }), { expirationTtl: ttl }); return true; } catch (e) { return false; }
+}
+async function live07FlagClear(env, flagKey) {
+  try { await env.LEADS.delete(flagKey); } catch (e) {}
+}
+
 /* Pack R10-01/02 (R9C-01/R9C-02): DURABLE aggregate bound for the
    video serve route. The in-memory limited() layer is per-isolate,
    its IPv6 key stops at the /64 (rotatable across a /48), and the
@@ -16293,18 +17078,24 @@ async function pdelExecute(env, email, addrNorm) {
     await idxRemove(env, 'leads', lid);
   }
 }
-async function purgeUserSessions(env, email) {
+async function purgeUserSessions(env, email, excludeKey, mintTs, pst) { // LIVE-07 fix round 14 (verdict-LIVE07-13 H1): pst — an optional out-parameter ({ overtaken: false }) the login route passes in; the scan writes the overtake into it AT THE MOMENT it is observed (the marked assignment in the scan below), so the route can still honour the owner rule when the scan THROWS after the overtake — the round-13 form carried the report only in the return value, and a page-2 list rejection (the list-cap residual (b)(1)) left the route’s lfPurge null and the overtaken login answering 200 over a session the finally had already deleted. Callers that pass no pst are unchanged. LIVE-07 fix round 9 (L1): excludeKey — one session key the purge must skip (the login route passes its just-minted session, which is what lets it mint first and purge second); every other caller passes nothing and the purge is unchanged. LIVE-07 fix round 10 (I2): mintTs — the caller’s own mint time; when given, the purge deletes only sessions minted STRICTLY BEFORE it, so under true overlap (both purges listing after both sessions land) the later login’s session survives instead of both dying. LIVE-07 fix round 11 (H1): verdict-LIVE07-11 showed the round-10 rule REGRESSED under the late-put interleaving (A mints, B mints+writes+purges, A’s put lands late, A’s purge spares B) — TWO sessions survived. When mintTs is given and the scan finds a session minted STRICTLY AFTER the caller’s own mint, the caller has been OVERTAKEN: the purge deletes the caller’s OWN session (excludeKey) as well and returns { overtaken: true }, and the login route answers a retryable 503 (owner rule, Erfan 2026-12-10: the newer-mint login always wins; the overtaken login deletes its own session and answers a retryable 503). An EQUAL mint is spared without overtaking (millisecond resolution — the standing I2 rule). Callers without mintTs always get { overtaken: false } and unchanged behaviour. LIVE-07 fix round 12 (M2): the per-key delete inside the scan is CONTAINED (a rejected delete no longer aborts the purge — verdict-LIVE07-12 showed it could throw before the self-delete, leaving the overtaken login answering 200 with two sessions alive), and the overtake self-delete runs in a FINALLY, so it executes even if the scan aborts after the overtake was observed.
+  let overtaken = false; // LIVE-07 fix round 11 (H1): set when the scan meets a session minted strictly after the caller’s own mint.
   const target = normEmail(email);
   let cursor;
+  try { // LIVE-07 fix round 12 (M2): the scan runs under the FINALLY below, so the overtake self-delete executes even when the scan aborts (e.g. a list failure after the overtake was observed).
   do {
     const page = await kvList(env, { prefix: 'usess:', limit: 1000, cursor: cursor });
     await Promise.all(page.keys.map(async function (k) {
+      if (excludeKey && k.name === excludeKey) return; // LIVE-07 fix round 9 (L1): the caller’s own fresh session is not one of the “every OTHER” sessions this purge exists to revoke.
       let s = null;
       try { s = await env.LEADS.get(k.name, { type: 'json' }); } catch (e) { s = null; }
-      if (s && normEmail(s.email) === target) { if (s.token) sessCache.delete('usess:' + s.token); else sessCache.delete(k.name); await env.LEADS.delete(k.name); } // PM8b (#41 minor): the isolate cache key is 'usess:'+RAW token (userAuth), while k.name is the HASHED KV key post-PMV1 — deleting by k.name never evicted anything, so a purged session stayed honoured in this isolate for up to 60s. BUT the stored session body is {email, exp} — it does NOT carry the raw token, so the eviction can only fire for a record that has one; for today's records the cache entry expires on its own ≤60s TTL (bounded, recorded in review-features-PM8.md). The k.name delete stays as the legacy-shape fallback.
+      if (mintTs && s && normEmail(s.email) === target && typeof s.exp === 'number' && (s.exp - 30 * 86400000) >= mintTs) { if ((s.exp - 30 * 86400000) > mintTs) { overtaken = true; if (pst) pst.overtaken = true; } return; } // LIVE-07 fix round 10 (I2): this session was minted at or after the caller’s own mint (mint derived from the record’s exp — the login route sets exp = mint + 30 days) — it is not one of the older sessions this purge exists to revoke. Records without a numeric exp keep the pre-round-10 behaviour (purged when the email matches). LIVE-07 fix round 11 (H1): a STRICTLY later mint additionally marks the caller OVERTAKEN — that session is the winner and is still spared; the caller’s own session is deleted after the scan (below). LIVE-07 fix round 14 (H1): the overtake is written to the caller’s out-parameter (pst) in the same instant — before any later page can throw — so the route’s post-catch check sees it even when this scan never returns.
+      if (s && normEmail(s.email) === target) { if (s.token) sessCache.delete('usess:' + s.token); else sessCache.delete(k.name); try { await env.LEADS.delete(k.name); } catch (e) {} } // PM8b (#41 minor): the isolate cache key is 'usess:'+RAW token (userAuth), while k.name is the HASHED KV key post-PMV1 — deleting by k.name never evicted anything, so a purged session stayed honoured in this isolate for up to 60s. BUT the stored session body is {email, exp} — it does NOT carry the raw token, so the eviction can only fire for a record that has one; for today's records the cache entry expires on its own ≤60s TTL (bounded, recorded in review-features-PM8.md). The k.name delete stays as the legacy-shape fallback. LIVE-07 fix round 12 (M2): the delete is guarded per key — a rejected delete leaves the record to its own TTL or the next purge, but it must never abort the scan: the purge’s completion (and, since round 11, the overtake self-delete after it) is worth more than any single key’s removal.
     }));
     cursor = page.list_complete ? undefined : page.cursor;
   } while (cursor);
+  } finally { if (overtaken && excludeKey) { try { await env.LEADS.delete(excludeKey); } catch (e) {} } } // LIVE-07 fix round 11 (H1): the overtaken caller deletes its OWN session — the newer login’s session (spared above) is the single survivor. Best-effort: a refused delete cannot change the answer (the route answers the retryable 503 either way); a stranded record is removed by the winner’s next purge or dies on its own 30-day TTL. LIVE-07 fix round 12 (M2): the self-delete sits in the scan’s FINALLY — verdict-LIVE07-12 showed the sequential form ran only when every per-key delete had succeeded. If the scan itself throws after the overtake was observed, the finally still deletes the caller’s own session before the throw propagates; the route’s catch then leaves that login answering from a session record that is already gone (its token cannot authenticate), and a completed scan returns the overtake report exactly as before.
+  return { overtaken: overtaken }; // LIVE-07 fix round 11 (H1): every pre-round-11 caller ignores the return value.
 }
 
 // ---- unified contacts (the realtor desk): users + leads + viewings merged by email ----
@@ -33370,6 +34161,91 @@ async function ebChainDigest(pairs) {
    applies (PACK-A v2 M1). Shared by the DO read path and the
    rollback index rebuild so every surface sees the same order. */
 function ebRecordCmp(a, b) { const ta = String((a && a.ts) || ''), tb = String((b && b.ts) || ''); if (ta !== tb) return ta < tb ? -1 : 1; const ia = String((a && a.id) || ''), ib = String((b && b.id) || ''); return ia < ib ? -1 : (ia > ib ? 1 : 0); }
+/* LIVE-07 fix round 13 (the M3 mitigation — MITIGATION-DESIGN.md,
+   owner-approved الف 2026-12-10): the ban-probe budget object.
+   One instance per banned identity, addressed by
+   idFromName('banprobe:' + sha256hex(normEmail(email))) — the
+   raw email never appears as an object name, and the
+   normalisation is isBanned’s own, so +tag/dot variants of a
+   banned address share the one budget the ban itself covers —
+   plus ONE aggregate instance, addressed by the fixed name
+   LIVE07_BAN_PROBE_GLOBAL_NAME ('banprobe:global'), which
+   enforces the round-17 aggregate budget (verdict-LIVE07-15,
+   M1). SQLite-backed (the Free plan creates SQLite-backed
+   classes only): the wrangler delta (wrangler.delta-live07-
+   r17.toml) ships the LIVE07_BAN_PROBE_DO binding and the
+   new_sqlite_classes migration in the SAME deploy as this
+   class — while the binding is absent the branch answers the
+   uniform 503 to every banned attempt (fix round 16) and
+   spends nothing, never uncapped.
+   One row: { hourEpoch, count } for the current UTC hour,
+   bucketed by THIS object’s own clock (fix round 17,
+   verdict-LIVE07-15 L2 — rounds 13–16 bucketed by the
+   caller’s payload.nowMs, so a worker isolate whose clock
+   lagged at an hour boundary could reset a newer stored
+   hour and hand out extra admissions; payload.nowMs is
+   still accepted and ignored for bucketing). admit() is
+   the identity op: the identity budget is checked first;
+   only an identity with budget remaining asks the global
+   object (op admit-global, the same binding, inside this
+   same call — no second worker request), and only when
+   BOTH budgets admit is the identity slot spent, so the
+   global row counts exactly the probes authorised. A
+   global refusal spends no identity slot; a global FAILURE
+   (the binding unavailable inside the object, a throw, a
+   non-OK or malformed reply) answers { ok: false }, which
+   the helper reads as a FAILED ask — the branch’s uniform
+   503, never an uncapped probe. Admits serialise on this
+   instance’s queue (the EbLedgerDO pattern in this file):
+   the identity check-and-increment now spans the internal
+   global call, and the queue is what keeps the read and
+   the write from interleaving with a second admit on the
+   same object. When REG-LIVE07-DO-SUCCESSOR lands, its
+   per-identity object takes over this row (same identity
+   hash, same admit semantics) and this binding retires. */
+export class Live07BanProbeDO {
+  constructor(state, env) {
+    this.state = state; this.env = env; this._q = null;
+    this.state.storage.sql.exec('CREATE TABLE IF NOT EXISTS probe (id INTEGER PRIMARY KEY CHECK (id = 1), hourEpoch INTEGER NOT NULL, count INTEGER NOT NULL)');
+  }
+  async fetch(request) {
+    let payload = null;
+    try { payload = await request.json(); } catch (e) {}
+    if (!payload || (payload.op !== 'admit' && payload.op !== 'admit-global')) return new Response(JSON.stringify({ ok: false, error: 'validation' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+    const self = this;
+    const prev = this._q || Promise.resolve();
+    const job = prev.then(function () { return self._admit(payload); }, function () { return self._admit(payload); });
+    this._q = job.then(function () {}, function () {});
+    return job;
+  }
+  async _admit(payload) {
+    const hourEpoch = Math.floor(Date.now() / 3600000); // this object’s own clock (fix round 17, L2) — payload.nowMs is accepted and ignored for the bucket
+    const isGlobal = payload.op === 'admit-global';
+    const budget = isGlobal ? LIVE07_BAN_PROBE_GLOBAL_BUDGET : LIVE07_BAN_PROBE_BUDGET;
+    const rows = this.state.storage.sql.exec('SELECT hourEpoch, count FROM probe WHERE id = 1').toArray();
+    const stored = rows.length ? rows[0] : null;
+    let count = (stored && stored.hourEpoch === hourEpoch) ? stored.count : 0;
+    const persist = () => { this.state.storage.sql.exec('INSERT INTO probe (id, hourEpoch, count) VALUES (1, ?, ?) ON CONFLICT(id) DO UPDATE SET hourEpoch = excluded.hourEpoch, count = excluded.count', hourEpoch, count); };
+    const answer = (admit) => new Response(JSON.stringify({ ok: true, admit: admit, count: count, hourEpoch: hourEpoch }), { headers: { 'Content-Type': 'application/json' } });
+    if (count >= budget) { if (!stored || stored.hourEpoch !== hourEpoch) persist(); return answer(false); }
+    if (!isGlobal) {
+      let g = null;
+      try {
+        const ns = this.env && this.env.LIVE07_BAN_PROBE_DO;
+        if (!ns || typeof ns.idFromName !== 'function' || typeof ns.get !== 'function') throw new Error('live07 global budget: binding unavailable inside the object');
+        const gstub = ns.get(ns.idFromName(LIVE07_BAN_PROBE_GLOBAL_NAME));
+        const gresp = await gstub.fetch('https://live07-banprobe-do/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ op: 'admit-global', nowMs: Date.now() }) });
+        if (!gresp || !gresp.ok) throw new Error('live07 global budget: non-OK reply');
+        g = await gresp.json();
+      } catch (e) { return new Response(JSON.stringify({ ok: false, error: 'global_budget_unavailable' }), { status: 500, headers: { 'Content-Type': 'application/json' } }); }
+      if (!g || g.ok !== true) return new Response(JSON.stringify({ ok: false, error: 'global_budget_unavailable' }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+      if (g.admit !== true) { if (!stored || stored.hourEpoch !== hourEpoch) persist(); return answer(false); }
+    }
+    count += 1; persist();
+    return answer(true);
+  }
+}
+
 export class EbLedgerDO {
   constructor(state, env) { this.state = state; this.env = env; this._q = null; this._opTimeoutMs = 30000; }
   async fetch(request) {
@@ -36302,10 +37178,42 @@ async function handleRequest(request, env, ctx) {
         d = d || {};
         const email = String(d.email || '').trim().toLowerCase().slice(0, 160);
         const pass = String(d.password || '').slice(0, 256);
-        if (await isBanned(env, email)) { await makePassHash(pass); return json({ ok: false, error: 'credentials' }, 401, origin); } // no per-attempt purge (purgeUserSessions lists usess: — a list-quota lever for strangers); the ban-time purge + userAuth's ban check already close live sessions, and the dummy hash keeps timing flat
+        if (live07OutageActive(Date.now())) return json({ ok: false, error: 'rate_limit', retryAfterSec: 60 }, 429, origin); // LIVE-07 fix round 3 (M1): this isolate has seen a counter-list failure inside the latch window — answer EVERY attempt identically, before any lookup or count, so the outage cannot be read as an account-existence oracle (see live07OutageNote). LIVE-07 fix round 4 (M1): the latch check sits ABOVE the banned branch — verdict-04 showed the round-3 order leaked ban status during an outage (a banned email got the banned branch's 401 while every other email got the latch's 429). While the latch is armed the answer is the identical 429 for banned and unbanned alike; with no outage armed, the banned branch below answers exactly as before.
+        if (live07WriteOutageActive(Date.now())) return live07Unavailable(origin); // LIVE-07 fix round 8 (H1): a gated counter write has failed on this isolate inside the latch window — every attempt answers the uniform 503 before any lookup, so the exhaustion state leaks nothing at all on this isolate (see live07WriteOutageNote).
+        const lfBanned = await isBanned(env, email); // LIVE-07 fix round 10 (L2): the ban READ sits BELOW both outage latch returns again — verdict-LIVE07-10 showed the round-9 hoist was unnecessary (the M1 closure lives in the probe gate on the ANSWER, not in the read’s position) and costly: an unguarded get above the latches spent a read on every latched attempt, and a throwing get would have answered a 500 ahead of the uniform 429/503. Below the latches, a latched attempt spends no ban read at all; on the unlatched path the read precedes only the ban branch itself, exactly where round 8 had it.
+        if (lfBanned) {
+          const lfAdmit = await live07BanProbeAdmit(env, email); // LIVE-07 fix round 13 (the M3 mitigation), restructured by fix round 15 (verdict-LIVE07-14) and completed by fix round 16 (Finding 1 — the owner chose (a) on 2026-12-10): the probe budget is asked FIRST, inside the branch and below both latches — a latched attempt never reaches here, so it spends no DO request either. The answer is a TRI-STATE: 'admit' spends the probe below; 'refused' (the budget is spent for this UTC hour — the object answered, and this isolate then caches the refusal for the rest of the hour) falls through to the branch's own 401 with NO write spent and NO outage note (a refusal is not a write failure); 'failed' (the budget could not be asked: binding absent, throw, non-OK or malformed reply, or the bounded call timed out) answers the UNIFORM 503 on the next line — no probe is attempted and NO outage note is taken: a budget failure is not a KV write failure, and arming the write latch on it would extend the 503 to unbanned traffic on this isolate. The DO-failure + outage + unlatched-isolate cell therefore closes with NO prerequisite; the stated cost is the mirror split while the object is down and the pool is healthy — banned attempts receive the retryable 503 rather than the 401.
+          if (lfAdmit === 'failed') return live07Unavailable(origin, undefined, true); // LIVE-07 fix round 16 (verdict-LIVE07-14 Finding 1, owner choice (a)): the uniform 503 for a budget that could not be asked — see the admit comment above.
+          let lfProbe = true; let lfProbeErr = null; // LIVE-07 fix round 10 (M1/L1): the probe error rides along so the 503 it gates can carry the right hint class.
+          const lfProbeTs = Date.now() - 900000;
+          if (lfAdmit === 'admit') { try { await env.LEADS.put('lf:' + email + ':' + live07AttemptSuffix(lfProbeTs), String(lfProbeTs), { expirationTtl: 900 }); } catch (e) { lfProbe = false; lfProbeErr = e; } }
+          // LIVE-07 fix round 11 (H2): the probe is spent on EVERY banned attempt — the round-10 memo is retired (see the retirement note at the memo block): during an outage this probe fails, lands nothing, and the gate below answers the uniform 503, so ban status is indistinguishable mid-outage. LIVE-07 fix round 13 (the M3 mitigation): the probe is now spent only when the budget object admits the attempt (see live07BanProbeAdmit) — under a burn the budget, not the pool, absorbs the attempts; when the budget refuses, no probe exists to fail, the branch answers its 401 from its own ban knowledge, and live07WriteOutageNote is NOT called (a budget refusal is not a write failure).
+          if (!lfProbe) { live07WriteOutageNote(false, Date.now(), lfProbeErr); return live07Unavailable(origin, undefined, true); } // LIVE-07 fix round 9 (M1): the ban answer sits behind this write probe — one attempt-family put, stamped exactly on the window boundary so the reader never counts it (a probe is not a failed attempt, and a lifted ban must not inherit a fabricated count). When the pool refuses the probe, the answer is the uniform 503, never the ban’s 401: in an outage, ban status is indistinguishable from every other attempt. The probe costs one write per banned attempt, priced in FIX-ROUND-RECORD-LIVE07-R9.md. LIVE-07 fix round 17 (verdict-LIVE07-15, M2): the gate answer carries the SHORT hint — the probe error’s kind is recorded by the note for the latch-armed answers that follow, but a first-attempt answer never carries the fresh kind: the round-10 with-error form answered the seconds-to-reset under a quota failure while the round-16 fail-safe answered 60, a ban-status oracle in the body; the two paths now return the same form.
+          // LIVE-07 fix round 16: this 401 is reached only by an admitted attempt whose probe landed and by a 'refused' one — a 'failed' budget answer returned the uniform 503 above (verdict-LIVE07-14 Finding 1, owner choice (a)); the round-15 HELD SLOT is filled.
+          await makePassHash(pass); return json({ ok: false, error: 'credentials' }, 401, origin);
+        } // no per-attempt purge (purgeUserSessions lists usess: — a list-quota lever for strangers); the ban-time purge + userAuth's ban check already close live sessions, and the dummy hash keeps timing flat LIVE-07 fix round 9 (M1): lfBanned was read above the outage latches — while either latch is armed this branch is never reached, and on the per-attempt path the probe above gates the answer, so the ban’s 401 exists only while the counter family is writable, exactly when every other branch’s distinguishing answers are also available; the healthy answer is byte-identical to every prior round. LIVE-07 fix round 11 (H2): the probe above is again spent on every banned attempt (the round-10 memo is retired), so the ban’s 401 exists only behind a probe write that has JUST landed — during an outage there is no memo for it to hide behind. LIVE-07 fix round 13 (the M3 mitigation): on the over-budget path the 401 is answered WITHOUT a just-landed probe, from the branch’s existing ban knowledge — safe on a healthy pool for exactly the round-9 reason (this isolate is in no observed outage: both latches above are unarmed and every other branch’s distinguishing answers are equally available); the residual conjunction (over-budget + an outage this isolate has not observed) is the design’s documented, accepted residual — FIX-ROUND-RECORD-LIVE07-R13.md.
         const lfK = 'lf:' + email;
-        const lf = parseInt((await env.LEADS.get(lfK)) || '0', 10);
-        if (lf >= 10) return json({ ok: false, error: 'rate_limit' }, 429, origin);
+        const lfFlagKey = 'lflock:' + email;
+        if (live07LockMemoHit(lfK, Date.now())) return json({ ok: false, error: 'rate_limit' }, 429, origin); // LIVE-07 fix round 4 (H1): this isolate has already derived this account locked inside the memo window — the lock's own answer, with NO counter list, legacy get or user lookup spent (see live07LockMemoSet). Placed after the banned branch so banned answers stay identical in every state. LIVE-07 fix round 5 (H1): the memo is now only the local accelerator in front of the KV lock flag below (see live07FlagGet).
+        let lfFlag = await live07FlagGet(env, lfFlagKey); // LIVE-07 fix round 6 (M2): let, not const — the invalidation branch below nulls it after deleting a stale flag, so the success path spends no second delete on a record already gone.
+        if (lfFlag === -1) return json({ ok: false, error: 'rate_limit', retryAfterSec: 60 }, 429, origin); // LIVE-07 fix round 5 (H1): the lock-flag read FAILED — the lock state is UNKNOWN, so fail closed with the short-retry 429 before any password check (the round-3 admin legacy-read posture), spending no list.
+        if (lfFlag && lfFlag.until > Date.now()) {
+          const lfMark = await live07ClearTs(env, 'lfclear:' + email);
+          if (!lfMark.ok || lfMark.ts <= lfFlag.clear) return json({ ok: false, error: 'rate_limit' }, 429, origin); // LIVE-07 fix round 5 (H1): the KV lock flag is live and still valid — the lock's own answer (the flag get plus, only for a live flag, the marker cross-check get; zero lists). Placed after the banned branch so banned answers stay identical in every state. LIVE-07 fix round 6 (M1): invalidation requires a LATER marker (ts > the derivation's clear) — round 5's equality test also fired when the marker had EXPIRED (an expired marker reads 0, which differs from the derivation's value), so a lock silently self-invalidated at the marker's own 900 s TTL although its derived until ran past it; an absent or older marker is not a success and keeps the flag honoured, exactly as a failed marker read already did.
+          await live07FlagClear(env, lfFlagKey); // the marker moved after this flag was derived — a success landed in between; the flag is stale and is dropped (see live07FlagGet, REG-LIVE07-FLAG-BOUND).
+          lfFlag = null; // LIVE-07 fix round 6 (M2): the stale flag is already deleted — the success path below must not spend a second delete on it.
+        }
+        /* Pack R9-LIVE-07, restructured by fix round 5 (H1): the
+           user lookup runs BEFORE any counting (round-2 M1 parity:
+           an unknown or Google-only email costs no counter list),
+           and the count itself now runs ONLY on the failure path
+           below — pre-verify, a correct password is refused ONLY
+           by the memo or the KV lock flag above, never by a list.
+           The legacy seed (a pre-fix lf:<email> integer, still
+           honoured so a deploy does not reset in-flight counters;
+           the record's own 900 s TTL ends the transition) is read
+           on the failure path, where the derivation happens.
+           Threshold unchanged: >= 10 answers 429 rate_limit. */
         const raw = await siteKvGet(env, 'user:' + email);
         if (!raw) { await makePassHash(pass); return json({ ok: false, error: 'credentials' }, 401, origin); }
         let user = null;
@@ -36313,22 +37221,103 @@ async function handleRequest(request, env, ctx) {
         if (!user) { await makePassHash(pass); return json({ ok: false, error: 'credentials' }, 401, origin); }
         if (user.viaGoogle || user.passHash === 'google') { await makePassHash(pass); return json({ ok: false, error: 'credentials' }, 401, origin); } // Google-only account: there is no password credential to check (explicit guard, cycle 26)
         if (!(await verifyUserPass(user, pass))) {
-          await env.LEADS.put(lfK, String(lf + 1), { expirationTtl: 900 });
+          /* LIVE-07 fix round 5 (H1): THE DERIVATION — the only
+             counter list in the login path runs here, after the
+             password has failed. It reads the legacy seed and the
+             settled attempt keys, and:
+               - scan UNKNOWN (listOk false — a list error, or a
+                 truncated scan with no boundary, round-5 M2): the
+                 attempt is still recorded (ONE put of its own key,
+                 as below), the outage latch is armed, and the
+                 answer is this failure's own 401 — the password
+                 already failed, so nothing about C1 weakens: a
+                 correct password never reaches this branch, and a
+                 settled lock is carried by the flag, not the scan.
+               - settled count (seed gated + keys) ALREADY >= 10
+                 before this attempt: the identity was locked
+                 before it arrived — settle the flag (and the memo)
+                 from the derived expiry and answer the lock's own
+                 429, writing NO attempt key (a locked refusal
+                 records nothing, exactly as the pre-verify shape).
+               - otherwise: ONE put of this attempt's own key (same
+                 write count as the old counter put, 900 s TTL as
+                 before; parallel failures can no longer overwrite
+                 each other); a surviving legacy record is re-put
+                 UNCHANGED under the gates below; and if THIS
+                 failure reaches the threshold, the flag (and memo)
+                 are written now, so the NEXT attempt is refused by
+                 the flag for one get. This attempt still answers
+                 401 — the threshold-crossing attempt kept its
+                 existing response in every prior round.
+             The seed gate (round 4, M2) is unchanged in substance:
+             the seed counts ONLY while no clear marker exists — it
+             is a bare integer with no timestamp of its own, it can
+             only ever carry failures from before the marker
+             (post-deploy code never changes its value, and a
+             success DELETES it while writing the marker), so a seed
+             readable alongside a marker is a stale resurrected
+             copy, not a live counter; marker presence is the admin
+             route's lockRec.at <= clear gate in the only form a
+             timestamp-less value admits. */
+          const lfNow = Date.now();
+          const lfLegacyRaw = await env.LEADS.get(lfK);
+          const lfLegacy = parseInt(lfLegacyRaw || '0', 10) || 0;
+          const lfState = await live07Count(env, lfK + ':', 'lfclear:' + email, 900000, lfNow);
+          live07OutageNote(lfState.listOk, lfNow); // LIVE-07 fix round 3 (M1): a failed scan arms the per-isolate outage latch — round 5: armed from the failure path, the only place scans now run.
+          if (!lfState.listOk) {
+            let lfRec = true;
+            try { await env.LEADS.put(lfK + ':' + live07AttemptSuffix(lfNow), String(lfNow), { expirationTtl: 900 }); } catch (e) { lfRec = false; live07WriteOutageNote(false, lfNow, e); } // LIVE-07 fix round 6 (I6): guarded, at parity with the admin route's attempt puts — round 5's bare await turned a rejected put into a 500 instead of this failure's own 401.
+            if (!lfRec) { live07WriteOutageNote(false, lfNow); return live07Unavailable(origin, undefined, true); } // LIVE-07 fix round 8 (H1): the attempt could NOT be recorded — the counter is unwritable, so this failure must not carry its distinguishing 401: a correct password in the same state answers 503 at its own gate, and so does this one (see live07Unavailable). LIVE-07 fix round 17 (verdict-LIVE07-15, M2): the SHORT hint on a first-attempt answer — the kind this failure teaches the isolate is recorded by the outage note and governs only the latch-armed answers that follow; a first-attempt answer never carries the fresh kind, so it is byte-identical to the fail-safe’s 503 and to every other first-attempt outage answer on this route.
+            return json({ ok: false, error: 'credentials' }, 401, origin);
+          }
+          const lfSeed = lfState.clear > 0 ? 0 : lfLegacy;
+          const lfBefore = lfSeed + lfState.count;
+          if (lfBefore >= 10) {
+            const untilB = lfState.floored ? (lfState.oldest + 900000) : live07LockUntil(lfState.counted, lfSeed, 10, 900000, lfNow);
+            let lfGate = false;
+            if (untilB > lfNow && lfState.clearReadOk) lfGate = await live07FlagSet(env, lfFlagKey, untilB, lfNow, lfState.clear); // LIVE-07 fix round 7 (L2): the flag is seeded only when the derivation's marker read SUCCEEDED — lfState.clear is 0 both for "no marker" and for "marker unreadable", and a flag baked with clear 0 beside a real marker M is invalidated by the very next cross-check (M > 0), silently losing the settled lock: a fail-open on a transient read failure. With the read failed, the lock is carried by this isolate's memo and by in-response re-derivation until a derivation that can read the marker settles the flag (round 5's L1 re-put gate, extended to the flag itself).
+            if (!lfGate) { try { await env.LEADS.put(lfK + ':' + live07AttemptSuffix(lfNow), String(lfNow), { expirationTtl: 900 }); lfGate = true; } catch (e) { live07WriteOutageNote(false, lfNow, e); } } // LIVE-07 fix round 8 (H1): the lock’s 429 is a distinguishing answer, so it is gated on a counter write having landed — the flag write above, or, when that write was skipped (unreadable marker, round-7 L2) or rejected (a selective flag-write failure — the (w2)/(x7) shape, where the counter itself is still writable), this attempt’s own key: a wrong-password attempt is a true attempt and recording it is honest, so a selective flag failure still answers the lock (the flag degrades to derivation cost, as rounds 5–7 proved) while a pool that refuses EVERY write refuses the lock’s answer too.
+            if (!lfGate) { live07WriteOutageNote(false, lfNow); return live07Unavailable(origin, undefined, true); } // LIVE-07 fix round 17 (verdict-LIVE07-15, M2): the SHORT hint on a first-attempt answer — the kind this failure teaches the isolate is recorded by the outage note and governs only the latch-armed answers that follow; a first-attempt answer never carries the fresh kind, so it is byte-identical to the fail-safe’s 503 and to every other first-attempt outage answer on this route.
+            if (untilB > lfNow) live07LockMemoSet(lfK, untilB, lfNow);
+            return json({ ok: false, error: 'rate_limit' }, 429, origin);
+          }
+          let lfRec = true;
+          try { await env.LEADS.put(lfK + ':' + live07AttemptSuffix(lfNow), String(lfNow), { expirationTtl: 900 }); } catch (e) { lfRec = false; live07WriteOutageNote(false, lfNow, e); } // LIVE-07 fix round 6 (I6): guarded, at parity with the admin route (see the !listOk branch above) — a rejected put must not turn a failed login into a 500.
+          if (!lfRec) { live07WriteOutageNote(false, lfNow); return live07Unavailable(origin, undefined, true); } // LIVE-07 fix round 8 (H1): an unrecordable failure answers the uniform 503, not its distinguishing 401 — the gate write precedes every distinguishing response on this path. LIVE-07 fix round 17 (verdict-LIVE07-15, M2): the SHORT hint on a first-attempt answer — the kind this failure teaches the isolate is recorded by the outage note and governs only the latch-armed answers that follow; a first-attempt answer never carries the fresh kind, so it is byte-identical to the fail-safe’s 503 and to every other first-attempt outage answer on this route.
+          if (lfLegacyRaw && lfState.clear <= 0 && lfState.clearReadOk) { try { await env.LEADS.put(lfK, lfLegacyRaw, { expirationTtl: 900 }); } catch (e) {} } // LIVE-07 fix round 4 (M2): never re-put a seed a clear marker covers — that re-put is the resurrection (see the seed gate above). LIVE-07 fix round 5 (L1): and never re-put when the marker READ failed (clearReadOk false) — a read error must not refresh a possibly-resurrecting copy.
+          if (lfBefore + 1 >= 10) {
+            const untilA = live07LockUntil(lfState.counted.concat([lfNow]), lfSeed, 10, 900000, lfNow);
+            if (untilA > lfNow) { if (lfState.clearReadOk) await live07FlagSet(env, lfFlagKey, untilA, lfNow, lfState.clear); live07LockMemoSet(lfK, untilA, lfNow); } // LIVE-07 fix round 7 (L2): the marker-read gate, as in the settled branch above.
+          }
           return json({ ok: false, error: 'credentials' }, 401, origin);
         }
-        await env.LEADS.delete(lfK);
-        try { await purgeUserSessions(env, email); } catch (e) {} // Pack PA2-ADVISOR-SEC (SEC-102): single-session posture at login (the Academy posture) — a successful password login revokes every OTHER live session BEFORE the fresh one below is minted. Runs only AFTER the password verifies, so it is not a list-quota lever for strangers (the banned-check note above stands).
+        let lfLegacySeen = null;
+        try { lfLegacySeen = await env.LEADS.get(lfK); } catch (e) { lfLegacySeen = null; }
+        if (lfLegacySeen) { try { await env.LEADS.delete(lfK); } catch (e) {} } // LIVE-07 fix round 7 (M1): the legacy delete is spent ONLY when this success's own read shows a record present — rounds 1-6 deleted unconditionally, one write of the shared 1,000/day pool per success against a key that, post-transition, does not exist (round 6's M2 waste argument, applied to the one delete it exempted). The read draws on the 100,000/day read pool instead. A record this read does not show (absent, or not yet visible to this isolate) is NOT deleted: it dies on its own 900 s TTL, the clear marker written below retires it for counting from the moment the marker is visible, and its last write precedes this success, so it cannot outlive that marker (FIX-ROUND-RECORD-LIVE07-R7.md). The delete itself stays guarded (round 6, M2): a rejected delete cannot 500 a verified login, and a failed delete is harmless for the same marker reason.
+        live07LockMemoClear(lfK); // LIVE-07 fix round 4 (H1): a success on this isolate invalidates its lock memo for this account — an in-flight success that passed its checks before a concurrent derivation set the memo must not leave a stale refusal behind.
+        if (lfFlag) await live07FlagClear(env, lfFlagKey); // LIVE-07 fix round 5 (H1): a success deletes the KV lock flag alongside the legacy record above — the flag is cross-isolate, so this is the clear the memo cap used to bound (the memo bound, REG-LIVE07-MEMO-BOUND, now applies only to the memo's own 60 s accelerator window). LIVE-07 fix round 6 (M2): the delete is spent ONLY when this attempt's flag get returned a record — round 5 deleted unconditionally on every success, one unpriced write per login against the shared write pool, although a success is reachable only with no live flag, so the common case deleted a key that does not exist.
+        const lfSuccessTs = Date.now(); // LIVE-07 fix round 9 (H1): ONE timestamp for the clear marker and the gate stamp below — the stamp carries the marker’s own ts, so the reader’s rule (attempt keys at or before the marker are retired) covers it and it is never counted as a failure.
+        let lfMarked = true; let lfMarkErr = null; // LIVE-07 fix round 10 (M2): the marker error is kept — the gate decision below needs its kind, and a marker-only failure must NOT arm the latch.
+        try { await env.LEADS.put('lfclear:' + email, String(lfSuccessTs), { expirationTtl: 900 }); } catch (e) { lfMarked = false; lfMarkErr = e; } // Pack R9-LIVE-07: clear marker — the reader ignores every attempt key at or before this timestamp, so a success resets the per-attempt counter with one bounded put (the legacy delete above is unchanged). LIVE-07 fix round 3 (L1): written on EVERY success — the round-1 guard (only when the pre-read saw a legacy record or counted attempts) silently dropped exactly the concurrent-spray keys the marker exists to cover whenever the pre-read had seen nothing; the saved put is bounded by successful logins, which need valid credentials (see FIX-ROUND-RECORD-LIVE07-R3.md).
+        // LIVE-07 fix round 10 (M2): the marker gate no longer answers here — the stamp below is attempted EITHER WAY, and only ITS failure arms the latch (see the gate after the stamp).
+        let lfStamped = true; let lfStampErr = null; const lfStampKey = lfK + ':' + live07AttemptSuffix(lfSuccessTs); // LIVE-07 fix round 11 (L1): the stamp key is captured once, so the marker-only gate below can retire the very stamp this success spent.
+        try { await env.LEADS.put(lfStampKey, String(lfSuccessTs), { expirationTtl: 900 }); } catch (e) { lfStamped = false; lfStampErr = e; }
+        if (!lfStamped) { live07WriteOutageNote(false, Date.now(), lfStampErr); return live07Unavailable(origin, undefined, true); } // LIVE-07 fix round 10 (M2): the stamp’s key is UNIQUE per success (a reversed-timestamp + random suffix), so its failure cannot be a per-key collision — it is the pool-wide signal, and only it arms the isolate-wide latch. LIVE-07 fix round 18 (verdict-LIVE07-16, H1): the SHORT hint, as on every other first-attempt gate of this route — round 17 moved the wrong-password gates to this form but left the success-path gates in the with-error form, so under a quota-kind outage a correct password answered the seconds-to-reset while a wrong one answered 60: a password-correctness oracle in the 503 body. The failure’s kind is still recorded by the outage note on this line and governs only the latch-armed answers that follow.
+        if (!lfMarked) { try { await env.LEADS.delete(lfStampKey); } catch (e) {} return live07Unavailable(origin, undefined, true); } // LIVE-07 fix round 10 (M2), choice (a): a MARKER-ONLY failure — the stamp landed, so the pool is writable; the realistic cause is KV’s one-write-per-second-per-key limit, hit when a first success wrote this same marker key inside the last second (double-submit, retry, two devices). This request answers the uniform 503 with the short hint and does NOT arm the latch: no 60 s brownout for every other login on the isolate. Accepting the login instead (choice (b)) was rejected: it would let a selective marker-family failure complete a correct login while a wrong password answers 401, widening the pinned z4 boundary, and its stamp would sit unretired above the older marker and count as a fabricated failure. A retry after the short hint writes the marker cleanly. LIVE-07 fix round 11 (L1): the stamp is BEST-EFFORT DELETED before this answer — verdict-LIVE07-11 showed the round-10 justification’s point 2 was wrong about the count: the stamp IS written and, unretired (its ts is newer than the surviving marker), the reader counts it as ONE fabricated failure against the account. The delete is spent only in this failure case; if the delete itself fails, the stamp remains and is retired by the next success’s newer marker — the bounded residue, disclosed in FIX-ROUND-RECORD-LIVE07-R11.md. The round-8 comment this replaces stood on the marker gate above. LIVE-07 fix round 18 (verdict-LIVE07-16, H1 + L1): the code now keeps this comment’s promise — round 17 left this gate in the with-error form, so a quota-worded marker error would have produced the long hint the comment denies (and, beside the stamp gate, the password-correctness oracle); the short-hint form makes the comment true. A marker-only failure still does NOT arm the latch (no note is taken on this path).
         const hashUpgraded = String(user.passHash || '').indexOf('pbkdf2$') !== 0;
         if (hashUpgraded) {
           user.passHash = await makePassHash(pass); user.salt = '';
         }
         const loginStale = !user.lastLogin || (Date.now() - new Date(user.lastLogin).getTime() > 86400000);
         user.lastLogin = new Date().toISOString();
-        if (hashUpgraded || loginStale) await siteKvPut(env, 'user:' + email, JSON.stringify(user)); // write only on hash upgrade or a >24h-stale lastLogin (cycle 26: fewer writes, narrower verify race)
+        if (hashUpgraded || loginStale) { try { await siteKvPut(env, 'user:' + email, JSON.stringify(user)); } catch (e) { live07WriteOutageNote(false, Date.now(), e); return live07Unavailable(origin, undefined, true); } } // write only on hash upgrade or a >24h-stale lastLogin (cycle 26: fewer writes, narrower verify race) LIVE-07 fix round 8 (H1): a refused record write answers the uniform 503 — the bare await’s thrown 500 was the correct-password half of the exhaustion oracle. LIVE-07 fix round 18 (verdict-LIVE07-16, H1): the SHORT hint, as on every other first-attempt gate of this route — round 17 moved the wrong-password gates to this form but left the success-path gates in the with-error form, so under a quota-kind outage a correct password answered the seconds-to-reset while a wrong one answered 60: a password-correctness oracle in the 503 body. The failure’s kind is still recorded by the outage note on this line and governs only the latch-armed answers that follow.
         const token = 'u_' + randHex(16);
         const lexp = Date.now() + 30 * 86400000;
         const csrf = await deriveCsrf(env, token); // Pack DP12-P2-SERVER (03-M3): derived, not minted
-        await siteKvPut(env, await usessKey(token), JSON.stringify({ email: email, exp: lexp, csrf: csrf }), { expirationTtl: 30 * 86400 }); // Pack PMV1: hashed key
+        try { await siteKvPut(env, await usessKey(token), JSON.stringify({ email: email, exp: lexp, csrf: csrf }), { expirationTtl: 30 * 86400 }); } catch (e) { live07WriteOutageNote(false, Date.now(), e); return live07Unavailable(origin, undefined, true); } // Pack PMV1: hashed key LIVE-07 fix round 8 (H1): a session write the pool refuses answers the uniform 503 — a login that cannot write its session record still cannot complete (round 7’s intended direction), but it no longer answers a distinguishing 500. LIVE-07 fix round 18 (verdict-LIVE07-16, H1): the SHORT hint, as on every other first-attempt gate of this route — round 17 moved the wrong-password gates to this form but left the success-path gates in the with-error form, so under a quota-kind outage a correct password answered the seconds-to-reset while a wrong one answered 60: a password-correctness oracle in the 503 body. The failure’s kind is still recorded by the outage note on this line and governs only the latch-armed answers that follow.
+        let lfPurge = null; const pst = { overtaken: false }; // LIVE-07 fix round 11 (H1): the purge’s overtake report, read below. LIVE-07 fix round 14 (verdict-LIVE07-13 H1): pst is the out-parameter twin of that report — the purge writes the overtake into it at the moment the scan observes it, so the check below still fires when the scan throws AFTER the overtake (a page-2 list rejection under list-cap exhaustion); the round-13 form read only the returned report, which a throw leaves null, and the overtaken login answered 200 over a session the purge’s finally had already deleted.
+        try { lfPurge = await purgeUserSessions(env, email, await usessKey(token), lexp - 30 * 86400000, pst); } catch (e) {} // LIVE-07 fix round 9 (L1): the single-session purge (Pack PA2-ADVISOR-SEC, SEC-102) runs AFTER the fresh session above has landed, excluding the fresh session’s own key — verdict-LIVE07-09 showed the round-8 order (purge BEFORE the record/session puts) let a selective usess: or user: failure revoke every other session, mint none, and answer 503. The end state is unchanged (exactly one live session); only the failure ordering moved. Runs only after the password verifies, so it is not a list-quota lever for strangers (the banned-check note above stands).
+        if ((lfPurge && lfPurge.overtaken) || pst.overtaken) return live07Unavailable(origin, undefined, true); // LIVE-07 fix round 11 (H1): a NEWER login for this account landed while this one was in flight — the newer session is the single survivor and this login’s own session has just been deleted by the purge. The answer is the uniform retryable 503 (owner rule, Erfan 2026-12-10): this attempt does not complete, and a retry lands on the surviving state. No cookie is set on this answer (the success response below is never built). LIVE-07 fix round 12 (M1): the explicit short hint (the third argument) — an overtake is not an outage, and verdict-LIVE07-12 showed the bare form could inherit a stale 24-hour quota hint recorded by an earlier failure on this isolate. LIVE-07 fix round 14 (H1): the pst disjunct is the same overtake observed through the out-parameter — it is the disjunct that fires when the purge threw after observing the overtake (lfPurge null); on a completed scan the two always agree.
         const rr = json({ ok: true, token: token, csrf: csrf, user: { name: user.name, email: user.email, lang: user.lang } }, 200, origin); // Pack DP12-P2-SERVER (03-H1): csrf in the body
         appendSetCookies(rr.headers, sessionCookieStrings(token, csrf, lexp, hostOf(request))); // Pack DP12: httpOnly session cookie
         return rr;
@@ -36966,6 +37955,8 @@ async function handleRequest(request, env, ctx) {
         try { d = await request.json(); } catch (e) {}
         const pw = d && typeof d.password === 'string' ? d.password : '';
         if (!(await turnstileOk(env, d && d.turnstileToken, rawIp))) return json({ ok: false, error: 'captcha' }, 400, origin);
+        if (live07OutageActive(Date.now())) return json({ ok: false, error: 'rate_limit', retryAfterSec: 60 }, 429, origin); // LIVE-07 fix round 3 (M1): outage latch — identical answer for every attempt while armed, before any legacy read or count (see live07OutageNote).
+        if (live07WriteOutageActive(Date.now())) return live07Unavailable(origin); // LIVE-07 fix round 8 (H1): the write-outage latch, as on the user route — every attempt answers the uniform 503 while it is armed.
         /* Pack PNA-Fix (Stage A S1): KV-backed failure lockout — the
            in-memory 'lg:' limiter above resets with every isolate, so
            a distributed password spray never tripped it. Failures are
@@ -36973,20 +37964,161 @@ async function handleRequest(request, env, ctx) {
            for 15 minutes and the answer is the honest 'locked', not a
            fake 'invalid'. A success clears the counter. */
         const lockKey = 'loginlock:' + ip;
-        let lockRec = null;
-        try { lockRec = await env.LEADS.get(lockKey, { type: 'json' }); } catch (e) {}
-        if (lockRec && lockRec.until && Date.now() < lockRec.until) return json({ ok: false, error: 'locked', retryAfterSec: Math.max(1, Math.ceil((lockRec.until - Date.now()) / 1000)) }, 429, origin);
+        const lockFlagKey = 'loginlockflag:' + ip;
+        const lockMemoHit = live07LockMemoHit(lockKey, Date.now());
+        if (lockMemoHit) return json({ ok: false, error: 'locked', retryAfterSec: Math.max(1, Math.ceil((lockMemoHit.until - Date.now()) / 1000)) }, 429, origin); // LIVE-07 fix round 4 (H1): this isolate has already derived this IP locked inside the memo window — the lock's own answer (retryAfterSec from the DERIVED until, not the capped memo expiry), with NO legacy read or counter list spent (see live07LockMemoSet). LIVE-07 fix round 5 (H1): the memo is now only the local accelerator in front of the KV lock flag below.
+        let lockFlag = await live07FlagGet(env, lockFlagKey); // LIVE-07 fix round 6 (M2): let, not const — the invalidation branch below nulls it after deleting a stale flag, so the success path spends no second delete on a record already gone.
+        if (lockFlag === -1) return json({ ok: false, error: 'rate_limit', retryAfterSec: 60 }, 429, origin); // LIVE-07 fix round 5 (H1): the lock-flag read FAILED — the lock state is UNKNOWN, so fail closed with the short-retry 429 before any password check (the round-3 legacy-read posture below), spending no list.
+        if (lockFlag && lockFlag.until > Date.now()) {
+          const lockMark = await live07ClearTs(env, 'loginlockclear:' + ip);
+          if (!lockMark.ok || lockMark.ts <= lockFlag.clear) return json({ ok: false, error: 'locked', retryAfterSec: Math.max(1, Math.ceil((lockFlag.until - Date.now()) / 1000)) }, 429, origin); // LIVE-07 fix round 5 (H1): the KV lock flag is live and still valid — the lock's own answer (retryAfterSec from the flag's expiry; the flag get plus, only for a live flag, the marker cross-check get; zero lists). LIVE-07 fix round 6 (M1): invalidation requires a LATER marker (ts > the derivation's clear), as on the user route — round 5's equality test also fired when the marker had EXPIRED (an expired marker reads 0); here the marker's 3,600 s TTL against locks of at most ~900 s meant only derivations from the marker's last 900 s of life were affected, but those locks self-invalidated the same way.
+          await live07FlagClear(env, lockFlagKey); // the marker moved after this flag was derived — a success landed in between; the flag is stale and is dropped (see live07FlagGet, REG-LIVE07-FLAG-BOUND).
+          lockFlag = null; // LIVE-07 fix round 6 (M2): the stale flag is already deleted — the success path below must not spend a second delete on it.
+        }
+        let lockRec = null; let lockRecReadFailed = false;
+        try { lockRec = await env.LEADS.get(lockKey, { type: 'json' }); } catch (e) { lockRecReadFailed = true; }
+        if (lockRecReadFailed) return json({ ok: false, error: 'rate_limit', retryAfterSec: 60 }, 429, origin); // LIVE-07 fix round 3 (M2): a FAILED legacy-lock read is an UNKNOWN lock state, not "no lock" — fail closed on the same short-retry 429 as a failed scan, before the count (no list is spent on an attempt already refused) and before any password check. The round-2 shape swallowed the error into lockRec = null and proceeded to checkPassword; live07ClearTs already fails closed on a read error, so the two get-error paths now agree.
+        /* LIVE-07 fix round 5 (H1): the legacy record's stored
+           'until' is still honoured PRE-verify — it is the one lock
+           state that predates flags (an in-flight pre-deploy lock),
+           and this route already spends the record's get on every
+           attempt. The honour is gated on the clear marker exactly
+           as the derivation gates it (a marker at or after the
+           record's 'at' retires it): ONE extra get for the marker,
+           only when a record with a future 'until' is actually
+           present. A live legacy lock also settles the flag (and
+           the memo), so later attempts refuse at the flag. */
+        if (lockRec && (Number(lockRec.until) || 0) > Date.now()) {
+          const lockClearPre = await live07ClearTs(env, 'loginlockclear:' + ip);
+          if (!(lockClearPre.ts && lockRec.at && lockRec.at <= lockClearPre.ts)) {
+            const untilPre = Number(lockRec.until) || 0;
+            if (lockClearPre.ok) await live07FlagSet(env, lockFlagKey, untilPre, Date.now(), lockClearPre.ts); // LIVE-07 fix round 7 (L2): seeded only when the marker read SUCCEEDED — lockClearPre.ts is 0 on a failed read, and a flag baked with clear 0 beside a real marker is invalidated by its next cross-check, losing the settled lock (the user route's derivation gate, same defect). The memo settles regardless, and this refusal is unchanged.
+            live07LockMemoSet(lockKey, untilPre, Date.now());
+            return json({ ok: false, error: 'locked', retryAfterSec: Math.max(1, Math.ceil((untilPre - Date.now()) / 1000)) }, 429, origin);
+          }
+        }
+        /* Pack R9-LIVE-07: reader-side reconciliation, same pattern as
+           lf: above. The effective failure count inside the trailing
+           1 h window (the old record's own window rule) is the legacy
+           record's fails — seeded only while its 'at' is inside the
+           window and only when no later success clear-marker covers
+           it — PLUS the per-attempt keys in the window. The lock is
+           derived, never stored: at >= 10 the IP is locked until the
+           latest counted failure + 15 min (the old code set until =
+           the 10th failure's time + 900000 and re-locked on any
+           failure inside the hour). One disclosed delta (LIVE-07
+           fix round, L1 — accepted): the old record refreshed 'at'
+           and its own TTL on every recorded failure, so a spray
+           that kept failing chained the lock at roughly one
+           recorded attempt per 15-minute cycle (~4/hour); the
+           per-attempt keys age out of the trailing window
+           individually, so a sustained spray can record up to the
+           threshold again inside an hour (~10/hour). The lock stays
+           per-IP at the same threshold and duration, Turnstile is
+           verified before this block, and the in-memory 'lg:'
+           bucket (10/hour/IP per isolate) sits in front; restoring
+           the chain would need the stored mutable record this pack
+           exists to remove.
+           A truncated reader scan fails safe ONLY when its oldest
+           examined key is itself countable (the boundary rule in
+           live07Count): then the count is floored at the cap and
+           the lock is re-derived from now. A scan truncated on
+           stale keys alone counts exactly. Same responses as before:
+           429 'locked' with retryAfterSec while locked. */
+        /* LIVE-07 fix round 5 (H1): the derivation that used to
+           run HERE — live07Count, the legacy seed gate and the
+           until computation — now runs ONLY on the failure path
+           below, after checkPassword has failed. The pre-verify
+           lock check is exactly the fast path above: the memo,
+           the KV lock flag, and the legacy record's stored
+           'until'. (Round 2's C1 guard lived here because the scan
+           did; its guarantee is now carried by the flag + latch —
+           see the failure path.) The reconciliation comment above
+           still describes the derivation, which is unchanged in
+           substance and now lives in the failure branch. */
         if (!pw || !(await checkPassword(env, pw))) {
           const nowL = Date.now();
-          const fails = (lockRec && lockRec.at && nowL - lockRec.at < 3600000) ? (Number(lockRec.fails) || 0) + 1 : 1;
-          const until = fails >= 10 ? nowL + 900000 : 0;
-          try { await env.LEADS.put(lockKey, JSON.stringify({ fails: fails, at: nowL, until: until }), { expirationTtl: 3600 }); } catch (e) {}
-          if (until) return json({ ok: false, error: 'locked', retryAfterSec: 900 }, 429, origin);
+          /* LIVE-07 fix round 5 (H1): THE DERIVATION — the only
+             counter list in the login path runs here, after the
+             password has failed. It reconciles the legacy seed
+             (gated on the clear marker, exactly as the pre-verify
+             derivation did) with the settled attempt keys:
+               - scan UNKNOWN (listOk false): the attempt is still
+                 recorded (ONE put of its own key), the outage
+                 latch is armed, and the answer is this failure's
+                 own 401 — a correct password never reaches this
+                 branch, so C1 does not weaken; a settled lock is
+                 carried by the flag, not the scan.
+               - settled count ALREADY >= 10 with a live derived
+                 until: the IP was locked before this attempt —
+                 settle the flag (and memo) and answer the lock's
+                 own 429, writing NO attempt key (a locked refusal
+                 records nothing, as the pre-verify shape did).
+               - otherwise: ONE put of this attempt's own key
+                 (3600 s TTL, the window); a surviving legacy
+                 record is re-put UNCHANGED under the gates below;
+                 and the threshold crossing still locks IN-RESPONSE
+                 (failsBefore + 1 reaching 10 answers 'locked' with
+                 retryAfterSec 900, as the old handler did) — now
+                 also settling the flag, so the NEXT attempt is
+                 refused by the flag for one get.
+             (The round-1 M1 note stands: no recount after the
+             write — a second per-attempt list is a quota lever and
+             under propagation lag it usually saw neither twin;
+             parallel twins are answered from the settled count for
+             this batch, and the lock engages on the settled reader
+             for the next attempt.) */
+          const lockState = await live07Count(env, lockKey + ':', 'loginlockclear:' + ip, 3600000, nowL);
+          live07OutageNote(lockState.listOk, nowL); // LIVE-07 fix round 3 (M1): a failed scan arms the per-isolate outage latch — round 5: armed from the failure path, the only place scans now run.
+          if (!lockState.listOk) {
+            let lockRec8 = true;
+            try { await env.LEADS.put(lockKey + ':' + live07AttemptSuffix(nowL), String(nowL), { expirationTtl: 3600 }); } catch (e) { lockRec8 = false; live07WriteOutageNote(false, nowL, e); }
+            if (!lockRec8) { live07WriteOutageNote(false, nowL); return live07Unavailable(origin); } // LIVE-07 fix round 8 (H1): the attempt could NOT be recorded — the uniform 503 replaces the distinguishing 401, as on the user route.
+            return json({ ok: false, error: 'invalid' }, 401, origin);
+          }
+          let legacyFails = 0, legacyUntil = 0;
+          if (lockRec && !(lockState.clear && lockRec.at && lockRec.at <= lockState.clear)) {
+            if (lockRec.at && nowL - lockRec.at < 3600000) legacyFails = Number(lockRec.fails) || 0;
+            legacyUntil = Number(lockRec.until) || 0;
+          }
+          const failsBefore = legacyFails + lockState.count;
+          let untilEff = legacyUntil;
+          if (failsBefore >= 10 && lockState.latest) { const candL = lockState.latest + 900000; if (candL > untilEff) untilEff = candL; }
+          if (failsBefore >= 10 && lockState.floored && nowL + 900000 > untilEff) untilEff = nowL + 900000; // LIVE-07 fix round 3 (L2): the derive-from-now leg follows the FLOOR decision, not the raw truncation fact — a scan truncated on stale keys alone no longer derives a lock from now.
+          if (failsBefore >= 10 && untilEff > nowL) {
+            let lockGate = false;
+            if (lockState.clearReadOk) lockGate = await live07FlagSet(env, lockFlagKey, untilEff, nowL, lockState.clear); // LIVE-07 fix round 7 (L2): the marker-read gate, as on the user route.
+            if (!lockGate) { try { await env.LEADS.put(lockKey + ':' + live07AttemptSuffix(nowL), String(nowL), { expirationTtl: 3600 }); lockGate = true; } catch (e) { live07WriteOutageNote(false, nowL, e); } } // LIVE-07 fix round 8 (H1): the fallback gate, as on the user route — the lock’s 429 is answered only when a counter write has landed.
+            if (!lockGate) { live07WriteOutageNote(false, nowL); return live07Unavailable(origin); }
+            live07LockMemoSet(lockKey, untilEff, nowL);
+            return json({ ok: false, error: 'locked', retryAfterSec: Math.max(1, Math.ceil((untilEff - nowL) / 1000)) }, 429, origin);
+          }
+          let lockRec8 = true;
+          try { await env.LEADS.put(lockKey + ':' + live07AttemptSuffix(nowL), String(nowL), { expirationTtl: 3600 }); } catch (e) { lockRec8 = false; live07WriteOutageNote(false, nowL, e); }
+          if (!lockRec8) { live07WriteOutageNote(false, nowL); return live07Unavailable(origin); } // LIVE-07 fix round 8 (H1): an unrecordable failure answers the uniform 503, not its distinguishing 401.
+          if (lockRec && lockState.clearReadOk && !(lockState.clear && lockRec.at && lockRec.at <= lockState.clear) && ((lockRec.at && nowL - lockRec.at < 3600000) || (Number(lockRec.until) || 0) > nowL)) { try { await env.LEADS.put(lockKey, JSON.stringify(lockRec), { expirationTtl: 3600 }); } catch (e) {} } // the re-put gates: seed LIVE by the reader's own rule (round-1 M3) AND the clear-marker read succeeded (round-5 L1) — a read error must not refresh a possibly-covered record.
+          const failsAfter = failsBefore + 1;
+          if (failsAfter >= 10) {
+            const untilCross = nowL + 900000;
+            if (lockState.clearReadOk) await live07FlagSet(env, lockFlagKey, untilCross, nowL, lockState.clear); // LIVE-07 fix round 7 (L2): the marker-read gate, as above.
+            live07LockMemoSet(lockKey, untilCross, nowL);
+            return json({ ok: false, error: 'locked', retryAfterSec: 900 }, 429, origin);
+          }
           return json({ ok: false, error: 'invalid' }, 401, origin);
         }
-        try { await env.LEADS.delete(lockKey); } catch (e) {}
+        if (lockRec) { try { await env.LEADS.delete(lockKey); } catch (e) {} } // LIVE-07 fix round 7 (M1): conditioned on the legacy record this attempt actually READ (lockRec, read pre-verify above at no extra cost) — rounds 1-6 deleted unconditionally, one write of the shared pool per success against a key that, post-transition, does not exist. A record this attempt did not read is left to its own 3,600 s TTL: the marker written below retires it for counting while it lives, and its last write precedes this success, so it cannot outlive the marker (FIX-ROUND-RECORD-LIVE07-R7.md). The guard is round 6's (M2).
+        live07LockMemoClear(lockKey); // LIVE-07 fix round 4 (H1): a success on this isolate invalidates its lock memo for this IP.
+        if (lockFlag) await live07FlagClear(env, lockFlagKey); // LIVE-07 fix round 5 (H1): a success deletes the KV lock flag alongside the legacy record above — the flag is cross-isolate, so the clear is too. LIVE-07 fix round 6 (M2): conditional on this attempt's flag get having returned a record, as on the user route — round 5 spent one unpriced delete per success against the shared write pool.
+        const lockSuccessTs = Date.now(); // LIVE-07 fix round 9 (H1): ONE timestamp for the clear marker and the gate stamp below, as on the user route.
+        let lockMarked = true; let lockMarkErr = null; // LIVE-07 fix round 10 (M2): as on the user route.
+        try { await env.LEADS.put('loginlockclear:' + ip, String(lockSuccessTs), { expirationTtl: 3600 }); } catch (e) { lockMarked = false; lockMarkErr = e; } // Pack R9-LIVE-07: clear marker (see lfclear: above) — a success resets the per-attempt counter; the legacy delete above is unchanged. LIVE-07 fix round 3 (L1): written on EVERY success, for the same reason as lfclear: above (the round-1 pre-read guard dropped exactly the concurrent keys the marker exists to cover).
+        // LIVE-07 fix round 10 (M2): the marker gate no longer answers here — the stamp below is attempted either way, as on the user route.
+        let lockStamped = true; let lockStampErr = null; const lockStampKey = lockKey + ':' + live07AttemptSuffix(lockSuccessTs); // LIVE-07 fix round 11 (L1): the stamp key is captured once, as on the user route.
+        try { await env.LEADS.put(lockStampKey, String(lockSuccessTs), { expirationTtl: 3600 }); } catch (e) { lockStamped = false; lockStampErr = e; }
+        if (!lockStamped) { live07WriteOutageNote(false, Date.now(), lockStampErr); return live07Unavailable(origin, lockStampErr); } // LIVE-07 fix round 10 (M2): the unique-key stamp is the pool-wide signal; only its failure arms the latch, as on the user route.
+        if (!lockMarked) { try { await env.LEADS.delete(lockStampKey); } catch (e) {} return live07Unavailable(origin, lockMarkErr); } // LIVE-07 fix round 10 (M2), choice (a): a marker-only failure answers 503 for this request alone, without latching — the realistic cause is the per-key 1-write/second collision with a same-second success from this same IP. LIVE-07 fix round 11 (L1): the stamp is best-effort deleted before this answer, as on the user route — unretired, it would count as one fabricated failure.
         const token = randHex(32);
-        await siteKvPut(env, 'tok:' + await sha256hex(token), String(Date.now() + TOKEN_TTL * 1000), { expirationTtl: TOKEN_TTL }); // Pack PMV1: hashed session key (see adminTokKeys)
+        try { await siteKvPut(env, 'tok:' + await sha256hex(token), String(Date.now() + TOKEN_TTL * 1000), { expirationTtl: TOKEN_TTL }); } catch (e) { live07WriteOutageNote(false, Date.now(), e); return live07Unavailable(origin, e); } // Pack PMV1: hashed session key (see adminTokKeys) LIVE-07 fix round 8 (H1): a token write the pool refuses answers the uniform 503, not the bare await’s thrown 500.
         return json({ ok: true, token: token }, 200, origin);
       }
 

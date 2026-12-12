@@ -89,3 +89,24 @@ class_name = "EbPromiseActDO"
 [[migrations]]
 tag = "v1-eb-promise-act-do"
 new_sqlite_classes = ["EbPromiseActDO"]
+
+# Pack LIVE-07 (2026-12-11): the single Durable Object that owns
+# the ban-probe budget (class Live07BanProbeDO in worker.js). One
+# instance per banned identity (idFromName('banprobe:' +
+# sha256hex(normEmail(email)))) admits at most 5 probe spends per
+# identity per UTC hour, checked-and-incremented atomically inside
+# the object; the same class serves one aggregate instance
+# ('banprobe:global', 5 admissions per UTC hour across ALL banned
+# identities). The banned branch of /api/user/login asks it before
+# spending its probe write, so the whole banned branch is capped
+# at <=120 landed KV writes/day instead of the shared 1,000/day
+# pool. DO failure fails closed (uniform retryable 503). The
+# migration tag ships in the SAME deploy as the class (binding +
+# migration + class + routing in one commit).
+[[durable_objects.bindings]]
+name = "LIVE07_BAN_PROBE_DO"
+class_name = "Live07BanProbeDO"
+
+[[migrations]]
+tag = "v1-live07-ban-probe-do"
+new_sqlite_classes = ["Live07BanProbeDO"]
