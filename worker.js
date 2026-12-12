@@ -4946,6 +4946,1746 @@ async function eb3Inbox(env, opts) {
    recovery) reject via the EB tombstone; snooze is always EB-side
    state. A surface with no programmatic release path for the
    requested action answers 400 surface_not_actionable. */
+/* Pack LIVE-05 (Admin Portal Audit R9, FINDINGS-R9 §2): claim-before-act
+   for the promise surface of eb3ActOne. Approve/reject used to be a plain
+   KV get -> state check ('candidate') -> put on eb:promise:<id>: two
+   parallel acts both read state='candidate' before either put became
+   visible and both returned 200 (R8 battery u5, CONFIRMED-DOUBLE-ACT).
+   The claim shape is the house claim-verify discipline, taken from the
+   two shapes already in this file:
+   - eb8card / eb8ClaimFix (same eb3Act family): a claim FIELD on the
+     record itself (state stays readable), a unique claim token, a
+     claimedAt stamp, verify-by-re-read, and a stale window after which
+     a crashed claim becomes claimable again instead of bricking the
+     record. A separate eb:promise:claim:<id> key was rejected: every
+     eb:promise: prefix scan in this file (inbox, SLA, promise
+     aggregation) would sweep the claim keys up as promise records.
+   - acadStripeClaim KV leg (U-41): FAIL-CLOSED pre-read (a store error
+     aborts the act, never proceeds unclaimed), an UNCONDITIONAL claim
+     put carrying the token, the house 400 ms wsafRmwPause, then
+     verify-by-re-read — only the verified claim holder proceeds.
+   The claim fields are stripped by the winner before its terminal put,
+   so a settled promise record carries exactly the fields the pre-fix
+   code wrote. A claim left by a crashed act keeps state='candidate'
+   (the promise stays listed and undecided) and expires by the stale
+   window below: EB3_PROMISE_CLAIM_STALE_MS after claimedAt any later
+   act may claim over it, so a promise is never permanently bricked.
+   FIX ROUND (verdict LIVE05-01, H1): the verify below runs TWICE, a
+   full pause apart. A single verify left a staggered-arrival window:
+   the pre-read and the claim put are back to back, so a racer
+   arriving inside the propagation lag L misses our claim at its
+   pre-read, puts its own claim, and both single verifies can pass
+   whenever the arrival offset sits in (P - L, L) — with the modelled
+   L = 250 ms and P = 400 ms, offsets 150-250 ms double-acted in the
+   staggered sweep (harness-live05-sweep.mjs, run on the LIVE05-01
+   candidate BEFORE this fix). With a second verify after a second
+   pause, the staggered racer's claim put lands at offset + L < 2L
+   and is therefore visible at the first racer's second verify (at
+   2P) whenever P >= L, so exactly one act proceeds. The safety
+   condition is per-pause (P >= L) — the same 400 ms visibility
+   assumption the U-41 shape already makes, applied twice; the
+   total window is 800 ms >= 2x the 250 ms modelled bound, with
+   +150 ms margin per pause. The measured worker-to-worker bound
+   is a deploy-gate item (FIX-ROUND-RECORD-LIVE05.md): if it ever
+   measures above 400 ms, the pauses must be re-sized.
+   FIX ROUND 2 (verdict LIVE05-02, H1 + M1 + M2): the closure is
+   safe exactly when the worker-to-worker visibility bound L
+   stays <= the per-pause P (400 ms) in BOTH the symmetric model
+   and the asymmetric model (writer sees its own write at once,
+   other readers after L); above that, the GATE-1 measurement
+   (FIX-ROUND-RECORD-LIVE05-R2.md) drives the pre-decided
+   fallback (re-sized pauses at >= 2x the measured max + margin,
+   or a Durable Object lock). The verify exits are split so a
+   propagation failure is not reported as a lost race, and a
+   failed act now releases its own standing claim best-effort
+   instead of bricking the promise for the stale window (M1).
+   FIX ROUND 3 (GATE-1, the pre-decided fallback): GATE-1
+   measured worker-to-worker KV put->get visibility on parity
+   staging (GATE1-RESULT.md): same-request max 11 ms,
+   CROSS-REQUEST max 1,561 ms (p50 1,404 ms). The cross-request
+   leg is the leg this protocol depends on, and 1,561 ms > the
+   400 ms pause, so the double-verify closure does NOT stand;
+   re-sized pauses (>= 2x max — 3,122 ms, rounded up to 3,200 ms — each, ~6,400 ms per
+   act) exceed the 5,000 ms sane-latency threshold (the max
+   behind the 2x is a single-colo measurement — every GATE-1
+   trial was SJC->SJC and no cross-colo leg was measured;
+   FIX ROUND 5, M-3), so the
+   pre-decided branch is the Durable Object single-writer
+   lock: eb3PromiseClaimAct below routes the claim-act through
+   EbPromiseActDO (one instance per promise record), which
+   performs the whole read-modify-write inside its serialised
+   execution, with its own strongly-consistent storage as the
+   act-state authority and the KV record as the published
+   projection. The helper below is retained VERBATIM as
+   eb3PromiseClaimKv for deployments where the EB_PROMISE_ACT_DO
+   binding is not provisioned (the PACK-D missing-binding
+   posture); on the advisor production and parity-staging
+   deploys, binding + class + migration + this code ship in
+   ONE deploy, so the fallback is unreachable there.
+   FIX ROUND 4 (verdict LIVE05-04, M1 + M2 + L1 + L2): the DO
+   design was confirmed, and the reviewer's own probes found
+   the edges the round-3 harness did not model. The terminal
+   KV put is ambiguous (msTimeout cannot cancel it), so the
+   act now persists {phase:'pending', settled} in DO storage
+   BEFORE the put and never clears it on a put failure — the
+   next op rolls the same settled record forward (M1). The
+   promise edit branch routes through the DO (M2): the
+   write-site census proves no other writer can recreate a
+   candidate for a settled id, and the act path additionally
+   repairs a candidate write-back from DO state instead of
+   locking out. A fresh 'acting' marker at entry is
+   interrupted-act residue (the queue serialises ops), taken
+   over after a 3,200 ms bound and resolved from the KV read
+   (L1). And before a dispatcher reports claim_failed it asks
+   DO storage once whether the act in fact completed, so a
+   landed act is reported as the success it is (L2).
+   FIX ROUND 5 (verdict LIVE05-05, M-1 + M-2 + M-3 + L-1..L-4):
+   the DO core was confirmed again; the findings lived on the
+   paths around it. The binding-absent fallback EDIT now runs
+   the same claim-token discipline as the fallback acts (new
+   eb3PromiseEditKv: claim, double verify, guarded terminal
+   put, best-effort release) instead of putting its entry-read
+   snapshot back whole (M-1) — its residual is this protocol's
+   own visibility bound, stated at the helper, never the DO
+   guarantee. _rollForward reads the record inside the lock
+   before re-putting: a record that has moved outside the DO
+   (eb3PromiseAct) is ADOPTED, never overwritten back (M-2).
+   An 'acting' residue is no longer taken over into an act on
+   a still-candidate record while the residue is fresh:
+   GATE-1 measured SJC->SJC only, so the 3,200 ms wait cannot
+   prove a fresh residue's put is not still in flight on a
+   cross-colo leg — the op refuses act_in_flight and leaves
+   the marker standing; it may act only once the residue is
+   stale (EB_PROMISE_ACTING_STALE_MS, 10 min, ~380x the
+   measured max) or the resolving read shows the record
+   settled, which is adopted at any age (the heal) (M-3). The
+   L2 recovery now checks the recovered record against the
+   requested action (L-1), the edit recovery comment states
+   its true scope (L-2), and eb3PromiseAct's transitions
+   route through the DO (op 'transition'), so every
+   eb:promise: read-modify-write serialises in one place
+   while the binding is present (L-3).
+   FIX ROUND 6 (verdict LIVE05-06, M1 + L1 + L2 + L3 +
+   I1-I3): the DO core and the round-5 fixes were confirmed;
+   the one Medium lives on the binding-absent fallback,
+   where claim fields could leak onto a settled record.
+   eb3PromiseEditKv's state-moved exit now strips its OWN
+   claim conditionally (only while the record still carries
+   its token), and the fallback transition in eb3PromiseAct
+   honours the claim protocol — a FRESH foreign claim
+   refuses it (act_in_flight), a stale one is stripped and
+   proceeded over — so no fallback writer puts a record
+   carrying another writer's live claim (M1). Fallback edit
+   contention maps to the act branches' 409 refused
+   vocabulary; claim_failed alone stays a 500 (L1). A
+   transition whose outcome is genuinely unknown (a 500
+   from the DO posture, a throwing fallback put) now leaves
+   a decision record with outcome 'unknown' — the audit gap
+   closes without ever writing a false success; the
+   promise.done / reopened events are NOT emitted on that
+   path (L2). _rollForward's fail-closed unknown-shape
+   branch gains a documented operator recovery procedure
+   (the round-6 fix record; the GATE-3 checklist) (L3). The
+   scan-creation census claim is restated as a bound, not a
+   construction (I1); the cutover gate gains the
+   no-in-flight / drain note (I2); and the act_in_flight
+   refusals on the eb3ActOne promise branches carry a
+   human-readable detail beside the machine reason (I3 —
+   the portal-side keyed rendering is a recorded portal
+   follow-up, on the portal's own deploy line).
+   FIX ROUND 7 (verdict LIVE05-07, M1 + L1-L5 + I1-I5):
+   the round-6 closures were confirmed; the one Medium is
+   the round-6 justification (4) itself — an edit claim is
+   stale only after the 10-minute bound, so a LEAKED edit
+   claim (an isolate dying mid-verify; a claim put that
+   commits but throws, returning claim_failed with no
+   release) blocked transitions with 409 act_in_flight for
+   up to 10 minutes, a new availability residual the
+   register did not carry. Edit claims now go stale at
+   EB3_PROMISE_EDIT_CLAIM_STALE_MS (5 s — their real life
+   is ~1 s of verify pauses plus the 1,561 ms measured
+   lag, with ~2x headroom), judged per-claim by
+   eb3PromiseClaimStaleMs; act claims keep the 10-minute
+   bound, and the transitions residual is registered as it
+   stands (M1). The EditKv strip put is state-guarded
+   (L1); the fallback transition's claim rule engages on
+   ANY claim field (L2); EditKv's two fresh-foreign-claim
+   exits return act_in_flight, not not_candidate (L3);
+   the 'unknown' decision writes are call-site-wrapped
+   and fire on ANY 5xx (L4); and justification (2)'s
+   overclaims are softened, the lost-update residual
+   stated in the register (L5).
+   FIX ROUND 8 (verdict LIVE05-08, M1 + L1-L4 + I1-I3):
+   the round-7 bound itself opened the Medium: a claim
+   OWNER whose terminal put is issued after its claim's
+   bound has expired (an edit owner stalled past the new
+   5 s bound; an act owner past the 10-minute bound) wrote
+   its verify snapshot over a takeover that had already
+   landed — both calls 200, the ledger silent. Both
+   terminal-put owners (eb3PromiseEditKv;
+   eb3PromiseClaimAct's fallback settle put) now re-check
+   their OWN claimedAt against the claim's takeover bound
+   immediately before the put and abort without writing
+   if it has expired (releasing when they can); the
+   residual window is check-to-commit latency, and the
+   open single-put tail-latency risk is recorded beside
+   the 5 s constant itself (M1). The two entry guards'
+   claim-presence test is the fallback transition's
+   any-field test (L1). eb3PromiseTransitionAct maps an
+   error-body envelope's non-4xx status to 500
+   claim_failed (L4). The fallback transition's wording
+   is corrected wherever this pack states it: it refuses
+   on a visible fresh claim; it does not itself claim
+   (L3). And the 'never an uncaught throw' claims in this
+   family are scoped, in the eb3PromiseAct header, to the
+   decision writes and the fallback put they were proven
+   on — the fallback's initial read is outside any try,
+   and a throw there is answered by the fetch wrapper,
+   not by this family (I1).
+   FIX ROUND 9 (verdict LIVE05-09, M1 + L1-L3 + I1):
+   two refusal reasons are corrected to name contention
+   as contention. eb3PromiseClaimKv's entry guard now
+   returns act_in_flight on a fresh foreign claim (L2 —
+   round 8 kept not_candidate there on a scoping the
+   verdict withdrew; the verify loop's lost-race exits
+   keep not_candidate, a claim of ours having landed and
+   been displaced). eb3PromiseEditKv's verify loop now
+   answers act_in_flight when its token is gone and the
+   record provably moved under it — a takeover stripped
+   the claim without changing the state (L3) — keeping
+   claim_not_visible for the propagation shape, where
+   the record still stands exactly as the entry read
+   left it. The round-8 record's sections 0 and 4 are
+   corrected on the transition dispatcher's error
+   branch: the DO's transition op speaks error, not
+   reason (its own surface vocabulary), so that branch
+   is the normal refusal path, not a foreign-envelope
+   defence (L1). The deploy gate's rollback step now
+   states that removing the binding reopens the
+   GATE-1-rejected double-act window and requires an
+   owner sign-off or a full drain first (M1).
+   FIX ROUND 10 (verdict LIVE05-10, M1 + L1 + L2 +
+   I1 + I3): three corrections. eb3PromiseEditKv's
+   L3 exit no longer calls releaseClaim() (M1): the
+   "no-op safeguard" was not one — a regressed
+   re-read satisfies the release guard, and the
+   release would put the pre-claim snapshot over a
+   takeover's landed write; our token is provably
+   displaced on that exit, so nothing is released.
+   The transition dispatcher's two status lists now
+   read 400 / 404 / 409 / 500 (L1 — _transition
+   emits 404 not_found; the round-8 sentence and
+   the round-9 correction both omitted it). The
+   rollback step's condition is restated (L2): the
+   owner sign-off is MANDATORY, and a full drain is
+   an ADDITIONAL condition when ops are in flight —
+   the round-9 summary above ("an owner sign-off or
+   a full drain") is superseded: a drain clears
+   only the cutover straddle, never the reopened
+   window for later traffic, so it cannot stand in
+   for the decision. The I1 call-site mapping is
+   settled in the round-10 record: claim_not_visible
+   and act_in_flight both answer 409 refused at
+   every call site, so the round-9 renames changed
+   no HTTP status.
+   FIX ROUND 11 (verdict LIVE05-11, M4): the
+   regressed-re-read release is closed on the
+   remaining exits, and a malformed dueAt stops
+   clearing deadlines. eb3PromiseEditKv's three
+   other releaseClaim() exits (the verify-read
+   error, the terminal re-check finding our claim
+   expired, the terminal put failure) no longer
+   release — the propagation-shape release below
+   the L3 discriminator is now EditKv's only
+   release. eb3PromiseClaimKv's claim_not_visible
+   exit gains the field discriminator (a verify
+   read differing from the entry snapshot in any
+   non-claim field is a landed takeover:
+   act_in_flight, no release) and its
+   verify-read-error exit drops the release; its
+   round-2 release survives only for the
+   byte-identical propagation shape. The claim-put
+   lost-update window is now stated where it
+   belongs: both claim puts are built from the
+   entry-read snapshot, so a write landing between
+   a claim's entry get and its claim put is
+   silently overwritten (KV has no
+   compare-and-swap) — it is inherent to the
+   claim-verify protocol the rollback step
+   reopens, the rollback step itself now says so,
+   and the DO path is the only fix. And a
+   MALFORMED dueAt refuses 400 validation on the
+   edit path and on setDue in both postures
+   (BEHAVIOUR CHANGE: through round 10 it became
+   null, cleared the standing deadline, and
+   answered 200); an explicit null still clears
+   deliberately.
+   FIX ROUND 12 (verdict LIVE05-12, AWN C0 H0 M1 L3
+   I4): four corrections on the round-11 surface.
+   (F2) The deliberate-clear test is now EXACTLY
+   null or '' at every dueAt site, judged by one
+   and the same gated parse (v ? Date.parse(v) :
+   NaN) — round 11's looser tests let
+   whitespace-only strings, [], [null], [""] and
+   (on the edit path) numeric 0 clear a deadline
+   under a 200, and the sites disagreed with each
+   other. (F3) A NULL verify read in
+   eb3PromiseEditKv / eb3PromiseClaimKv no longer
+   reaches releaseClaim(): the fall-through answers
+   claim_not_visible with NO release, so a record
+   deleted mid-claim (the EB-7 privacy erasure is
+   a real delete path over eb:promise: records —
+   the round-12 census is in the fix record)
+   cannot be resurrected by a regressed release
+   re-read. (F4) eb3PromiseTransitionAct no longer
+   refuses a malformed setDue dueAt before the op:
+   it passes the raw value through and _transition
+   refuses it in its stated order (not_found ->
+   not_confirmed -> dueAt validation), matching
+   the fallback. (I2) The approve/reject act path
+   refuses a malformed dueAt the same way:
+   eb3PromiseClaimAct refuses before either
+   posture runs, _act refuses at the op, and
+   eb3PromiseSettled never receives an
+   unparseable value. (I1) The cost of ClaimKv's
+   dropped verify-error release is stated where
+   it stands: an unreleased act claim blocks the
+   record for up to the 10-minute act bound.
+   FIX ROUND 13 (verdict LIVE05-13, AWN C0 H0 M1 L3
+   I3): the M1 correction. The round-12 register
+   sentence "the resurrection shape was real and is
+   now closed" was overstated: F3 closed only the
+   release-path put. The round-13 census (fix
+   record section 1) proves the EB-7 erasure never
+   purged this DO's stored settled copy and that
+   the copy could be written back (the _edit /
+   _transition candidate-projection base, the
+   _act settled-phase repair, the _rollForward
+   re-put). Promise erasure now routes through
+   this DO (op 'erase', via ebPromiseErase): the
+   tombstone is written first — destroying the
+   stored copy — the KV key is deleted second, and
+   act / edit / transition refuse on a tombstoned
+   record before any other handling. (L1) The act
+   dueAt guards are scoped to approve:
+   eb3PromiseSettled's reject branch never reads
+   dueAt. (L2) _transition stores the gated
+   parse's ISO, never a lenient value verbatim.
+   (L3) The ClaimAct KV-fallback settle put is
+   wrapped like the transition fallback's, with
+   the 'unknown' decision on a throw. */
+const EB3_PROMISE_CLAIM_STALE_MS = 10 * 60 * 1000; /* mirrors EB8_FIX_CLAIM_STALE_MS */
+// EBPROMISE-BEGIN (the local test harness extracts this block verbatim)
+/* Pack LIVE-05 FIX ROUND 3 (GATE-1 fallback): the promise
+   claim-act as a Durable Object single-writer lock, following
+   the platform's established DO conventions (MarketStatsDO,
+   2026-12-02; EbLedgerDO / PACK-D, 2026-12-08):
+   - ONE EbPromiseActDO instance per promise record
+     (idFromName('eb:promise:' + id) — the record's own key).
+     Contention on this route family is per-record; a single
+     global instance would serialise unrelated promises behind
+     one queue for no benefit.
+   - The DO performs the WHOLE claim-act read-modify-write:
+     state check -> settle mutation -> terminal KV put, inside
+     its fetch queue (chained on the settlement of _handle
+     itself, the MarketStatsDO round-3 pattern), so two acts
+     on one record can never interleave, at ANY KV visibility
+     lag. The DO's own storage is the act-state authority
+     (strongly consistent): 'st' = {phase:'acting', at, action}
+     while an act is in flight, {phase:'pending', settled,
+     action, at} once the act is committed but its terminal KV
+     put is unconfirmed (FIX ROUND 4, M1), {phase:'settled',
+     state, at, settled} once one has landed. KV becomes the
+     published projection: every other reader (inbox, SLA,
+     promise list, EB-7) keeps reading the record exactly as
+     before.
+   - No claim fields are ever written to the KV record on this
+     path, so there is nothing to release and nothing to brick:
+     a failed act BEFORE its pending persist (a KV get error, a
+     vanished record) writes NOTHING to KV and clears its
+     acting marker before answering, so the next act proceeds
+     immediately — the round-2 M1 guarantee (a failed act must
+     not block later acts, and must never revert a concurrent
+     edit) holds by construction, stronger than the best-effort
+     release it replaces. A failed TERMINAL PUT is different
+     (FIX ROUND 4, M1): the put is ambiguous — msTimeout is a
+     Promise.race and cannot cancel the underlying operation,
+     and a connection can drop after the commit — so the act
+     persists {phase:'pending', settled} BEFORE issuing it and
+     does NOT clear that marker when the put throws. The next
+     op on the record rolls forward and answers from DO
+     state without trusting a KV read while pending. The
+     roll-forward itself first reads the record inside the
+     lock (FIX ROUND 5, M-2): if the record has moved
+     outside the DO since the pending settle (eb3PromiseAct's
+     transitions never touch DO storage), the KV state is
+     ADOPTED as the settled copy — the pending record is
+     re-put only when the record is absent, still candidate,
+     or already equal to it, because an unconditional re-put
+     would resurrect the pre-move record over the owner's
+     later transition. The only other standing-marker
+     case is an 'acting' marker left by an interrupted act (a
+     hard crash of the DO isolate mid-act, or a clear() whose
+     storage delete failed): the fetch queue serialises ops,
+     so a marker seen at _handle entry is ALWAYS residue,
+     never a live act (FIX ROUND 4, L1). It is taken over
+     after EB_PROMISE_ACTING_TAKEOVER_MS (2 x the GATE-1
+     measured cross-request max, rounded up) and resolved by
+     the in-lock KV read — a settled record is adopted (the
+     heal), at any marker age. A still-candidate record is
+     acted on ONLY once the residue is stale
+     (EB_PROMISE_ACTING_STALE_MS): FIX ROUND 5 (M-3) —
+     GATE-1 measured SJC->SJC only, so the 3,200 ms wait
+     cannot prove a FRESH residue's put is not still in
+     flight on a cross-colo leg; while the residue is fresh
+     the op refuses act_in_flight and leaves the marker
+     standing (refuse-and-reconcile), instead of the record
+     being mislabelled not_candidate for the stale window
+     or, worse, acted on into a silent double-act.
+   - 'settled' in DO storage can never wrongly refuse a later
+     act: the promise lifecycle never returns a record to
+     state 'candidate'. FIX ROUND 4 (M2) proves that from a
+     full write-site census of eb:promise: keys (recorded in
+     FIX-ROUND-RECORD-LIVE05-R4.md): creation is
+     existence-guarded under a content-deterministic id;
+     eb3PromiseAct acts only on open/done records and never
+     writes 'candidate'; the KV claim helper and the fallback
+     dispatcher write claim fields or the settled shape only;
+     this DO writes the settled shape only; and the promise
+     EDIT branch — the one whole-record read-modify-write that
+     could carry a stale 'candidate' snapshot back over a
+     settled record — is routed through this same DO since
+     round 4 (op 'edit'), basing itself on the stored settled
+     copy whenever one exists; on the binding-absent fallback
+     the edit runs the claim-token protocol instead
+     (eb3PromiseEditKv, FIX ROUND 5, M-1 — through round 4
+     the fallback was the unguarded snapshot put itself, and
+     the round-4 census claim did not hold there), and since
+     round 5 eb3PromiseAct's transitions route through this
+     DO too (op 'transition'), so while the binding is
+     present every eb:promise: read-modify-write serialises
+     here. Defence in depth on top of the
+     census: if a candidate nevertheless shows in KV while
+     storage says settled (an uncensused or future writer),
+     the act path REPAIRS the projection from the stored
+     settled record before refusing — the consequence degrades
+     to a transient stale listing, never a permanent lockout.
+     A record settled outside the DO (pre-DO deploys, or the
+     KV fallback path on an unprovisioned deployment) is
+     adopted on first contact: the in-lock KV read sees a
+     non-candidate state, persists 'settled' (with the record),
+     and answers not_candidate.
+   - DO-unavailable behaviour is EXPLICIT, never silent: with
+     the binding PRESENT, a DO call failure (throw, timeout,
+     malformed response) maps to claim_failed and the act fails
+     closed (500 at the call sites) — there is NO fallback to
+     the KV claim protocol in that state, because a DO act may
+     have landed unseen and a KV claim racing it could
+     double-act (the PACK-D no-fork argument). Before the
+     dispatcher reports that claim_failed, however, it asks DO
+     storage ONCE whether the act in fact completed (op
+     'status', storage-only, queued behind the act op): a
+     caller-side timeout cannot cancel the DO's op (FIX ROUND
+     4, L2), and a completed act is reported as the success it
+     is, so it flows through the call sites' done() — decision
+     ledger and owner alert — instead of a bare 500. With the
+     binding ABSENT the pack is simply not provisioned on that
+     deployment and the dispatcher runs the round-2
+     claim-verify protocol verbatim (eb3PromiseClaimKv), with
+     its GATE-1 caveat stated at the dispatch site.
+   - Reason vocabulary on this path: not_found /
+     not_candidate / claim_failed, as before, plus
+     act_in_flight (FIX ROUND 5, M-3): the retryable refusal
+     an op gives when interrupted-act residue is still fresh
+     and the record still shows candidate — distinct from
+     not_candidate (which asserts the record stands settled)
+     and from claim_failed (which asserts a failure). The
+     portal renders reason strings verbatim and nothing
+     string-matches them (round 3's census), so the honest
+     third value is safe on this surface. claim_not_visible
+     is never emitted here: the condition it names (our own
+     claim put not yet visible to a verify read) cannot occur
+     when no claim is written to KV and no verify read exists.
+     not_candidate on this path means the record stands settled
+     in DO storage (a landed act, a rolled-forward act, or an
+     adopted outside settlement) — the interrupted-marker and
+     ambiguous-put paths that round 3 also folded into
+     not_candidate are resolved from state since round 4, so
+     the labelling is again exactly what the round-2 H1 split
+     was built to get. Client tolerance for the narrower value
+     set was re-proven from source in round 3: the portal's
+     ctlAct renders d.reason || d.error verbatim and
+     special-cases only compliance_blocked; the batch handler
+     copies rr.body.reason verbatim; nothing anywhere
+     string-matches claim_not_visible or not_candidate
+     (FIX-ROUND-RECORD-LIVE05-R3.md). The KV fallback path
+     keeps emitting claim_not_visible exactly as round 2 built
+     it. */
+const EB_PROMISE_CALL_TIMEOUT_MS = 30000; /* ebPromiseDoCall end-to-end bound (queue wait + op + body read) */
+const EB_PROMISE_KV_TIMEOUT_MS = 10000; /* per-KV-call bound inside the DO (mirrors MSDO _kvTimeoutMs) */
+const EB_PROMISE_ACTING_TAKEOVER_MS = 3200; /* L1 takeover bound for interrupted-act residue: 2 x 1,561 ms (GATE-1 cross-request max) = 3,122, rounded up. The GATE-1 sample is single-colo (every trial SJC->SJC; no cross-colo leg was measured), so this bound sizes the WAIT before the resolving read — never, on its own, the decision to act on a fresh residue (FIX ROUND 5, M-3) */
+const EB_PROMISE_ACTING_STALE_MS = 10 * 60 * 1000; /* FIX ROUND 5 (M-3): the residue expiry. While an 'acting' (or record-less 'pending') marker is younger than this, a takeover that still finds a candidate REFUSES (act_in_flight) and leaves the marker standing; once the marker is this old, the interrupted op is dead by ~380x the measured visibility max and a later op proceeds on its in-lock read. Mirrors EB3_PROMISE_CLAIM_STALE_MS. DO storage has no TTL: expiry is evaluated from the marker's own 'at' at entry, and a refusing op never refreshes it. */
+const EB3_PROMISE_EDIT_CLAIM_STALE_MS = 5000; /* FIX ROUND 7 (verdict LIVE05-07, M1): the staleness bound for claimAction:'edit' claims, judged by eb3PromiseClaimStaleMs below. Derivation: an edit claim's real life is its claim put, two 400 ms verify pauses and its terminal put (or a release) — ~1 s end to end; GATE-1 measured cross-request visibility at max 1,561 ms, so a claim can be both visible to a reader and plausibly live for ~1 s + 1.56 s ≈ 2.6 s at the outside. The bound is set at ~2x that figure: an edit claim is never judged stale while its owner could still be inside its verify window as seen by any reader within the measured lag; and a LEAKED edit claim (an isolate dying mid-verify; a claim put that commits but throws, which returns claim_failed with no release) now blocks transitions and later writers for at most ~5 s — 120x shorter than the 10-minute act bound — so the transitions' 'retry shortly' detail is true for edit claims. Act claims keep EB3_PROMISE_CLAIM_STALE_MS: their posture (the verify-exit release plus the 10-minute backstop) is the round-2 one, unchanged; the transitions residual for a leaked ACT claim is registered in the round-7 record's section 8. Defined inside this block so every extraction loader that takes the block verbatim sees it. OPEN RISK, recorded beside the constant (FIX ROUND 8, verdict LIVE05-08, M1): the 5 s figure rests on GATE-1's cross-request sample maximum (n=10, one colo); the tail latency of a SINGLE KV put is NOT measured. A terminal put whose own landing latency exceeds the bound can therefore still be overtaken by a takeover — the round-8 owner re-check (eb3PromiseEditKv / eb3PromiseClaimAct re-check their own claimedAt immediately before their terminal puts) bounds the exposure to check-to-commit latency; it does not measure or eliminate that latency. */
+function eb3PromiseClaimStaleMs(rec) {
+  /* The staleness bound for the claim standing on a record,
+     selected by the claim's own action: an 'edit' claim
+     lives ~1 s (EB3_PROMISE_EDIT_CLAIM_STALE_MS); every
+     other claim keeps the 10-minute bound. Every freshness
+     judgement in the fallback family (eb3PromiseEditKv,
+     eb3PromiseClaimKv, the eb3PromiseAct fallback) goes
+     through here. */
+  return (rec && rec.claimAction === 'edit') ? EB3_PROMISE_EDIT_CLAIM_STALE_MS : EB3_PROMISE_CLAIM_STALE_MS;
+}
+function eb3PromiseSettled(rec, action, hasDueAt, dueAt) {
+  /* The settle mutation, shared verbatim by the DO and the KV
+     fallback dispatcher: exactly the mutation the eb3ActOne
+     call sites used to apply to the verified record (approve:
+     state 'open' + confirmedAt + the dueAt rule; reject: state
+     'dismissed' + dismissedAt; claim fields stripped either
+     way, so a settled record carries exactly the fields the
+     pre-claim code wrote). */
+  const out = Object.assign({}, rec);
+  if (action === 'approve') {
+    out.state = 'open';
+    out.confirmedAt = new Date().toISOString();
+    if (hasDueAt) { const dp = dueAt ? Date.parse(dueAt) : NaN; out.dueAt = isFinite(dp) ? new Date(dp).toISOString() : null; }
+  } else {
+    out.state = 'dismissed';
+    out.dismissedAt = new Date().toISOString();
+  }
+  delete out.claim; delete out.claimedAt; delete out.claimAction;
+  return out;
+}
+async function ebPromiseDoCall(env, payload) {
+  /* msDoCall-shaped client: binding check, AbortController,
+     end-to-end timeout race, response-shape validation. Any
+     failure throws; the dispatcher maps it to claim_failed. */
+  if (!env || !env.EB_PROMISE_ACT_DO || typeof env.EB_PROMISE_ACT_DO.get !== 'function') throw new Error('do_unavailable');
+  const stub = env.EB_PROMISE_ACT_DO.get(env.EB_PROMISE_ACT_DO.idFromName('eb:promise:' + payload.id));
+  const ctl = (typeof AbortController === 'function') ? new AbortController() : null;
+  const call = (async function () {
+    const resp = await stub.fetch('https://eb-promise-act-do/', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal: ctl ? ctl.signal : undefined });
+    return await resp.json();
+  })();
+  let out = null;
+  try { out = await msTimeout(call, EB_PROMISE_CALL_TIMEOUT_MS); }
+  catch (e) { if (ctl) { try { ctl.abort(); } catch (e2) {} } throw e; }
+  if (!out || typeof out.status !== 'number' || !out.body) throw new Error('do_bad_response');
+  return out;
+}
+async function ebPromiseDoStatus(env, id) {
+  /* L2 (verdict LIVE05-04): the storage-only status query the
+     dispatchers consult before reporting claim_failed. Never
+     throws — null means "no information", and the failure
+     stands as reported. */
+  try {
+    const out = await ebPromiseDoCall(env, { op: 'status', id: id });
+    if (out && out.body && out.body.ok === true) return out.body;
+  } catch (e) {}
+  return null;
+}
+async function ebPromiseErase(env, id) {
+  /* FIX ROUND 13 (verdict LIVE05-13, M1): the
+     erasure entry point for eb:promise: records,
+     called by the EB-7 privacy execute-delete
+     (eb7PrivacyAct) for every eb:promise: ref in
+     its delete set. With the binding provisioned,
+     the erasure routes through the record's own
+     EbPromiseActDO (op 'erase'), so the KV delete,
+     the destruction of the stored settled copy and
+     the tombstone land as one serialised step
+     inside the record's lock. With the binding
+     absent there is no lock to route through: the
+     bare KV delete runs — exactly the pre-round-13
+     shape, and the KV posture's standing
+     best-effort (section 8 of the register): an
+     in-flight claim or terminal put can still
+     recreate the record within the visibility
+     bound, and no DO copy exists in that posture
+     to purge. A DO failure throws; the caller
+     records the ref as failed (the privacy execute
+     derives delete_incomplete, and the erasure
+     stays retryable). */
+  if (!env || !env.EB_PROMISE_ACT_DO || typeof env.EB_PROMISE_ACT_DO.get !== 'function') { await env.LEADS.delete('eb:promise:' + id); return { ok: true, via: 'kv' }; }
+  const out = await ebPromiseDoCall(env, { op: 'erase', id: id });
+  if (!out.body || out.body.ok !== true) throw new Error('erase_failed');
+  return { ok: true, via: 'do' };
+}
+export class EbPromiseActDO {
+  constructor(state, env) { this.state = state; this.env = env; this._q = null; }
+  _kv(p) { return msTimeout(p, EB_PROMISE_KV_TIMEOUT_MS); }
+  async fetch(request) {
+    let payload = null;
+    try { payload = await request.json(); } catch (e) {}
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return new Response(JSON.stringify({ status: 400, body: { ok: false, reason: 'bad_request' } }), { headers: { 'Content-Type': 'application/json' } });
+    const self = this;
+    /* Serialise on the SETTLEMENT of _handle itself (the
+       MarketStatsDO round-3 pattern): the next op does not
+       begin until the previous one has actually finished, so
+       ops on one record never run beside each other, even
+       across KV awaits. _handle's KV calls are bounded by the
+       per-call timeout above, so the queue cannot wedge
+       silently; the caller's own 30 s bound makes any wedge
+       visible as claim_failed. */
+    const prev = this._q || Promise.resolve();
+    const job = prev.then(function () { return self._handle(payload); }, function () { return self._handle(payload); });
+    this._q = job.then(function () {}, function () {});
+    try { const r = await job; return new Response(JSON.stringify(r), { headers: { 'Content-Type': 'application/json' } }); }
+    catch (e) { return new Response(JSON.stringify({ status: 500, body: { ok: false, reason: 'claim_failed' } }), { headers: { 'Content-Type': 'application/json' } }); }
+  }
+  async _handle(payload) {
+    if (!payload.id) return { status: 400, body: { ok: false, reason: 'bad_request' } };
+    if (payload.op === 'status') return this._status(payload);
+    if (payload.op === 'act') return this._act(payload);
+    if (payload.op === 'edit') return this._edit(payload);
+    if (payload.op === 'transition') return this._transition(payload);
+    if (payload.op === 'erase') return this._erase(payload);
+    return { status: 400, body: { ok: false, reason: 'bad_request' } };
+  }
+  async _status(payload) {
+    /* Storage-only (L2): no KV read, so the answer is never a
+       lagging projection. The op queues behind any in-flight
+       op on this record (fetch above), so a 'settled' answer
+       means the act really completed. */
+    let st = null;
+    try { st = await this.state.storage.get('st'); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    if (!st) return { status: 200, body: { ok: true, phase: 'none' } };
+    return { status: 200, body: { ok: true, phase: st.phase, state: st.state || null, settled: st.settled || null } };
+  }
+  async _erase(payload) {
+    /* FIX ROUND 13 (verdict LIVE05-13, M1): the
+       erasure op. Through round 12 the EB-7 privacy
+       erasure deleted the KV key directly
+       (eb7PrivacyAct's bare env.LEADS.delete(ref)),
+       outside this lock: the stored settled copy in
+       'st' — the FULL record — survived every
+       erasure, and any writer holding an earlier
+       read (a claim put, a terminal put, this lock's
+       own roll-forward or settled-phase repair)
+       could recreate the erased record in full; KV
+       has no compare-and-swap, and the erasure never
+       entered the queue that serialises the other
+       writers. Erasure now runs HERE, as an op:
+       1. the tombstone is written FIRST, replacing
+          'st' wholesale — the stored settled copy is
+          destroyed by the same write — and from this
+          moment _act, _edit and _transition refuse
+          on this record before any other handling
+          (their tombstone checks sit ahead of the
+          pending / settled / residue logic, so no
+          roll-forward, repair or base selection can
+          write the record back);
+       2. the KV key is deleted.
+       If the delete throws, the tombstone stands and
+       the op answers claim_failed: the privacy
+       execute records the ref failed and derives
+       delete_incomplete, and a retry re-runs this op
+       — both steps are idempotent. The tombstone
+       carries no record content (phase + timestamp
+       only): once this op has run, the record's data
+       exists nowhere in this DO. */
+    const key = 'eb:promise:' + payload.id;
+    const store = this.state.storage;
+    try { await store.put('st', { phase: 'erased', at: Date.now() }); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    try { await this._kv(this.env.LEADS.delete(key)); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    return { status: 200, body: { ok: true, erased: true } };
+  }
+  async _rollForward(store, key, st) {
+    /* M1: complete a predecessor act whose terminal KV put was
+       ambiguous. FIX ROUND 5 (M-2): the completion is NOT an
+       unconditional re-put. The record can have moved OUTSIDE
+       the DO since the pending settle — eb3PromiseAct's
+       transitions (done / reopen / setDue) write KV without
+       touching DO storage — and re-putting the pending record
+       over such a move resurrects the pre-move state (the
+       reviewer's scenario: an approve commits-but-throws, the
+       owner marks the promise done, the next op's
+       roll-forward writes 'open' back over 'done'). So read
+       the record INSIDE the lock first:
+       - absent, still candidate, or already equal to the
+         pending record: the predecessor's put did not land
+         (or landed as itself) — re-put the pending record
+         (the same byte string; its timestamps were baked in
+         at settle time, so the re-put is idempotent) and
+         stand 'settled' on it;
+       - a settled-lifecycle record (open / done / dismissed)
+         that DIFFERS: adopt the KV state as the settled copy
+         and refresh storage — the outside move stands;
+       - any other shape is not a product of the censused
+         writers: leave 'pending' standing and report failure
+         rather than overwrite or adopt an unknown shape.
+       A KV read fault also reports failure (state unproven;
+       the next op retries the roll-forward). Returns the
+       standing settled record once storage stands 'settled',
+       or null on failure. */
+    let cur = null;
+    try { cur = await this._kv(this.env.LEADS.get(key, { type: 'json' })); } catch (e) { return null; }
+    if (cur && JSON.stringify(cur) !== JSON.stringify(st.settled)) {
+      if (cur.state === 'open' || cur.state === 'done' || cur.state === 'dismissed') {
+        try { await store.put('st', { phase: 'settled', state: cur.state, at: Date.now(), settled: cur }); } catch (e) {}
+        return cur;
+      }
+      if (cur.state !== 'candidate') return null; /* unknown shape: fail closed. Recovery is an operator procedure, not a code path — FIX ROUND 6 (verdict LIVE05-06, L3): FIX-ROUND-RECORD-LIVE05-R6.md, carried on the GATE-3 checklist. */
+    }
+    if (!cur || cur.state === 'candidate') {
+      try { await this._kv(this.env.LEADS.put(key, JSON.stringify(st.settled))); } catch (e) { return null; }
+    }
+    try { await store.put('st', { phase: 'settled', state: st.settled.state, at: Date.now(), settled: st.settled }); } catch (e) {}
+    return st.settled;
+  }
+  async _takeoverWait(st) {
+    /* L1: an 'acting' marker at _handle entry is residue of an
+       interrupted act (the fetch queue serialises ops, so no
+       live act can be holding it). Before resolving it from
+       the KV read, wait out the takeover bound so any write
+       the interrupted act may have issued is visible to that
+       read at the GATE-1 measured lag. A marker without a
+       usable timestamp is taken over at once. */
+    if (!st || !isFinite(st.at)) return;
+    const wait = EB_PROMISE_ACTING_TAKEOVER_MS - (Date.now() - st.at);
+    if (wait > 0) await new Promise(function (r) { setTimeout(r, wait); });
+  }
+  async _act(payload) {
+    if (payload.action !== 'approve' && payload.action !== 'reject') return { status: 400, body: { ok: false, reason: 'bad_request' } };
+    /* FIX ROUND 12 (verdict LIVE05-12, I2): the
+       op-level dueAt guard, mirroring _transition's —
+       a present dueAt that is neither null nor '' and
+       does not parse (the family's gated parse)
+       refuses 400 validation HERE, before any storage
+       marker is written, so eb3PromiseSettled never
+       receives an unparseable value from this op. The
+       dispatcher (eb3PromiseClaimAct) refuses it
+       first; this keeps the op safe for any caller.
+       An explicit null or '' still clears via the
+       settled mutation's standing rule.
+       FIX ROUND 13 (verdict LIVE05-13, L1): the
+       guard is scoped to APPROVE. The round-13
+       census reads eb3PromiseSettled in full: its
+       reject branch sets state + dismissedAt and
+       never reads hasDueAt / dueAt — dueAt is
+       consumed only under action === 'approve'.
+       Through round 12 the guard covered reject
+       too, so a portal sending the same payload
+       for both buttons got a 400 on the reject and
+       could not dismiss a candidate over an
+       irrelevant malformed field. A reject now
+       carries its dueAt unread, exactly as the
+       settled mutation always treated it. */
+    if (payload.action === 'approve' && payload.hasDueAt && payload.dueAt !== null && payload.dueAt !== '' && !isFinite(payload.dueAt ? Date.parse(payload.dueAt) : NaN)) return { status: 400, body: { ok: false, reason: 'validation', detail: 'dueAt is not a valid date' } };
+    const key = 'eb:promise:' + payload.id;
+    const store = this.state.storage;
+    let st = null;
+    try { st = await store.get('st'); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    /* FIX ROUND 13 (verdict LIVE05-13, M1): an erased
+       record refuses before any other handling — the
+       tombstone is this lock's final word on the id,
+       and no roll-forward, repair or settle below may
+       write the record back. not_found is the honest
+       answer: the record is gone, by the owner's own
+       erasure. */
+    if (st && st.phase === 'erased') return { status: 404, body: { ok: false, reason: 'not_found' } };
+    if (st && st.phase === 'pending' && st.settled) {
+      /* M1 roll-forward: the predecessor's settled record is
+         the committed decision of this lock. Complete it and
+         refuse THIS act. FIX ROUND 5 (M-2): the completion
+         reads the record inside the lock first — a record
+         that has moved outside the DO is adopted, not
+         overwritten — but the ANSWER still comes from DO
+         state: this act is refused either way. */
+      const rolled = await this._rollForward(store, key, st);
+      if (!rolled) return { status: 500, body: { ok: false, reason: 'claim_failed' } };
+      return { status: 409, body: { ok: false, reason: 'not_candidate' } };
+    }
+    if (st && st.phase === 'settled') {
+      /* Refuse — with one repair duty (M2, defence in depth):
+         if the KV projection shows a CANDIDATE while storage
+         says settled, a whole-record write-back from outside
+         the lock resurrected it. The censused writers cannot
+         (FIX-ROUND-RECORD-LIVE05-R4.md), but an uncensused or
+         future writer must degrade to a repair, never to a
+         permanent lockout: re-put the stored settled record.
+         A non-candidate KV record in a settled lifecycle state
+         (open / done / dismissed) that has moved on
+         (eb3PromiseAct done / reopen / setDue) refreshes the
+         stored copy instead; a record in any other shape is not
+         a product of the censused writers, and storage is left
+         alone. Read/put faults skip the repair
+         silently — storage is authoritative for the refusal
+         itself, and the next act retries the repair. */
+      if (st.settled) {
+        try {
+          const cur = await this._kv(this.env.LEADS.get(key, { type: 'json' }));
+          if (cur && cur.state === 'candidate') { try { await this._kv(this.env.LEADS.put(key, JSON.stringify(st.settled))); } catch (e) {} }
+          else if (cur && (cur.state === 'open' || cur.state === 'done' || cur.state === 'dismissed') && JSON.stringify(cur) !== JSON.stringify(st.settled)) { try { await store.put('st', { phase: 'settled', state: cur.state, at: Date.now(), settled: cur }); } catch (e) {} }
+        } catch (e) {}
+      }
+      return { status: 409, body: { ok: false, reason: 'not_candidate' } };
+    }
+    let rec = null;
+    if (st && (st.phase === 'acting' || (st.phase === 'pending' && !st.settled))) {
+      /* FIX ROUND 5 (M-3): interrupted-act residue — an
+         'acting' marker, or a 'pending' marker without its
+         settled record (the latter cannot be produced by this
+         code: the record is written with the marker; if one
+         is ever met it is residue all the same). Wait out the
+         takeover bound, then resolve from the in-lock KV read
+         BEFORE taking this op's own marker:
+         - no record: the residue is meaningless — clear it
+           and answer not_found;
+         - a non-candidate record: the predecessor's settle
+           landed — adopt it (with the record) and refuse, at
+           any marker age (the heal);
+         - a still-candidate record under a FRESH marker:
+           refuse act_in_flight and leave the marker standing
+           on its ORIGINAL timestamp. GATE-1's 1,561 ms max is
+           a single-colo (SJC->SJC) measurement; on a
+           cross-colo leg the interrupted put can stay
+           invisible past the 3,200 ms wait, and acting on
+           the stale candidate would double-act silently (two
+           200s, two decision entries, no error). The refusal
+           is retryable and self-resolving: the marker ages
+           out at EB_PROMISE_ACTING_STALE_MS and a later op
+           proceeds — and a refusing op never refreshes the
+           marker, or the record would strand behind an
+           ever-young one;
+         - a still-candidate record under a STALE marker (or
+           one without a usable timestamp, which this code
+           cannot produce — every marker write stamps 'at';
+           treated as stale because refusing forever on a
+           timestamp-less marker would strand the record
+           permanently): fall through and act on the record
+           already in hand. */
+      await this._takeoverWait(st);
+      try { rec = await this._kv(this.env.LEADS.get(key, { type: 'json' })); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+      if (!rec) { try { await store.delete('st'); } catch (e) {} return { status: 404, body: { ok: false, reason: 'not_found' } }; }
+      if (rec.state !== 'candidate') {
+        try { await store.put('st', { phase: 'settled', state: rec.state, at: Date.now(), settled: rec }); } catch (e) {}
+        return { status: 409, body: { ok: false, reason: 'not_candidate' } };
+      }
+      if (isFinite(st.at) && (Date.now() - st.at) < EB_PROMISE_ACTING_STALE_MS) return { status: 409, body: { ok: false, reason: 'act_in_flight' } };
+    }
+    /* Take the act. No settled state, no pending act, and any
+       residue has been resolved above (a landed settle
+       adopted, a fresh-residue candidate refused, a
+       stale-residue candidate already in hand as 'rec'). */
+    try { await store.put('st', { phase: 'acting', at: Date.now(), action: payload.action }); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    const clear = async function () { try { await store.delete('st'); } catch (e) {} };
+    if (!rec) {
+      try { rec = await this._kv(this.env.LEADS.get(key, { type: 'json' })); } catch (e) { await clear(); return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+      if (!rec) { await clear(); return { status: 404, body: { ok: false, reason: 'not_found' } }; }
+      if (rec.state !== 'candidate') {
+        /* Settled outside this DO's sight (pre-DO deploy, the
+           KV fallback path, or an interrupted predecessor
+           whose put landed): adopt the state — with the
+           record, so later ops can repair and edit from it —
+           and refuse. */
+        try { await store.put('st', { phase: 'settled', state: rec.state, at: Date.now(), settled: rec }); } catch (e) {}
+        return { status: 409, body: { ok: false, reason: 'not_candidate' } };
+      }
+    }
+    const settled = eb3PromiseSettled(rec, payload.action, !!payload.hasDueAt, payload.dueAt);
+    /* M1: persist the intent BEFORE the ambiguous operation.
+       From here the act is committed as this lock's decision:
+       if the terminal put throws, the marker stays 'pending'
+       (never cleared) and the next op rolls it forward. If
+       THIS persist throws, no KV put is issued at all — the
+       acting marker is cleared best-effort and the failure is
+       clean (nothing landed, nothing pending). */
+    try { await store.put('st', { phase: 'pending', settled: settled, action: payload.action, at: Date.now() }); } catch (e) { await clear(); return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    try { await this._kv(this.env.LEADS.put(key, JSON.stringify(settled))); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    /* The KV put has landed. If the settled-marker write below
+       fails, storage still shows 'pending' with the same
+       settled record, and the next op's roll-forward completes
+       it idempotently — the state self-heals. */
+    try { await store.put('st', { phase: 'settled', state: settled.state, at: Date.now(), settled: settled }); } catch (e) {}
+    return { status: 200, body: { ok: true, rec: settled } };
+  }
+  async _edit(payload) {
+    /* FIX ROUND 4 (M2): the promise edit (dueAt) as a DO op, so
+       its read-modify-write serialises with acts on the same
+       record. Base selection: the stored settled copy is
+       authoritative whenever the record has been settled
+       through (or adopted by) this DO; the KV read is PREFERRED
+       when it shows a non-candidate record (lifecycle moves by
+       eb3PromiseAct land in KV, not in storage); a CANDIDATE
+       showing in KV while storage says settled is a write-back
+       anomaly — the stored copy is the base and the put below
+       repairs the projection. With no settled copy in storage
+       the KV read is the base, and a settled record found there
+       is adopted (with the edit applied) on the way out. */
+    if (!('dueAt' in payload)) return { status: 400, body: { ok: false, reason: 'bad_request' } };
+    const key = 'eb:promise:' + payload.id;
+    const store = this.state.storage;
+    let st = null;
+    try { st = await store.get('st'); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    /* FIX ROUND 13 (verdict LIVE05-13, M1): the
+       tombstone refuses first (see _act) — in
+       particular, the settled-phase base selection
+       below must never run on an erased record: it
+       bases on the stored settled copy whenever the
+       KV projection stands as a candidate, which is
+       exactly how an erased record would otherwise
+       be written back from this DO's copy. The copy
+       itself is gone: the erase op destroyed it. */
+    if (st && st.phase === 'erased') return { status: 404, body: { ok: false, reason: 'not_found' } };
+    if (st && st.phase === 'pending' && st.settled) {
+      /* M1 roll-forward. FIX ROUND 5 (M-2): _rollForward
+         returns the standing settled record — the pending
+         record, or the KV state it adopted — so the edit
+         bases on the record as it actually stands, never on
+         a superseded copy. */
+      const rolled = await this._rollForward(store, key, st);
+      if (!rolled) return { status: 500, body: { ok: false, reason: 'claim_failed' } };
+      st = { phase: 'settled', state: rolled.state, settled: rolled };
+    }
+    let residueFresh = false;
+    if (st && (st.phase === 'acting' || (st.phase === 'pending' && !st.settled))) {
+      /* FIX ROUND 5 (M-3): the same refuse-and-reconcile as
+         _act — while residue is fresh, an edit may proceed
+         only on a record that has visibly settled (the
+         interrupted act landed; the edit bases on it), never
+         on a still-candidate snapshot the residue's unseen
+         settle could be about to replace. The gate itself
+         sits after base selection below. */
+      await this._takeoverWait(st);
+      residueFresh = isFinite(st.at) && (Date.now() - st.at) < EB_PROMISE_ACTING_STALE_MS;
+      st = null;
+    }
+    let base = null, settledCtx = false;
+    if (st && st.phase === 'settled' && st.settled) {
+      settledCtx = true;
+      let cur = null;
+      try { cur = await this._kv(this.env.LEADS.get(key, { type: 'json' })); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+      if (!cur) return { status: 404, body: { ok: false, reason: 'not_found' } };
+      base = (cur.state === 'candidate') ? st.settled : cur;
+    } else {
+      let rec = null;
+      try { rec = await this._kv(this.env.LEADS.get(key, { type: 'json' })); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+      if (!rec) return { status: 404, body: { ok: false, reason: 'not_found' } };
+      base = rec;
+      settledCtx = rec.state !== 'candidate';
+    }
+    if (residueFresh && base.state === 'candidate') return { status: 409, body: { ok: false, reason: 'act_in_flight' } };
+    const edited = Object.assign({}, base, { dueAt: payload.dueAt === undefined ? null : payload.dueAt });
+    try { await this._kv(this.env.LEADS.put(key, JSON.stringify(edited))); } catch (e) { return { status: 500, body: { ok: false, reason: 'claim_failed' } }; }
+    if (settledCtx) { try { await store.put('st', { phase: 'settled', state: edited.state, at: Date.now(), settled: edited }); } catch (e) {} }
+    return { status: 200, body: { ok: true, rec: edited } };
+  }
+  async _transition(payload) {
+    /* FIX ROUND 5 (verdict LIVE05-05, L-3): the eb3PromiseAct
+       transitions (done / reopen / setDue) as a DO op, so the
+       last eb:promise: read-modify-write outside the lock
+       serialises with acts and edits on the same record.
+       Entry discipline mirrors _edit: a standing 'pending'
+       rolls forward first (adopting any outside move, M-2);
+       'acting' residue gets the M-3 treatment (a candidate
+       under a FRESH residue refuses act_in_flight; a settled
+       record is proceeded on — the interrupted act has
+       visibly landed). Base selection mirrors _edit's. The
+       refusal bodies use eb3PromiseAct's OWN surface
+       vocabulary (error, not reason) verbatim, including its
+       validation ORDER: not_found -> not_confirmed -> the
+       setDue dueAt validation. */
+    if (payload.action !== 'done' && payload.action !== 'reopen' && payload.action !== 'setDue') return { status: 400, body: { ok: false, error: 'validation', detail: 'action (done|reopen|setDue) is required' } };
+    const key = 'eb:promise:' + payload.id;
+    const store = this.state.storage;
+    let st = null;
+    try { st = await store.get('st'); } catch (e) { return { status: 500, body: { ok: false, error: 'claim_failed' } }; }
+    /* FIX ROUND 13 (verdict LIVE05-13, M1): the
+       tombstone refuses first (see _act), in this
+       op's own error vocabulary — ahead of the
+       roll-forward and the base selection, whose
+       stored-copy base could otherwise write an
+       erased record back. */
+    if (st && st.phase === 'erased') return { status: 404, body: { ok: false, error: 'not_found' } };
+    if (st && st.phase === 'pending' && st.settled) {
+      const rolled = await this._rollForward(store, key, st);
+      if (!rolled) return { status: 500, body: { ok: false, error: 'claim_failed' } };
+      st = { phase: 'settled', state: rolled.state, settled: rolled };
+    }
+    let residueFresh = false;
+    if (st && (st.phase === 'acting' || (st.phase === 'pending' && !st.settled))) {
+      await this._takeoverWait(st);
+      residueFresh = isFinite(st.at) && (Date.now() - st.at) < EB_PROMISE_ACTING_STALE_MS;
+      st = null;
+    }
+    let base = null, settledCtx = false;
+    if (st && st.phase === 'settled' && st.settled) {
+      settledCtx = true;
+      let cur = null;
+      try { cur = await this._kv(this.env.LEADS.get(key, { type: 'json' })); } catch (e) { return { status: 500, body: { ok: false, error: 'claim_failed' } }; }
+      if (!cur) return { status: 404, body: { ok: false, error: 'not_found' } };
+      base = (cur.state === 'candidate') ? st.settled : cur;
+    } else {
+      let rec = null;
+      try { rec = await this._kv(this.env.LEADS.get(key, { type: 'json' })); } catch (e) { return { status: 500, body: { ok: false, error: 'claim_failed' } }; }
+      if (!rec) return { status: 404, body: { ok: false, error: 'not_found' } };
+      base = rec;
+      settledCtx = rec.state !== 'candidate';
+    }
+    if (base.state === 'candidate' && residueFresh) return { status: 409, body: { ok: false, error: 'act_in_flight', detail: 'an act on this promise is still settling — retry shortly' } };
+    if (base.state !== 'open' && base.state !== 'done') return { status: 409, body: { ok: false, error: 'not_confirmed', detail: 'only a confirmed (open/done) promise can be acted on — confirm candidates in the Inbox' } };
+    if (payload.action === 'setDue' && !payload.dueAtPresent) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is required for setDue' } };
+    /* FIX ROUND 11 (verdict LIVE05-11, M): defence at
+       this op as well — a non-null dueAt that does not
+       parse refuses 400 validation instead of being
+       written as a clear below. The dispatcher already
+       refuses it; this keeps the op safe for any
+       caller. An explicit null still clears. */
+    /* FIX ROUND 12 (verdict LIVE05-12, F2): the guard
+       now uses the family's one gated parse and the
+       exact deliberate-clear test — only null or ''
+       clears. Round 11's ungated Date.parse refused
+       '' (a deliberate clear at every other site)
+       and let numeric 0 through (Date.parse(0) is
+       finite), to be written verbatim below; the
+       gated parse refuses 0, and the '' case falls
+       to the write, which normalises it to null.
+       This guard is also where the dispatcher's
+       passed-through raw value is refused (FIX
+       ROUND 12, F4) — in the order this op's header
+       states. */
+    if (payload.action === 'setDue' && payload.dueAt !== undefined && payload.dueAt !== null && payload.dueAt !== '' && !isFinite(payload.dueAt ? Date.parse(payload.dueAt) : NaN)) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is not a valid date' } };
+    const out = Object.assign({}, base);
+    if (payload.action === 'done') { out.state = 'done'; out.doneAt = new Date().toISOString(); }
+    if (payload.action === 'reopen') { out.state = 'open'; out.doneAt = null; }
+    /* FIX ROUND 13 (verdict LIVE05-13, L2): the
+       stored value is the gated parse's ISO, never
+       the caller's value verbatim. Through round 12
+       a direct caller could land ['2027-06-15'], 1
+       or '2027-02-30' in the record AS the array,
+       the number or the unrolled string — each
+       passes the guard above (the gated parse
+       coerces / rolls them finite) and was then
+       written raw, despite this op's "safe for any
+       caller" header. The stored shape now matches
+       every other site: isFinite(dp) ? ISO : null,
+       with dp from the same gated parse the guard
+       uses (an absent, null or '' value is the
+       deliberate clear). The I4 Date.parse leniency
+       itself stands (a rolled date lands as its
+       rolled ISO), as at every other site. */
+    if (payload.action === 'setDue') { const dp = payload.dueAt ? Date.parse(payload.dueAt) : NaN; out.dueAt = isFinite(dp) ? new Date(dp).toISOString() : null; }
+    out.updatedAt = new Date().toISOString();
+    try { await this._kv(this.env.LEADS.put(key, JSON.stringify(out))); } catch (e) { return { status: 500, body: { ok: false, error: 'claim_failed' } }; }
+    if (settledCtx) { try { await store.put('st', { phase: 'settled', state: out.state, at: Date.now(), settled: out }); } catch (e) {} }
+    return { status: 200, body: { ok: true, rec: out } };
+  }
+}
+async function eb3PromiseClaimAct(env, id, action, body) {
+  /* The claim-act dispatcher for the promise surface
+     (approve / reject). Returns the round-2 helper's shape —
+     { ok, reason } on refusal, { ok:true, rec } with the
+     SETTLED record on success — so the call sites' refusal
+     mapping is unchanged and their success path just reads
+     the settled record. */
+  body = body || {};
+  /* FIX ROUND 12 (verdict LIVE05-12, I2): a MALFORMED
+     act dueAt refuses HERE, before either posture
+     runs. Through round 11 the act path's
+     eb3PromiseSettled applied the parse-or-null rule,
+     so an approve carrying an unparseable dueAt
+     settled with the deadline silently CLEARED under
+     a 200 — the sibling of the round-11 edit/setDue
+     defect, registered there as observed and now
+     folded. The refusal is { ok:false,
+     reason:'validation' }; the eb3ActOne act branches
+     map it to 400 validation. No claim is taken, no
+     op is called, nothing is written. An explicit
+     null or '' still clears deliberately (the settled
+     mutation's standing rule for them is unchanged),
+     and _act carries the same guard at the op for
+     direct callers.
+     FIX ROUND 13 (verdict LIVE05-13, L1): the
+     guard is scoped to APPROVE — eb3PromiseSettled
+     never reads dueAt on the reject branch (the
+     round-13 census reads the mutation in full),
+     so a reject carrying a malformed dueAt now
+     proceeds and dismisses, its dueAt unread,
+     instead of refusing 400 over a field the
+     settle ignores. _act's op guard is scoped the
+     same way. */
+  if (action === 'approve' && body.dueAt !== undefined && body.dueAt !== null && body.dueAt !== '' && !isFinite(body.dueAt ? Date.parse(body.dueAt) : NaN)) return { ok: false, reason: 'validation' };
+  if (!env || !env.EB_PROMISE_ACT_DO || typeof env.EB_PROMISE_ACT_DO.get !== 'function') {
+    /* Binding absent: this pack is not provisioned on this
+       deployment (advisor production + parity staging ship
+       binding + class + migration + code in ONE deploy). The
+       round-2 claim-verify protocol runs verbatim, INCLUDING
+       its settle mutation + terminal put at this dispatch
+       site (the exact steps the call sites used to run).
+       GATE-1 caveat, stated plainly: that protocol's closure
+       is bounded by KV visibility — measured cross-request max
+       1,561 ms against its 400 ms pauses — so on an
+       unprovisioned deployment the staggered double-act
+       window is OPEN. Provisioning the binding is the fix;
+       this branch exists only so an unprovisioned deployment
+       behaves exactly as it did before this pack (the PACK-D
+       missing-binding posture), never silently better or
+       worse. */
+    const claimRes = await eb3PromiseClaimKv(env, id, action);
+    if (!claimRes.ok) return claimRes;
+    /* FIX ROUND 8 (verdict LIVE05-08, M1): the ClaimKv
+       act-takeover path gets the same terminal-put guard
+       as eb3PromiseEditKv — re-check OUR OWN claim's age
+       (claimRes.rec is the verify read, carrying the claim
+       fields) against its takeover bound, and abort
+       WITHOUT writing if it has expired: an owner stalled
+       past its bound has already lost the record to a
+       takeover (a later writer proceeding over the stale
+       claim), and this settle put would silently revert
+       it. The abort answers act_in_flight — contention,
+       retryable — the vocabulary the call sites already
+       map to the 409 refusal with the human detail. The
+       residual window is check-to-commit latency, as at
+       the EditKv site. */
+    const ownCAt = Date.parse(claimRes.rec && claimRes.rec.claimedAt);
+    if (isFinite(ownCAt) && (Date.now() - ownCAt > eb3PromiseClaimStaleMs(claimRes.rec))) return { ok: false, reason: 'act_in_flight' };
+    const settled = eb3PromiseSettled(claimRes.rec, action, body.dueAt !== undefined, body.dueAt);
+    /* FIX ROUND 13 (verdict LIVE05-13, L3): the
+       settle put is guarded the way the transition
+       fallback's terminal put already is (FIX
+       ROUND 6, L2 there). Through round 12 it stood
+       bare: if the put committed and then threw,
+       the throw propagated to the fetch wrapper's
+       500, NO decision was written, and a retry
+       answered 409 not_candidate on a record that
+       was in fact settled — the ledger silent on a
+       landed settle. Now a throw after possible
+       commit answers claim_failed and leaves the
+       'unknown' decision, in the transition
+       fallback's exact shape; the decision write is
+       wrapped at this call site too. */
+    try { await env.LEADS.put('eb:promise:' + id, JSON.stringify(settled)); }
+    catch (e) {
+      try { await eb3Decision(env, 'promise:' + id, 'promise', action, { outcome: 'unknown', via: 'promises-act' }); } catch (e2) {}
+      return { ok: false, reason: 'claim_failed' };
+    }
+    return { ok: true, rec: settled, via: 'kv' };
+  }
+  let out = null, callFailed = false;
+  try { out = await ebPromiseDoCall(env, { op: 'act', id: id, action: action, hasDueAt: body.dueAt !== undefined, dueAt: body.dueAt === undefined ? null : body.dueAt }); }
+  catch (e) { callFailed = true; }
+  if (!callFailed && out.body && out.body.ok === true) return { ok: true, rec: out.body.rec, via: 'do' };
+  const reason = (!callFailed && out.body && typeof out.body.reason === 'string') ? out.body.reason : 'claim_failed';
+  /* FIX ROUND 12 (verdict LIVE05-12, I2): a 'validation'
+     reason from the op (its own dueAt guard) passes
+     through as itself — it must not fall into the L2
+     status recovery below and come back claim_failed. */
+  if (reason === 'not_candidate' || reason === 'not_found' || reason === 'act_in_flight' || reason === 'validation') return { ok: false, reason: reason };
+  /* L2 (verdict LIVE05-04, probe P5): before reporting
+     claim_failed, ask DO storage once whether the act in fact
+     completed. A caller-side timeout cannot cancel the DO's
+     op (msTimeout is a race, not a cancellation), and a
+     completed act must flow through the call sites' done() —
+     decision ledger + owner alert — as the success it is, not
+     as a bare 500 with the record settled behind the owner's
+     back. The status op is storage-only and queues behind
+     the act op, so a 'settled' answer is proof, not a guess. */
+  const stq = await ebPromiseDoStatus(env, id);
+  if (stq && stq.phase === 'settled') {
+    /* FIX ROUND 5 (verdict LIVE05-05, L-1): the recovered
+       record is accepted ONLY if its state is one THIS action
+       can own (approve -> open/done, reject -> dismissed).
+       Round 4 returned the settled record for any action, so
+       a caller whose own act never ran could be handed the
+       OTHER action's outcome and report it as its success —
+       the approve call site answers outcome 'approved'
+       regardless of the record it is handed. A mismatch is
+       not this caller's success: claim_failed stands (the
+       record itself is correct; only the false recovery is
+       refused). */
+    const stateOk = function (s) { return action === 'approve' ? (s === 'open' || s === 'done') : (s === 'dismissed'); };
+    if (stq.settled) {
+      if (stateOk(stq.settled.state)) return { ok: true, rec: stq.settled, via: 'do', recovered: true };
+      return { ok: false, reason: 'claim_failed' };
+    }
+    /* A settled marker without its record cannot be produced
+       by round-4 code (the record is stored with the marker).
+       Defensively: by the time this runs, the caller has
+       already spent its 30 s timeout, so the terminal put is
+       far older than the measured visibility bound and one KV
+       read is authoritative. */
+    try { const rec = await env.LEADS.get('eb:promise:' + id, { type: 'json' }); if (rec && rec.state !== 'candidate' && stateOk(rec.state)) return { ok: true, rec: rec, via: 'do', recovered: true }; } catch (e) {}
+  }
+  return { ok: false, reason: 'claim_failed' };
+}
+async function eb3PromiseEditAct(env, id, dueAt) {
+  /* The promise edit dispatcher (FIX ROUND 4, M2). Routes the
+     edit through EbPromiseActDO so it serialises with acts on
+     the same record. Returns { fallback:true } when the
+     binding is absent — the call site then runs
+     eb3PromiseEditKv (FIX ROUND 5, M-1: the claim-token
+     protocol; through round 4 the fallback was the unguarded
+     entry-read snapshot put, which the LIVE05-05 verdict
+     showed racing any KV-protocol settle, no DO state
+     required). A failure of the DO call itself gets the L2
+     treatment below, with its scope stated honestly (FIX
+     ROUND 5, L-2): the recovery can only prove an edit that
+     landed on a record the DO holds a settled copy of —
+     storage's settled copy carrying exactly the requested
+     dueAt. An edit on a record with NO settled copy in
+     storage (a still-candidate record) writes nothing to
+     storage on the candidate path, so if its response is
+     lost the edit cannot be proven landed and claim_failed
+     stands; the caller's retry is safe because the edit is a
+     pure dueAt assignment (re-applying the same value changes
+     nothing). No storage marker is written on the candidate
+     path by design: a settled-shaped marker for a live
+     candidate would make later acts refuse not_candidate on
+     an unsettled record, and a fourth storage phase purely
+     to recover an idempotent edit is surface without
+     benefit. */
+  if (!env || !env.EB_PROMISE_ACT_DO || typeof env.EB_PROMISE_ACT_DO.get !== 'function') return { fallback: true };
+  let out = null, callFailed = false;
+  try { out = await ebPromiseDoCall(env, { op: 'edit', id: id, dueAt: dueAt === undefined ? null : dueAt }); }
+  catch (e) { callFailed = true; }
+  if (!callFailed && out.body && out.body.ok === true) return { ok: true, rec: out.body.rec, via: 'do' };
+  const reason = (!callFailed && out.body && typeof out.body.reason === 'string') ? out.body.reason : 'claim_failed';
+  if (reason === 'not_found') return { ok: false, reason: 'not_found' };
+  if (reason === 'act_in_flight') return { ok: false, reason: 'act_in_flight' };
+  const stq = await ebPromiseDoStatus(env, id);
+  if (stq && stq.phase === 'settled' && stq.settled && stq.settled.dueAt === (dueAt === undefined ? null : dueAt)) return { ok: true, rec: stq.settled, via: 'do', recovered: true };
+  return { ok: false, reason: 'claim_failed' };
+}
+async function eb3PromiseTransitionAct(env, id, action, body) {
+  /* The eb3PromiseAct transition dispatcher (FIX ROUND 5,
+     L-3). Returns { fallback:true } when the binding is
+     absent — eb3PromiseAct then runs its pre-round-5 steps
+     verbatim (the PACK-D missing-binding posture). Otherwise
+     returns the op's outcome: { ok:true, rec, via:'do' } on
+     success, or { ok:false, status, body } carrying the op's
+     refusal body in eb3PromiseAct's own surface vocabulary.
+     A failure of the DO call itself maps to claim_failed
+     (500): fail closed, no KV fallback (the PACK-D no-fork
+     argument — a transition may have landed unseen). NO
+     status-op recovery here, by decision: the pre-round-5
+     handler had no recovery concept; the transitions are
+     idempotent under an owner retry (done on a done record
+     re-applies doneAt; reopen and setDue likewise); and a
+     storage 'settled' answer cannot distinguish a landed
+     reopen from a landed approve (both leave state 'open'),
+     so a recovery here could report a success that never
+     happened. */
+  if (!env || !env.EB_PROMISE_ACT_DO || typeof env.EB_PROMISE_ACT_DO.get !== 'function') return { fallback: true };
+  body = body || {};
+  const dp = body.dueAt ? Date.parse(body.dueAt) : NaN;
+  /* FIX ROUND 12 (verdict LIVE05-12, F4 + F2): the
+     round-11 dispatcher refusal is REMOVED. Round 11
+     refused a malformed setDue dueAt here, before the
+     op was called — but that made the DO posture
+     answer 400 validation even for a MISSING record
+     (the fallback answers 404 not_found) or an
+     UNCONFIRMED one (409 not_confirmed),
+     contradicting _transition's stated validation
+     order (not_found -> not_confirmed -> the setDue
+     dueAt validation). The dispatcher now passes the
+     value THROUGH: a parseable value is normalised
+     to ISO as before; an explicit null or '' maps to
+     null (the deliberate clear — F2: ONLY null and
+     '' clear, at every site); any other unparseable
+     value passes RAW, and _transition's own guard
+     refuses it 400 validation in the stated order.
+     An absent dueAt keeps dueAtPresent false and the
+     op's standing 'dueAt is required' 400. The
+     fallback never comes through here — it runs its
+     own steps, which already refuse in that order. */
+  let out = null;
+  try { out = await ebPromiseDoCall(env, { op: 'transition', id: id, action: action, dueAtPresent: body.dueAt !== undefined, dueAt: isFinite(dp) ? new Date(dp).toISOString() : ((body.dueAt === null || body.dueAt === '' || body.dueAt === undefined) ? null : body.dueAt) }); }
+  catch (e) { return { ok: false, status: 500, body: { ok: false, error: 'claim_failed' } }; }
+  if (out.body && out.body.ok === true) return { ok: true, rec: out.body.rec, via: 'do' };
+  /* FIX ROUND 8 (verdict LIVE05-08, L4): an error-body
+     envelope passes its status through ONLY when it is a
+     genuine client refusal (4xx). Any other status — a
+     2xx or 3xx carrying an error body, which the DO never
+     produces by construction (its fetch answers the
+     envelope in the HTTP 200 response and every body it
+     builds carries status 400 / 404 / 409 / 500 or a 200
+     success) — would otherwise reach eb3PromiseAct's
+     caller as a refusal AT THAT STATUS, and only 5xx is
+     treated as ambiguous there: a 2xx refusal would be
+     answered to the owner as a 2xx. Map it to 500
+     claim_failed, the fail-closed shape every other
+     dispatcher failure already takes.
+     FIX ROUND 9 (verdict LIVE05-09, L1): a correction
+     to how this branch is described — the DO's
+     TRANSITION op speaks error, not reason (its own
+     surface vocabulary, per _transition's header: its
+     refusals are error-bodied at 400 / 404 / 409 /
+     500), so the error branch below is the NORMAL path
+     for every DO transition refusal, not a
+     foreign-envelope defence; the round-8 record's
+     sections 0 and 4 said otherwise and are corrected
+     in the round-9 record. What the mapping guards is
+     the STATUS axis alone: the DO emits only 400 /
+     404 / 409 / 500 envelopes, so a non-4xx error STATUS is
+     foreign by construction, and a foreign 5xx (502 /
+     503) normalises to the same 500 the DO's own
+     claim_failed carries. The act / edit ops do speak
+     reason — the vocabularies differ per op, by
+     design, and the dispatchers are written to each.
+     FIX ROUND 10 (verdict LIVE05-10, L1): the status
+     lists in this comment block now include 404 —
+     _transition emits 404 not_found, as its own
+     header (quoted in the round-9 paragraph above)
+     already said; the round-8 sentence and the
+     round-9 sentence both omitted it. Behaviour was
+     never affected: 404 is 4xx and passes through. */
+  if (out.body && typeof out.body.error === 'string') {
+    if (out.status >= 400 && out.status <= 499) return { ok: false, status: out.status, body: out.body };
+    return { ok: false, status: 500, body: { ok: false, error: 'claim_failed' } };
+  }
+  return { ok: false, status: 500, body: { ok: false, error: 'claim_failed' } };
+}
+// EBPROMISE-END
+
+async function eb3PromiseEditKv(env, id, dueAt) {
+  /* FIX ROUND 5 (verdict LIVE05-05, M-1): the binding-absent
+     fallback for the promise EDIT, replacing the pre-round-5
+     call-site behaviour — an unguarded whole-record put of
+     the eb3ActOne entry-read snapshot. The verdict's race
+     needs no DO state: the edit reads a candidate, an act's
+     KV settle commits, the edit's put overwrites it; the
+     round-4 census claim ("no code path can write a
+     candidate record for an id that has settled") was FALSE
+     on this path. This helper runs the SAME claim-token
+     discipline as eb3PromiseClaimKv (the round-2 machinery):
+     read -> claim (token + timestamp written onto the record
+     as read) -> verify TWICE, a full pause apart (both reads
+     must show OUR token on a record still in the state we
+     claimed) -> terminal put of the edited record built from
+     the VERIFY read, claim fields stripped -> on the
+     propagation-failure exits, a best-effort release that
+     restores the pre-claim snapshot ONLY if the record still
+     stands exactly as we claimed it. Differences from the act
+     helper, by design: an edit is lawful on a record in ANY
+     state (dueAt edits on confirmed promises are the normal
+     case), so there is no candidate-only guard — the claim
+     arbitrates WHO may write, not WHICH states may be
+     written; and the terminal put applies the dueAt to the
+     verify read, so a settle that landed before our claim is
+     preserved (we base on the settled record), never
+     overwritten by a snapshot.
+     RESIDUAL, stated plainly (the register carries it too):
+     this is the round-2 protocol's own class — the guard
+     closes exactly when KV visibility stays within the
+     verify pauses, the same bound the fallback ACTS stand
+     on; GATE-1 measured cross-request visibility up to
+     1,561 ms against the 400 ms pauses, so on an
+     unprovisioned deployment the staggered window is bounded
+     by that measurement, not eliminated. The DO path
+     (binding present) is the guarantee; this helper exists
+     so the unprovisioned posture is the protocol's best
+     effort, never an unguarded snapshot put.
+     FIX ROUND 6 (verdict LIVE05-06, M1): the verify loop's
+     state-moved exit is the one exit that could leave THIS
+     helper's claim standing on a record someone else
+     settled — the mover may have carried the claim fields
+     into its own put (the pre-round-6 fallback transition
+     did exactly that). That exit now strips OUR claim
+     conditionally before returning: re-read, and only if
+     the record still carries our token, put it back with
+     the claim fields removed and the winner's record
+     preserved. (releaseClaim cannot serve there: it
+     restores the pre-claim snapshot, which would overwrite
+     the winner.)
+     FIX ROUND 7 (verdict LIVE05-07, L1 + L3 + M1): the
+     strip put is additionally guarded on the re-read
+     showing the SAME state the verify read showed (a
+     regressed re-read is never written back); this
+     helper's two fresh-foreign-claim exits (the entry
+     guard, the verify loop) return act_in_flight, not
+     not_candidate — contention is not settlement; and
+     freshness everywhere in the fallback family is judged
+     by the standing claim's own bound
+     (eb3PromiseClaimStaleMs), so a leaked edit claim —
+     including one leaked by THIS helper's claim put
+     committing-but-throwing, which returns claim_failed
+     with no release — blocks later writers for ~5 s, not
+     the act bound's 10 minutes. */
+  const key = 'eb:promise:' + id;
+  let stored = null;
+  try { stored = await env.LEADS.get(key, { type: 'json' }); } catch (e) { return { ok: false, reason: 'claim_failed' }; }
+  if (!stored) return { ok: false, reason: 'not_found' };
+  if (stored.claim !== undefined || stored.claimAction !== undefined || stored.claimedAt !== undefined) {
+    const cAt = Date.parse(stored.claimedAt);
+    /* FIX ROUND 8 (verdict LIVE05-08, L1): the presence
+       test is ANY of the three claim fields — the same
+       test the eb3PromiseAct fallback transition applies
+       — not the claim && claimedAt pair. A claimedAt-only
+       FRESH record previously slipped this guard and was
+       claimed over. Freshness is judged on claimedAt when
+       it parses; a shape whose timestamp does not parse
+       cannot be judged fresh and falls through, exactly
+       as the transition's rule strips-and-proceeds on it.
+       FIX ROUND 7 (verdict LIVE05-07, M1 + L3): freshness
+       is judged against the standing claim's OWN bound
+       (eb3PromiseClaimStaleMs — an edit claim goes stale
+       at 5 s, not the 10-minute act bound), and a fresh
+       foreign claim is CONTENTION, not a settled record:
+       the refusal reason is act_in_flight, the vocabulary
+       the act branches and the transition surface already
+       use. not_candidate is reserved for a record that has
+       actually moved. */
+    if (isFinite(cAt) && (Date.now() - cAt <= eb3PromiseClaimStaleMs(stored))) return { ok: false, reason: 'act_in_flight' };
+  }
+  const claimedState = stored.state;
+  const claim = Date.now().toString(36) + '-' + randHex(8);
+  const claimed = Object.assign({}, stored, { claim: claim, claimedAt: new Date().toISOString(), claimAction: 'edit' });
+  try { await env.LEADS.put(key, JSON.stringify(claimed)); } catch (e) { return { ok: false, reason: 'claim_failed' }; }
+  const releaseClaim = async function () {
+    let cur = null;
+    try { cur = await env.LEADS.get(key, { type: 'json' }); } catch (e) { return; }
+    if (!cur || cur.claim !== claim || JSON.stringify(cur) !== JSON.stringify(claimed)) return;
+    try { await env.LEADS.put(key, JSON.stringify(stored)); } catch (e) {}
+  };
+  let verify = null;
+  for (let vRound = 0; vRound < 2; vRound++) {
+    await wsafRmwPause(400);
+    verify = null;
+    try { verify = await env.LEADS.get(key, { type: 'json' }); } catch (e) {
+      /* FIX ROUND 11 (verdict LIVE05-11, M1 residual):
+         no release on this exit. A store error says
+         nothing about whether a takeover has landed,
+         and the release guard is evaluated on a
+         re-read that can regress exactly as on the
+         L3 exit — a lagging replica serving our
+         claimed record satisfies it, and the release
+         would restore the pre-claim snapshot over
+         the takeover's write. Our claim ages out
+         within the ~5 s edit bound; nothing needs
+         releasing. */
+      return { ok: false, reason: 'claim_failed' };
+    }
+    if (verify && verify.state === claimedState && verify.claim === claim) continue;
+    /* FIX ROUND 7 (verdict LIVE05-07, L3): a foreign claim
+       visible at verify is contention, not settlement —
+       act_in_flight, as at the entry guard above. */
+    if (verify && verify.claim && verify.claim !== claim) return { ok: false, reason: 'act_in_flight' };
+    if (verify && verify.state !== claimedState) {
+      /* FIX ROUND 6 (verdict LIVE05-06, M1): the record
+         moved under our claim — a settle or a transition
+         landed while we verified. If the mover carried our
+         claim fields into the moved record, they would
+         otherwise stand on a settled record and refuse
+         every later edit for the claim's freshness window.
+         Strip OUR claim, conditionally: re-read, and only
+         if the record still carries our token, put it back
+         with the claim fields removed and every other
+         field — the winner's state included — preserved.
+         Any other read (a foreign token now, no claim at
+         all, a store error) leaves the record untouched. */
+      if (verify.claim === claim) {
+        try {
+          const curStrip = await env.LEADS.get(key, { type: 'json' });
+          /* FIX ROUND 7 (verdict LIVE05-07, L1): the strip
+             put additionally requires the re-read to show
+             the SAME state the verify read showed. A
+             regressed re-read (a lagging replica serving
+             the pre-move shape) must not be written back
+             over the winner's settle. KV has no
+             compare-and-swap, so a write landing between
+             this re-read and the put is still overwritten
+             — a residual window of one read-to-put latency,
+             stated in the round-7 record; the guard removes
+             the stale-read write-back, the unbounded case. */
+          if (curStrip && curStrip.claim === claim && curStrip.state === verify.state) {
+            const stripped = Object.assign({}, curStrip);
+            delete stripped.claim; delete stripped.claimedAt; delete stripped.claimAction;
+            await env.LEADS.put(key, JSON.stringify(stripped));
+          }
+        } catch (e) {}
+      }
+      return { ok: false, reason: 'not_candidate' };
+    }
+    /* FIX ROUND 9 (verdict LIVE05-09, L3): our token is
+       gone and no foreign token stands in its place. Two
+       shapes reach this fall-through: (a) our claim put
+       is not yet visible to this read — propagation lag,
+       the record still standing exactly as the entry
+       read left it; (b) a takeover STRIPPED our claim
+       after it went stale and wrote its own settle
+       without changing the state (a fallback setDue on
+       an open record) — the claim was TAKEN, and
+       claim_not_visible misreports that loss as (a).
+       Distinguish on the record itself: if it differs
+       from the entry snapshot in any non-claim field, a
+       writer landed after our claim — answer
+       act_in_flight, contention lost. FIX ROUND 10
+       (verdict LIVE05-10, M1): NO release is attempted
+       on this exit. Round 9 returned through
+       releaseClaim() here, calling it a no-op safeguard
+       (its guard restores the entry snapshot only when
+       a re-read shows the record still carrying our
+       token exactly) — but a REGRESSED re-read, a
+       lagging replica serving our own claimed record,
+       satisfies that guard, and the release would then
+       put the pre-claim snapshot over the takeover's
+       landed write: the same harm the round-8
+       terminal-put re-check exists to prevent. On
+       this exit our token is provably displaced — the
+       verify read shows the record moved and claim-
+       free — so there is nothing of ours standing to
+       release, and any replica still serving our
+       claim ages it out within the ~5 s edit bound
+       (EB3_PROMISE_EDIT_CLAIM_STALE_MS). The release
+       below the discriminator is NOT touched: on the
+       propagation shape (the record byte-identical to
+       the entry snapshot) our claim may genuinely
+       still stand, and there the conditional release
+       is the designed round-2 shape. A takeover whose
+       write is byte-identical to the entry snapshot
+       (a setDue to the standing dueAt, with no other
+       field moved) remains indistinguishable from lag
+       and keeps claim_not_visible — stated in the
+       round-9 record; no write of ours happens on
+       either exit. */
+    if (verify && !verify.claim) {
+      const vStrip = Object.assign({}, verify); delete vStrip.claim; delete vStrip.claimedAt; delete vStrip.claimAction;
+      const sStrip = Object.assign({}, stored); delete sStrip.claim; delete sStrip.claimedAt; delete sStrip.claimAction;
+      if (JSON.stringify(vStrip) !== JSON.stringify(sStrip)) { return { ok: false, reason: 'act_in_flight' }; }
+    }
+    /* FIX ROUND 12 (verdict LIVE05-12, F3): a NULL
+       verify read — the record not visible to this
+       read at all — must NOT fall through to the
+       release. The discriminator above cannot run
+       (there is no record to compare), and the
+       release's own re-read can regress to our
+       claimed record and satisfy its guard, putting
+       the pre-claim snapshot back: if the record was
+       DELETED between our claim and this read (a
+       delete path over eb:promise: records exists —
+       the EB-7 privacy erasure; the census is in
+       the round-12 record), that put RESURRECTS it.
+       The refusal shape is unchanged
+       (claim_not_visible), with NO release; our
+       claim ages out within the ~5 s edit bound. */
+    if (!verify) return { ok: false, reason: 'claim_not_visible' };
+    await releaseClaim();
+    return { ok: false, reason: 'claim_not_visible' };
+  }
+  const edited = Object.assign({}, verify, { dueAt: dueAt === undefined ? null : dueAt });
+  delete edited.claim; delete edited.claimedAt; delete edited.claimAction;
+  /* FIX ROUND 8 (verdict LIVE05-08, M1): before the
+     terminal put, re-check OUR OWN claim's age against
+     its takeover bound. The verify loop above checks the
+     token and the state — it does NOT re-check freshness
+     (the round-7 record's section 1 wording is corrected
+     in the round-8 record): an owner stalled past its
+     bound (an isolate pause, a stalled verify read) has
+     already lost its claim — a fallback transition may
+     have stripped it and written its own settle — and
+     this put, built from the verify snapshot, would
+     silently revert that settle. Abort WITHOUT writing
+     if our claim has expired; release when we can (the
+     release is conditional on the record still standing
+     exactly as claimed, so a landed takeover is never
+     disturbed by it). The residual window is
+     check-to-commit latency — this put's own landing
+     latency after the check; the open tail-latency risk
+     is recorded beside EB3_PROMISE_EDIT_CLAIM_STALE_MS.
+     FIX ROUND 11 (verdict LIVE05-11, M1 residual):
+     neither terminal exit releases any more. The
+     round-8 text above says "release when we can (the
+     release is conditional on the record still
+     standing exactly as claimed, so a landed takeover
+     is never disturbed by it)" — that relied on the
+     release guard, which a REGRESSED re-read defeats
+     (the round-10 M1 mechanism): on the expired exit
+     a takeover may already have stripped the claim
+     and settled, and on the put-failure exit the
+     put's own outcome is unknown (it may have
+     committed); in both cases a regressed re-read
+     serving our claimed record satisfies the guard
+     and the release restores the pre-claim snapshot
+     over whatever landed. Our claim is stale by
+     definition on the expired exit and ages out
+     within the edit bound on the put-failure exit —
+     an availability cost of seconds, never a data
+     loss. The round-8 sentence stands as the history
+     of the shape it described; this note supersedes
+     its release clause. */
+  const ownCAt = Date.parse(claimed.claimedAt);
+  if (isFinite(ownCAt) && (Date.now() - ownCAt > eb3PromiseClaimStaleMs(claimed))) { return { ok: false, reason: 'act_in_flight' }; }
+  try { await env.LEADS.put(key, JSON.stringify(edited)); } catch (e) { return { ok: false, reason: 'claim_failed' }; }
+  return { ok: true, rec: edited };
+}
+async function eb3PromiseClaimKv(env, id, action) {
+  const key = 'eb:promise:' + id;
+  let stored = null;
+  try { stored = await env.LEADS.get(key, { type: 'json' }); } catch (e) { return { ok: false, reason: 'claim_failed' }; }
+  if (!stored) return { ok: false, reason: 'not_found' };
+  if (stored.state !== 'candidate') return { ok: false, reason: 'not_candidate' };
+  if (stored.claim !== undefined || stored.claimAction !== undefined || stored.claimedAt !== undefined) {
+    const cAt = Date.parse(stored.claimedAt);
+    /* FIX ROUND 8 (verdict LIVE05-08, L1): the presence
+       test is ANY of the three claim fields, uniform with
+       eb3PromiseEditKv's entry guard and the
+       eb3PromiseAct fallback transition's rule (see the
+       EditKv site for the full note).
+       FIX ROUND 7 (verdict LIVE05-07, M1): freshness is
+       judged against the standing claim's OWN bound
+       (eb3PromiseClaimStaleMs) — a standing EDIT claim is
+       stale at 5 s here too; this helper's own claims are
+       acts and keep the 10-minute bound.
+       FIX ROUND 9 (verdict LIVE05-09, L2): the refusal
+       reason here is act_in_flight, not not_candidate.
+       Round 8 kept not_candidate on a scoping (the
+       round-7 verdict had named only EditKv's exits, and
+       the call sites collapse the reason into the refused
+       vocabulary anyway); the LIVE05-09 verdict withdrew
+       that scoping — a FRESH foreign claim at this guard
+       is contention, not settlement, and not_candidate
+       asserts the record stands settled, which the owner
+       reads as final. The verify loop's exits below keep
+       not_candidate: there a claim of OURS landed and was
+       displaced (a race run and lost), the shape round 2
+       built the reason for. The call sites pass
+       act_in_flight through distinctly already (the rsn6
+       mapping), so the owner now reads the retryable
+       refusal this guard always meant. */
+    if (isFinite(cAt) && (Date.now() - cAt <= eb3PromiseClaimStaleMs(stored))) return { ok: false, reason: 'act_in_flight' };
+  }
+  const claim = Date.now().toString(36) + '-' + randHex(8);
+  const claimed = Object.assign({}, stored, { claim: claim, claimedAt: new Date().toISOString(), claimAction: action });
+  try { await env.LEADS.put(key, JSON.stringify(claimed)); } catch (e) { return { ok: false, reason: 'claim_failed' }; }
+  /* Verdict LIVE05-01 H1: verify TWICE, a full pause apart (see the
+     design comment above). BOTH re-reads must show our token on a
+     still-candidate record — neither proceeds unclaimed or
+     unverified. FIX ROUND 2 (verdict LIVE05-02, H1 + M1) splits
+     the failure exits and adds a best-effort release:
+     - a verify read that POSITIVELY shows a different claim
+       token, or a record no longer in state 'candidate', is a
+       genuinely lost race -> not_candidate; the record is left
+       untouched (the winner's claim / settled state stands);
+     - a verify read showing a still-candidate record WITHOUT
+       our claim (or no record at all) means our own claim put is
+       not visible to that read yet — a propagation failure, not
+       a lost race -> claim_not_visible;
+     - a store error fails closed -> claim_failed.
+     On the claim_not_visible / claim_failed exits our claim may
+     still be standing (it lands inside the propagation window)
+     and would otherwise block every later act for the full
+     10-minute stale window (verdict M1). releaseClaim below
+     re-reads once and, ONLY if that read still shows OUR token
+     on a still-candidate record, writes the record back with the
+     claim fields removed — the pre-claim shape, preserving any
+     other field a concurrent edit landed meanwhile. Any other
+     read (a twin's token, a settled state, a vanished record, a
+     store error) leaves the record untouched and the stale
+     window remains the backstop. KV has no compare-and-swap, so
+     the release itself races: a twin claim landing between the
+     release's read and its put can be overwritten by it. That
+     twin then fails its own verify (its token is gone) and
+     takes this same release path, so the record ends claimable
+     rather than double-acted; the window is the same
+     propagation window the claim protocol already accepts.
+     FIX ROUND 11 (verdict LIVE05-11, M): the release's
+     guard checks state + claim ONLY — no field
+     comparison — so a takeover that changes a field
+     while leaving the state candidate (an edit that
+     took over a stale act claim and moved dueAt) is
+     reverted by the same regressed-re-read path as
+     EditKv's exits, whenever the release re-read
+     serves our claimed record. Two changes: the
+     claim_not_visible fall-through now runs the
+     EditKv discriminator FIRST — the verify read is
+     compared with the entry snapshot, claim fields
+     stripped from both; a record that differs in any
+     non-claim field is a landed takeover, answered
+     act_in_flight with NO release — and the
+     verify-read-error exit no longer releases at all
+     (no verify read exists to discriminate on; the
+     claim ages out within the 10-minute act bound).
+     The release survives ONLY for the byte-identical
+     propagation shape, where the verify read shows
+     the record exactly as the entry read left it —
+     the shape it was designed for in round 2.
+     Residual, stated plainly: if the verify read
+     ITSELF regresses to the entry snapshot while a
+     takeover stands in the store AND the release
+     re-read serves our claimed record, the release
+     still restores the snapshot — two reads
+     regressing in opposite directions is
+     indistinguishable from pure propagation lag,
+     the same indistinguishability EditKv's record
+     accepts for a byte-identical takeover. */
+  const releaseClaim = async function () {
+    let cur = null;
+    try { cur = await env.LEADS.get(key, { type: 'json' }); } catch (e) { return; }
+    if (!cur || cur.state !== 'candidate' || cur.claim !== claim) return;
+    const rel = Object.assign({}, cur);
+    delete rel.claim; delete rel.claimedAt; delete rel.claimAction;
+    try { await env.LEADS.put(key, JSON.stringify(rel)); } catch (e) {}
+  };
+  let verify = null;
+  for (let vRound = 0; vRound < 2; vRound++) {
+    await wsafRmwPause(400);
+    verify = null;
+    try { verify = await env.LEADS.get(key, { type: 'json' }); } catch (e) {
+      /* FIX ROUND 11 (verdict LIVE05-11, M): no release
+         on this exit — with no verify read there is
+         nothing to run the discriminator on, and the
+         release's own re-read can regress (see the
+         design comment above). The claim ages out
+         within the 10-minute act bound.
+         FIX ROUND 12 (verdict LIVE05-12, I1): that
+         cost, stated without understatement — the
+         claim is NOT released on this exit, so it
+         stands for up to the full 10 minutes, and
+         every later act or edit on this record
+         answers act_in_flight ('retry shortly')
+         until it ages out. KV posture only (the DO
+         posture writes no KV claim). It is the
+         accepted price of closing the
+         regressed-release hole on this exit: an
+         availability trade-off, never a data
+         risk. */
+      return { ok: false, reason: 'claim_failed' };
+    }
+    if (verify && verify.state === 'candidate' && verify.claim === claim) continue;
+    if (verify && verify.claim && verify.claim !== claim) return { ok: false, reason: 'not_candidate' };
+    if (verify && verify.state !== 'candidate') return { ok: false, reason: 'not_candidate' };
+    /* FIX ROUND 11 (verdict LIVE05-11, M): the
+       discriminator, mirroring eb3PromiseEditKv's L3
+       test — the verify read against the entry
+       snapshot, claim fields stripped from both. A
+       difference in any non-claim field means a
+       writer landed after our claim (a takeover that
+       changed dueAt while leaving the state
+       candidate, the verdict's scenario): contention
+       lost — act_in_flight, and NO release (the
+       release guard checks state + claim only, and a
+       regressed re-read would satisfy it and revert
+       the takeover). Only the byte-identical shape —
+       our claim simply not yet visible — falls
+       through to the release below. */
+    if (verify) {
+      const vStrip = Object.assign({}, verify); delete vStrip.claim; delete vStrip.claimedAt; delete vStrip.claimAction;
+      const sStrip = Object.assign({}, stored); delete sStrip.claim; delete sStrip.claimedAt; delete sStrip.claimAction;
+      if (JSON.stringify(vStrip) !== JSON.stringify(sStrip)) return { ok: false, reason: 'act_in_flight' };
+    }
+    /* FIX ROUND 12 (verdict LIVE05-12, F3): a NULL
+       verify read must NOT fall through to the
+       release — the same hole as eb3PromiseEditKv's
+       fall-through. With no verify record the
+       discriminator cannot run, and the release's
+       re-read can regress to our claimed record and
+       satisfy its state + claim guard, putting the
+       claimed record back claim-free: if the record
+       was DELETED between our claim and this read
+       (the EB-7 privacy erasure deletes eb:promise:
+       records; the census is in the round-12
+       record), that put RESURRECTS it as the
+       pre-claim snapshot. The refusal shape is
+       unchanged (claim_not_visible), with NO
+       release; the claim ages out within the
+       10-minute act bound. */
+    if (!verify) return { ok: false, reason: 'claim_not_visible' };
+    await releaseClaim();
+    return { ok: false, reason: 'claim_not_visible' };
+  }
+  return { ok: true, claim: claim, rec: verify };
+}
 /* Pack R9-SW01 (SW-R9-01): in-isolate synchronous claim set for
    campaign-asset approve — see the campaign branch in eb3ActOne. */
 const eb3CampaignApproveClaims = new Set();
@@ -5108,14 +6848,47 @@ async function eb3ActOne(env, ref, action, body, ip) {
     return done(400, false, 'refused', 'surface_not_actionable', { portalHint: 'Open the task in Today / Calls to use this recovery draft — it has no programmatic send path.' });
   }
   if (surface === 'promise') {
-    const rec = await env.LEADS.get('eb:promise:' + id, { type: 'json' });
+    let rec = await env.LEADS.get('eb:promise:' + id, { type: 'json' });
     if (!rec) return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
     if (action === 'approve') {
       if (rec.state !== 'candidate') return done(409, false, 'refused', 'not_candidate');
-      rec.state = 'open';
-      rec.confirmedAt = new Date().toISOString();
-      if (body.dueAt !== undefined) { const dp = body.dueAt ? Date.parse(body.dueAt) : NaN; rec.dueAt = isFinite(dp) ? new Date(dp).toISOString() : null; }
-      await env.LEADS.put('eb:promise:' + id, JSON.stringify(rec));
+      /* Pack LIVE-05: claim-before-act — the state guard above is
+         only a stale-read guard under KV propagation; only the
+         verified claim holder (eb3PromiseClaim) may act. The loser
+         of a parallel race gets the SAME 409 shape the guard
+         returns; a claim/store failure fails closed. */
+      const claimRes = await eb3PromiseClaimAct(env, id, action, body);
+      if (!claimRes.ok) {
+        if (claimRes.reason === 'not_found') return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
+        if (claimRes.reason === 'claim_failed') return { status: 500, body: { ok: false, error: 'claim_failed', ref: ref } };
+        /* FIX ROUND 12 (verdict LIVE05-12, I2): a
+           malformed act dueAt, refused by
+           eb3PromiseClaimAct before any claim or op —
+           the surface's standing 400 validation shape. */
+        if (claimRes.reason === 'validation') return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is not a valid date' } };
+        /* FIX ROUND 2 (verdict LIVE05-02, H1): a propagation
+           failure is not a lost race — the decision ledger and
+           the owner alert carry the distinct reason (the portal
+           renders reason verbatim; nothing string-matches
+           'not_candidate'). FIX ROUND 3: claim_not_visible can
+           still arrive here from the KV fallback path (binding
+           unprovisioned); the DO path never emits it — the
+           condition it names cannot occur when no claim is
+           written to KV. */
+        /* FIX ROUND 6 (verdict LIVE05-06, I3): an
+           act_in_flight refusal also carries a
+           human-readable detail — the reason token stays
+           for machines; the portal-facing text is human
+           (the transition surface's convention). */
+        const rsn6 = claimRes.reason === 'claim_not_visible' ? 'claim_not_visible' : claimRes.reason === 'act_in_flight' ? 'act_in_flight' : 'not_candidate';
+        return done(409, false, 'refused', rsn6, rsn6 === 'act_in_flight' ? { detail: 'an act on this promise is still settling — retry shortly' } : {});
+      }
+      /* FIX ROUND 3: the claim-act (EbPromiseActDO, or the KV
+         fallback dispatcher) has already settled the record —
+         state, confirmedAt, dueAt applied, claim fields
+         stripped, terminal put landed. rec is that settled
+         record; the response shape is unchanged. */
+      rec = claimRes.rec;
       return done(200, true, 'approved', '', { state: 'open', dueAt: rec.dueAt || null });
     }
     if (action === 'reject') {
@@ -5129,9 +6902,35 @@ async function eb3ActOne(env, ref, action, body, ip) {
          eb3PromiseAct (done / reopen / setDue), which has no
          dismiss. Same standing 409 shape as approve. */
       if (rec.state !== 'candidate') return done(409, false, 'refused', 'not_candidate');
-      rec.state = 'dismissed';
-      rec.dismissedAt = new Date().toISOString();
-      await env.LEADS.put('eb:promise:' + id, JSON.stringify(rec));
+      /* Pack LIVE-05: claim-before-act — the state guard above is
+         only a stale-read guard under KV propagation; only the
+         verified claim holder (eb3PromiseClaim) may act. The loser
+         of a parallel race gets the SAME 409 shape the guard
+         returns; a claim/store failure fails closed. */
+      const claimRes = await eb3PromiseClaimAct(env, id, action, body);
+      if (!claimRes.ok) {
+        if (claimRes.reason === 'not_found') return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
+        if (claimRes.reason === 'claim_failed') return { status: 500, body: { ok: false, error: 'claim_failed', ref: ref } };
+        /* FIX ROUND 12 (verdict LIVE05-12, I2): a
+           malformed act dueAt, refused by
+           eb3PromiseClaimAct before any claim or op —
+           the surface's standing 400 validation shape. */
+        if (claimRes.reason === 'validation') return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is not a valid date' } };
+        /* FIX ROUND 2 (verdict LIVE05-02, H1): see the approve
+           branch — claim_not_visible passes through distinctly.
+           FIX ROUND 3: same note as the approve branch. */
+        /* FIX ROUND 6 (verdict LIVE05-06, I3): an
+           act_in_flight refusal also carries a
+           human-readable detail — the reason token stays
+           for machines; the portal-facing text is human
+           (the transition surface's convention). */
+        const rsn6 = claimRes.reason === 'claim_not_visible' ? 'claim_not_visible' : claimRes.reason === 'act_in_flight' ? 'act_in_flight' : 'not_candidate';
+        return done(409, false, 'refused', rsn6, rsn6 === 'act_in_flight' ? { detail: 'an act on this promise is still settling — retry shortly' } : {});
+      }
+      /* FIX ROUND 3: see the approve branch — the record is
+         already settled (state 'dismissed' + dismissedAt,
+         claim fields stripped, terminal put landed). */
+      rec = claimRes.rec;
       return done(200, true, 'rejected', '', { state: 'dismissed' });
     }
     if (action === 'edit') {
@@ -5145,9 +6944,80 @@ async function eb3ActOne(env, ref, action, body, ip) {
          eb3PromiseAct (setDue), not here. */
       if (rec.state !== 'candidate') return done(409, false, 'refused', 'not_candidate');
       if (body.dueAt === undefined) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is required for promise edit' } };
+      /* FIX ROUND 11 (verdict LIVE05-11, M): a MALFORMED
+         dueAt refuses 400 validation — through round 10
+         it fell through to dueIso null below, silently
+         CLEARING the standing deadline and answering
+         200 'edited'. An explicit null (or an empty
+         string, the standing falsy shape) still clears
+         deliberately; only a non-empty value that does
+         not parse refuses. BEHAVIOUR CHANGE, stated in
+         the round-11 record: an owner typo must not
+         erase a deadline with a success response. */
       const dp = body.dueAt ? Date.parse(body.dueAt) : NaN;
-      rec.dueAt = isFinite(dp) ? new Date(dp).toISOString() : null;
-      await env.LEADS.put('eb:promise:' + id, JSON.stringify(rec));
+      /* FIX ROUND 12 (verdict LIVE05-12, F2): the
+         deliberate-clear test is EXACTLY null or ''
+         and the validation uses the SAME gated parse
+         (dp) that computes dueIso below. Round 11
+         validated with an UNGATED Date.parse while
+         computing behind the truthiness gate, and its
+         trim test treated every value whose String()
+         trims to '' as an empty clear:
+         whitespace-only strings, [], [null] and [""]
+         all cleared under a 200, and numeric 0
+         cleared HERE (ungated Date.parse(0) is
+         finite, so no refusal fired; the gated dp is
+         NaN, so dueIso fell to null) while the other
+         three sites refused it. Now: only null and
+         '' clear; everything else that does not
+         parse refuses, here and at every site. */
+      if (body.dueAt !== null && body.dueAt !== '' && !isFinite(dp)) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is not a valid date' } };
+      const dueIso = isFinite(dp) ? new Date(dp).toISOString() : null;
+      /* FIX ROUND 4 (verdict LIVE05-04, M2): the edit routes
+         through EbPromiseActDO (eb3PromiseEditAct) so its
+         read-modify-write serialises with acts on this record
+         and bases itself on the DO's settled copy when one
+         exists. FIX ROUND 5 (verdict LIVE05-05, M-1): the
+         binding-absent fallback NO LONGER puts this branch's
+         entry-read snapshot back whole — that put is the
+         write-back the round-4 verdict's P2 probe showed
+         resurrecting a candidate over a settled record, and
+         the round-5 verdict showed the race needs no DO state
+         at all (an edit reads a candidate, a KV-protocol
+         settle commits, the snapshot put overwrites it), so
+         the round-4 comment's "safe only where no DO state
+         exists to contradict it" was wrong. The fallback now
+         runs eb3PromiseEditKv, the claim-token protocol. */
+      const editRes = await eb3PromiseEditAct(env, id, dueIso);
+      if (editRes.fallback) {
+        const kvRes = await eb3PromiseEditKv(env, id, dueIso);
+        if (!kvRes.ok) {
+          if (kvRes.reason === 'not_found') return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
+          /* FIX ROUND 6 (verdict LIVE05-06, L1): fallback
+             edit contention is a retryable refusal, not a
+             server fault — not_candidate and
+             claim_not_visible map to the same 409 refused
+             vocabulary the approve / reject branches use;
+             500 stays for claim_failed only. */
+          if (kvRes.reason === 'not_candidate') return done(409, false, 'refused', 'not_candidate');
+          if (kvRes.reason === 'claim_not_visible') return done(409, false, 'refused', 'claim_not_visible');
+          /* FIX ROUND 7 (verdict LIVE05-07, L3): a fresh
+             foreign claim is contention — EditKv now names
+             it act_in_flight, and the branch maps it with
+             the human detail, exactly as the DO posture's
+             edit refusal below already does. */
+          if (kvRes.reason === 'act_in_flight') return done(409, false, 'refused', 'act_in_flight', { detail: 'an act on this promise is still settling — retry shortly' });
+          return { status: 500, body: { ok: false, error: 'claim_failed', ref: ref } };
+        }
+        rec = kvRes.rec;
+        return done(200, true, 'edited', '', { dueAt: rec.dueAt });
+      }
+      if (!editRes.ok) {
+        if (editRes.reason === 'not_found') return { status: 404, body: { ok: false, error: 'not_found', ref: ref } };
+        if (editRes.reason === 'act_in_flight') return done(409, false, 'refused', 'act_in_flight', { detail: 'an act on this promise is still settling — retry shortly' });
+        return { status: 500, body: { ok: false, error: 'claim_failed', ref: ref } };
+      }
+      rec = editRes.rec;
       return done(200, true, 'edited', '', { dueAt: rec.dueAt });
     }
   }
@@ -5600,6 +7470,13 @@ async function eb3PromiseList(env, opts) {
   for (const r of all) {
     const isOver = r.state === 'open' && r.dueAt && Date.parse(r.dueAt) < nowMs;
     const entry = Object.assign({}, r, { overdue: !!isOver });
+    /* Pack LIVE-05 fix round (verdict LIVE05-01, I1): the claim
+       fields are act-protocol internals — never serialize them into
+       the promise-ledger response. Without this strip a standing
+       claim (the claim window, or up to the 10-minute stale window
+       after a crashed act) would surface claim / claimedAt /
+       claimAction in this list. */
+    delete entry.claim; delete entry.claimedAt; delete entry.claimAction;
     if (r.state === 'candidate') candidates.push(entry);
     else if (r.state === 'open') { open.push(entry); if (isOver) overdue.push(entry); }
     else if (r.state === 'done') done.push(entry);
@@ -5615,18 +7492,187 @@ async function eb3PromiseAct(env, body) {
   const id = String(body.id || '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 60);
   const action = String(body.action || '');
   if (!id || ['done', 'reopen', 'setDue'].indexOf(action) === -1) return { status: 400, body: { ok: false, error: 'validation', detail: 'id and action (done|reopen|setDue) are required' } };
-  const rec = await env.LEADS.get('eb:promise:' + id, { type: 'json' });
-  if (!rec) return { status: 404, body: { ok: false, error: 'not_found' } };
-  if (rec.state !== 'open' && rec.state !== 'done') return { status: 409, body: { ok: false, error: 'not_confirmed', detail: 'only a confirmed (open/done) promise can be acted on — confirm candidates in the Inbox' } };
-  if (action === 'done') { rec.state = 'done'; rec.doneAt = new Date().toISOString(); }
-  if (action === 'reopen') { rec.state = 'open'; rec.doneAt = null; }
-  if (action === 'setDue') {
-    if (body.dueAt === undefined) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is required for setDue' } };
-    const dp = body.dueAt ? Date.parse(body.dueAt) : NaN;
-    rec.dueAt = isFinite(dp) ? new Date(dp).toISOString() : null;
+  /* FIX ROUND 5 (verdict LIVE05-05, L-3): the read-modify-write
+     routes through EbPromiseActDO (op 'transition', via
+     eb3PromiseTransitionAct) so the done / reopen / setDue
+     transitions serialise with acts and edits on the same
+     record — through round 4 this handler was the one
+     eb:promise: writer still outside the lock, and the
+     verdict's M-2 scenario is one face of that interleave.
+     The pre-round-5 steps survive verbatim as the
+     binding-absent fallback (the dispatcher's { fallback:true }
+     — the PACK-D missing-binding posture). The decision
+     record and the ebEmit events stay at THIS call site in
+     both postures, exactly as before.
+     FIX ROUND 6 (verdict LIVE05-06, M1 + L2): the fallback
+     below now honours the claim protocol — after its state
+     check it refuses on a FRESH foreign claim
+     (act_in_flight, the act helpers' rule) and strips a
+     stale one before mutating, so its put never carries
+     another writer's live claim onto a settled record; and
+     a genuinely unknown outcome — a 500 from the DO
+     posture, or the fallback's own put throwing after it
+     may have committed — writes the decision record with
+     outcome 'unknown' before the error returns, so a
+     landed-but-unreported transition never leaves the
+     ledger silent. The promise.done / promise.reopened
+     events are NOT emitted on the unknown path: they would
+     assert a fact not in evidence.
+     FIX ROUND 7 (verdict LIVE05-07, M1 + L2 + L4): the
+     fallback claim rule below engages on ANY of the three
+     claim fields (a partial shape no longer slips its
+     fields into the settled record) and judges freshness
+     by the claim's own bound — a leaked EDIT claim blocks
+     this surface for ~5 s, not 10 minutes; and the
+     'unknown' decision writes are wrapped in try/catch at
+     both call sites in this handler and fire on ANY 5xx
+     from the dispatcher, not only an exact 500 — the
+     'never an uncaught throw' property now holds by
+     construction at the call sites.
+     FIX ROUND 8 (verdict LIVE05-08, M1 + L3 + I1): the
+     terminal-put owners re-check their own claim's age
+     before writing (eb3PromiseEditKv;
+     eb3PromiseClaimAct's fallback settle put) — a stalled
+     owner past its bound aborts instead of reverting a
+     takeover (M1). The fallback below is described
+     accurately from this round wherever the pack states
+     it: it REFUSES ON A VISIBLE FRESH CLAIM; IT DOES NOT
+     ITSELF CLAIM (L3 — it writes no claim; a claim that
+     lands after its read is erased by its put, the
+     standing visibility bound). And the 'never an
+     uncaught throw' property is scoped honestly (I1): it
+     is proven for the decision writes and for the
+     fallback's terminal put (the catch above). The
+     fallback's INITIAL read (rec = await env.LEADS.get)
+     stands outside any try BY DESIGN — nothing has
+     landed at that point, so a throw there loses nothing;
+     it propagates to the export-default fetch wrapper,
+     which answers 500 { ok:false, error:'server' } (the
+     wrapper is embedded in the round-8 chunk as
+     evidence). No claim in this pack extends the
+     no-uncaught-throw property beyond the decision
+     writes and that put.
+     FIX ROUND 9 (verdict LIVE05-09, L2 + L3): the two
+     remaining contention mislabels in the fallback
+     family are corrected — eb3PromiseClaimKv's entry
+     guard returns act_in_flight on a fresh foreign
+     claim (not not_candidate: the record has not
+     settled, a writer is at work), and
+     eb3PromiseEditKv's verify loop returns
+     act_in_flight when its token is gone AND the
+     record provably moved under it (a state-preserving
+     takeover stripped the claim), keeping
+     claim_not_visible for the propagation shape where
+     the record stands exactly as the entry read left
+     it. Both corrections are reason-only: no write,
+     status or state handling changes. */
+  const tr = await eb3PromiseTransitionAct(env, id, action, body);
+  let rec = null;
+  if (tr.fallback) {
+    rec = await env.LEADS.get('eb:promise:' + id, { type: 'json' });
+    if (!rec) return { status: 404, body: { ok: false, error: 'not_found' } };
+    if (rec.state !== 'open' && rec.state !== 'done') return { status: 409, body: { ok: false, error: 'not_confirmed', detail: 'only a confirmed (open/done) promise can be acted on — confirm candidates in the Inbox' } };
+    /* FIX ROUND 6 (verdict LIVE05-06, M1): the fallback
+       transition joins the claim protocol. A record carrying
+       a FRESH foreign claim has a writer at work (an edit
+       mid-verify, in practice): refuse retryably, in this
+       surface's vocabulary, rather than copy the claim
+       fields into the terminal record — the pre-round-6
+       shape, which left them standing on the settled record
+       and blocked every edit for the claim's freshness
+       window. A STALE claim is dead (its owner has failed,
+       or will fail, its own verify): strip it and proceed.
+       A claim that appears only after this read is erased
+       by the put below (the snapshot carries none); its
+       owner will usually fail its verify — but in the
+       measured lag regime (GATE-1: cross-request p50
+       1,404 ms / max 1,561 ms against ~0.8 s of edit
+       verify pauses) that failure is neither prompt nor
+       guaranteed clean, and the standing lost-update
+       residual is registered in the round-7 record's
+       section 8 (FIX ROUND 7, verdict LIVE05-07, L5). The
+       leak closure itself is unaffected: this put is built
+       from a claim-free read.
+       FIX ROUND 7 (verdict LIVE05-07, M1 + L2): the rule's
+       presence test is ANY of the three claim fields, not
+       the claim && claimedAt pair — a record carrying only
+       claimAction (or only a token, or only a timestamp)
+       skipped both branches and its fields were copied
+       into the settled record. Now any field present
+       engages the rule: freshness is judged on claimedAt
+       when it parses, against the claim's OWN bound
+       (eb3PromiseClaimStaleMs — an edit claim is stale at
+       5 s, so a leaked edit claim blocks this surface for
+       seconds, not 10 minutes); a fresh claim refuses;
+       anything else is stripped before the mutation, so
+       no settled record this handler writes carries claim
+       fields, whatever shape it was read in. */
+    if (rec.claim !== undefined || rec.claimAction !== undefined || rec.claimedAt !== undefined) {
+      const cAt = Date.parse(rec.claimedAt);
+      if (isFinite(cAt) && (Date.now() - cAt <= eb3PromiseClaimStaleMs(rec))) return { status: 409, body: { ok: false, error: 'act_in_flight', detail: 'an act on this promise is still settling — retry shortly' } };
+      delete rec.claim; delete rec.claimedAt; delete rec.claimAction;
+    }
+    if (action === 'done') { rec.state = 'done'; rec.doneAt = new Date().toISOString(); }
+    if (action === 'reopen') { rec.state = 'open'; rec.doneAt = null; }
+    if (action === 'setDue') {
+      if (body.dueAt === undefined) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is required for setDue' } };
+      const dp = body.dueAt ? Date.parse(body.dueAt) : NaN;
+      /* FIX ROUND 11 (verdict LIVE05-11, M): a MALFORMED
+         dueAt refuses 400 validation — through round 10
+         it fell through to null here, clearing the
+         standing deadline under a 200. An explicit null
+         still clears deliberately. BEHAVIOUR CHANGE,
+         stated in the round-11 record. */
+      /* FIX ROUND 12 (verdict LIVE05-12, F2): the
+         deliberate-clear test is EXACTLY null or '',
+         judged by the same gated dp as every other
+         site — round 11's trim test let
+         whitespace-only strings, [], [null] and [""]
+         fall through to the clear below under a
+         200. */
+      if (body.dueAt !== null && body.dueAt !== '' && !isFinite(dp)) return { status: 400, body: { ok: false, error: 'validation', detail: 'dueAt is not a valid date' } };
+      rec.dueAt = isFinite(dp) ? new Date(dp).toISOString() : null;
+    }
+    rec.updatedAt = new Date().toISOString();
+    /* FIX ROUND 6 (verdict LIVE05-06, L2): this put is the
+       fallback's ambiguous operation — it can commit and
+       still throw. Report it the way the DO posture reports
+       its failures (500 claim_failed, never an uncaught
+       throw) and leave the 'unknown' decision record: the
+       transition may have landed. */
+    try { await env.LEADS.put('eb:promise:' + id, JSON.stringify(rec)); }
+    catch (e) {
+      /* FIX ROUND 7 (verdict LIVE05-07, L4): the decision
+         write is wrapped at THIS call site too, so the
+         'never an uncaught throw' property holds by
+         construction here, not by reliance on
+         eb3Decision's own internal guard. */
+      try { await eb3Decision(env, 'promise:' + id, 'promise', action, { outcome: 'unknown', via: 'promises-act' }); } catch (e2) {}
+      return { status: 500, body: { ok: false, error: 'claim_failed' } };
+    }
+  } else {
+    if (!tr.ok) {
+      /* FIX ROUND 6 (verdict LIVE05-06, L2): a 5xx from the
+         transition dispatcher (FIX ROUND 7, L4: any 5xx,
+         not only an exact 500) means the op's outcome is
+         genuinely unknown — it may have landed with its
+         response lost. Write the decision record with
+         outcome 'unknown' so the ledger is never silent on
+         a possible state change; the known refusals (400 /
+         404 / 409) prove this call landed nothing and keep
+         the surface's standing success-only decision
+         contract. */
+      /* FIX ROUND 7 (verdict LIVE05-07, L4): ANY 5xx from
+         the dispatcher is ambiguous, not only an exact 500
+         — a 502 / 503 envelope leaves the op's fate just
+         as unknowable — and the decision write is wrapped
+         at this call site as well, so 'never an uncaught
+         throw' holds by construction. */
+      if (tr.status >= 500 && tr.status <= 599) { try { await eb3Decision(env, 'promise:' + id, 'promise', action, { outcome: 'unknown', via: 'promises-act' }); } catch (e) {} }
+      return { status: tr.status, body: tr.body };
+    }
+    rec = tr.rec;
   }
-  rec.updatedAt = new Date().toISOString();
-  await env.LEADS.put('eb:promise:' + id, JSON.stringify(rec));
   await eb3Decision(env, 'promise:' + id, 'promise', action, { outcome: 'ok', via: 'promises-act' });
   if (action === 'done') await ebEmit(env, 'promise.done', { promiseId: id, leadRef: rec.leadRef || null }, { source: 'eb3-promises' });
   if (action === 'reopen') await ebEmit(env, 'promise.reopened', { promiseId: id, leadRef: rec.leadRef || null }, { source: 'eb3-promises' });
@@ -9233,7 +11279,12 @@ const EB7_RETENTION = { 'eb:e (raw ledger events)': 14, 'eb:qa:': 365, 'eb:brief
    never leave the store, even into an owner-only export. */
 /* Credential-shaped fields stripped from EVERY record in an export,
    at any depth. */
-const EB7_EXPORT_STRIP = ['passHash', 'salt', 'password', 'passwordHash', 'token', 'secret', 'apiKey', 'authToken', 'sessionToken', 'refreshToken'];
+const EB7_EXPORT_STRIP = ['passHash', 'salt', 'password', 'passwordHash', 'token', 'secret', 'apiKey', 'authToken', 'sessionToken', 'refreshToken',
+  /* Pack LIVE-05 FIX ROUND 2 (verdict LIVE05-02, L1): the promise
+     claim fields are act-protocol internals (a random token, a
+     timestamp, an action word) — a privacy export of a promise
+     captured inside a claim window must not carry them. */
+  'claim', 'claimedAt', 'claimAction'];
 /* QC F7: exact names alone let compound credential fields through
    (accessToken, clientSecret, pass_hash). Any field whose name is
    credential-SHAPED is stripped too — for a privacy export, over-
@@ -9687,11 +11738,17 @@ async function eb7PrivacyAct(env, body) {
     try { await brainEraseLead(env, g.records[entry.ref]); } catch (e) { results.failed.push({ ref: entry.ref, error: 'brain_erase_failed' }); }
   }
   /* 3) the records themselves, one by one — a failure is recorded,
-     never swallowed into a false 'deleted' */
+     never swallowed into a false 'deleted'. FIX ROUND 13 (verdict
+     LIVE05-13, M1): eb:promise: refs route through ebPromiseErase —
+     with the promise DO provisioned, the delete, the destruction
+     of the DO's stored settled copy and the tombstone land as one
+     serialised step inside the record's own lock; the bare
+     env.LEADS.delete this step used through round 12 left the DO
+     copy alive and writable-back. */
   for (const ref of cls.wouldDelete) {
     if (results.failed.some(function (f) { return f.ref === ref; })) continue;
     try {
-      if (ref.indexOf('lead:') === 0 || ref.indexOf('user:') === 0) await siteKvDelete(env, ref); else await env.LEADS.delete(ref);
+      if (ref.indexOf('eb:promise:') === 0) await ebPromiseErase(env, ref.slice('eb:promise:'.length)); else if (ref.indexOf('lead:') === 0 || ref.indexOf('user:') === 0) await siteKvDelete(env, ref); else await env.LEADS.delete(ref);
       results.deleted.push(ref);
       if (ref.indexOf('lead:') === 0) { try { await idxRemove(env, 'leads', ref.slice(5)); } catch (e) {} }
     } catch (e) { results.failed.push({ ref: ref, error: 'delete_failed' }); }

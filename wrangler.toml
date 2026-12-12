@@ -73,3 +73,19 @@ class_name = "EbLedgerDO"
 [[migrations]]
 tag = "v1-eb-ledger-do"
 new_sqlite_classes = ["EbLedgerDO"]
+
+# Pack LIVE-05 GATE-3 (2026-12-11): the single Durable Object that
+# owns the eb:promise: claim-act (class EbPromiseActDO in worker.js).
+# One instance per promise record (idFromName('eb:promise:' + id))
+# serialises every approve / reject / edit / transition act on that
+# record; the DO's storage is the act-state authority and the LEADS
+# KV record stays the published projection every read path already
+# consumes. The migration tag ships in the SAME deploy as the class
+# (binding + migration + class + routing in one commit).
+[[durable_objects.bindings]]
+name = "EB_PROMISE_ACT_DO"
+class_name = "EbPromiseActDO"
+
+[[migrations]]
+tag = "v1-eb-promise-act-do"
+new_sqlite_classes = ["EbPromiseActDO"]
