@@ -118,7 +118,7 @@ const MSTATUSES = ['new', 'contacted', 'dismissed'];
 // an address that can carry markup or break out of an attribute has no
 // business being stored and rendered in the portal later.
 const EMAIL_RE = /^[^\s@<>"'`?&#%]+@[^\s@<>"'`?&#%]+\.[^\s@<>"'`?&#%]+$/; // Pack PMV1 (PM P10): ? & % # are now excluded too — jane@x.com?subject=… passed the old class and became a mailto: header-injection vector; intake routes also cap email length
-const CFG_KEYS = ['gcal', 'google', 'ingest', 'service', 'calls', 'platform', 'brain', 'apppush', 'push', 'stripe', 'mail', 'video', 'b2', 'r2', 'tutor', 'media', 'ebrain', 'ebrain-backup']; // Pack EB-RW1 (2026-11-15): 'ebrain' + 'ebrain-backup' added — the Executive Brain's OWN provider configs {groqKey?, groqModel?, geminiKey?, geminiModel?, failoverToBackup?} (primary pool) and {groqKey?, groqModel?, geminiKey?, geminiModel?} (dedicated backup pool), written only via the admin-config path by the owner at deploy time; values are never returned or logged (the existence-probe posture of every cfg: key). // Pack SystemListingMedia (2026-11-12): 'media' added — cfg:media holds {elevenLabsNarration?, estCreditsPerVideo?} for the listing tour narration gate (Academy ElevenLabs pool; default OFF; read only via the whitelisted /api/admin/media/status route, never returned whole) // Pack Tutor (2026-11-11): 'tutor' added — cfg:tutor holds {providers:[{kind:'groq'|'gemini'|'workers-ai', model, apiKey?}], perStudentDaily?, globalDaily?, provisionedAt} for the Academy Learning Assistant's OWN free-provider chain — completely separate from the site Brain (its keys/budgets live in the ai-chat worker; nothing is shared); written ONLY via the one-shot session-gated /api/admin/academy/tutor-provision route (409 once set unless replace:true; values never returned or logged), the cfg:mail posture. Pack AcademyB2Video (2026-11-10): 'b2' added — cfg:b2 holds {keyId, appKey, bucket, endpoint, provisionedAt} for the Academy Backblaze B2 store; written ONLY via the one-shot bearer-carried /api/admin/academy/b2-provision route (refuses a part once set, never returned or logged), the cfg:stripe posture. Pack AcademyR2Video (2026-11-10): 'video' added — cfg:video holds {tokenSecret} for the Academy signed-HLS video tokens; written ONLY via the one-shot /api/admin/academy/video-provision route (refuses once set, never returned or logged), the cfg:brain posture. Pack MailSend (2026-11-10): 'mail' added — cfg:mail holds {provider:'resend', apiKey} for EH Realty's OWN Resend key (scoped to the ehrealtybc.com domain only; senders per the 2026-11-11 split: news@ehrealtybc.com default, academy@ehrealtybc.com for Academy mail; the retired hello@ identity must never be used); written ONLY via the one-shot /api/admin/mail/provision route (refuses once set, never returned or logged), the cfg:stripe posture verbatim. Pack AcademyStripe (2026-11-10): 'stripe' added — cfg:stripe holds {webhookSecret} for the Academy Stripe webhook; written ONLY via the one-shot /api/admin/academy/stripe-provision route (refuses once set, never returned or logged), exactly the cfg:brain posture. Pack PMV1: 'push' added — the VAPID pair moved out of cfg:platform into its own cfg:push document (PM P13); listed so the config GET existence probe recognises it (nothing writes cfg:push through the config route — puEnsurePushKeys owns it) // admin-writable cfg: keys — config POST validates against it, config GET probes only these ('platform' added 2026-11-01: holds {postLicense} — the single built-but-gated activation flag; see files/post-licensing-activation.md; 'brain' added 2026-11-01 for the portal brain: {secret?, dailyCap?, providers?} — the secret is only ever written via the admin-config path or the one-shot brain provision route, never logged or returned; 'apppush' added 2026-11-02 for the native-app push send credentials {fcmServerKey?, apns?...} — the send side reads it on plug-in day; nothing sends while it is absent) Pack EB-8-R2-READLEG (2026-11-30): 'r2' added — cfg:r2 holds {keyId, appKey, bucket, endpoint, accountId, region, provisionedAt} for the Academy personal-account R2 store (the S3 read leg); written ONLY via the one-shot /api/admin/academy/r2-provision route (refuses a part once set, never returned or logged), the cfg:b2 posture.
+const CFG_KEYS = ['gcal', 'google', 'ingest', 'service', 'calls', 'platform', 'brain', 'apppush', 'push', 'stripe', 'mail', 'video', 'b2', 'b2b', 'r2', 'tutor', 'media', 'ebrain', 'ebrain-backup']; // Pack EB-RW1 (2026-11-15): 'ebrain' + 'ebrain-backup' added — the Executive Brain's OWN provider configs {groqKey?, groqModel?, geminiKey?, geminiModel?, failoverToBackup?} (primary pool) and {groqKey?, groqModel?, geminiKey?, geminiModel?} (dedicated backup pool), written only via the admin-config path by the owner at deploy time; values are never returned or logged (the existence-probe posture of every cfg: key). // Pack SystemListingMedia (2026-11-12): 'media' added — cfg:media holds {elevenLabsNarration?, estCreditsPerVideo?} for the listing tour narration gate (Academy ElevenLabs pool; default OFF; read only via the whitelisted /api/admin/media/status route, never returned whole) // Pack Tutor (2026-11-11): 'tutor' added — cfg:tutor holds {providers:[{kind:'groq'|'gemini'|'workers-ai', model, apiKey?}], perStudentDaily?, globalDaily?, provisionedAt} for the Academy Learning Assistant's OWN free-provider chain — completely separate from the site Brain (its keys/budgets live in the ai-chat worker; nothing is shared); written ONLY via the one-shot session-gated /api/admin/academy/tutor-provision route (409 once set unless replace:true; values never returned or logged), the cfg:mail posture. Pack AcademyB2Video (2026-11-10): 'b2' added — cfg:b2 holds {keyId, appKey, bucket, endpoint, provisionedAt} for the Academy Backblaze B2 store; written ONLY via the one-shot bearer-carried /api/admin/academy/b2-provision route (refuses a part once set, never returned or logged), the cfg:stripe posture. Pack AcademyR2Video (2026-11-10): 'video' added — cfg:video holds {tokenSecret} for the Academy signed-HLS video tokens; written ONLY via the one-shot /api/admin/academy/video-provision route (refuses once set, never returned or logged), the cfg:brain posture. Pack MailSend (2026-11-10): 'mail' added — cfg:mail holds {provider:'resend', apiKey} for EH Realty's OWN Resend key (scoped to the ehrealtybc.com domain only; senders per the 2026-11-11 split: news@ehrealtybc.com default, academy@ehrealtybc.com for Academy mail; the retired hello@ identity must never be used); written ONLY via the one-shot /api/admin/mail/provision route (refuses once set, never returned or logged), the cfg:stripe posture verbatim. Pack AcademyStripe (2026-11-10): 'stripe' added — cfg:stripe holds {webhookSecret} for the Academy Stripe webhook; written ONLY via the one-shot /api/admin/academy/stripe-provision route (refuses once set, never returned or logged), exactly the cfg:brain posture. Pack PMV1: 'push' added — the VAPID pair moved out of cfg:platform into its own cfg:push document (PM P13); listed so the config GET existence probe recognises it (nothing writes cfg:push through the config route — puEnsurePushKeys owns it) // admin-writable cfg: keys — config POST validates against it, config GET probes only these ('platform' added 2026-11-01: holds {postLicense} — the single built-but-gated activation flag; see files/post-licensing-activation.md; 'brain' added 2026-11-01 for the portal brain: {secret?, dailyCap?, providers?} — the secret is only ever written via the admin-config path or the one-shot brain provision route, never logged or returned; 'apppush' added 2026-11-02 for the native-app push send credentials {fcmServerKey?, apns?...} — the send side reads it on plug-in day; nothing sends while it is absent) Pack EB-8-R2-READLEG (2026-11-30): 'r2' added — cfg:r2 holds {keyId, appKey, bucket, endpoint, accountId, region, provisionedAt} for the Academy personal-account R2 store (the S3 read leg); written ONLY via the one-shot /api/admin/academy/r2-provision route (refuses a part once set, never returned or logged), the cfg:b2 posture.
 const TOKEN_TTL = 86400; // 24h
 const TS_HOSTS = ['real-estate-platform-0aei.onrender.com', 'ehrealtybc.com', 'www.ehrealtybc.com', 'muse.ai'];
 
@@ -1074,12 +1074,16 @@ function genBumpDue() {
 // Academy admin student mutations keep bumping (they change lists).
 const GEN_BUMP_EXEMPT = [
   ['PUT', '/api/admin/academy/b2-object'],
+  ['PUT', '/api/admin/academy/b2b-object'], // Pack EB-9-B2-SECOND-LEG (2026-12-10): leg-2 transfer PUT — same machine traffic, same exemption
   // Pack R2VideoServe (2026-11-12): the R2 migration PUT is the
   // same machine/transfer traffic (9,316 objects) — exempt for
   // the same reason (the 2026-11-10 KV write-pool lesson).
   ['PUT', '/api/admin/academy/r2-object'],
   ['DELETE', '/api/admin/academy/b2-object'],
   ['POST', '/api/admin/academy/b2-provision'],
+  ['POST', '/api/admin/academy/b2b-provision'], // Pack EB-9-B2-SECOND-LEG
+  ['POST', '/api/admin/academy/b2b-clear'], // Pack EB-9-B2-SECOND-LEG
+  ['POST', '/api/admin/academy/b2b-note'], // Pack EB-9-B2-SECOND-LEG (EB-9R3): watcher verify-pass re-note — same machine traffic, same exemption
   ['POST', '/api/admin/academy/stripe-provision'],
   ['POST', '/api/admin/academy/stripe-clear'],
   ['POST', '/api/admin/academy/b2-clear'],
@@ -2525,6 +2529,17 @@ async function scopedAuthed(request, env, path, method) {
     (method === 'PUT' && path === '/api/admin/academy/b2-object') ||
     (method === 'GET' && path === '/api/admin/academy/b2-object') ||
     (method === 'GET' && path === '/api/admin/academy/b2-list') ||
+    // Pack EB-9-B2-SECOND-LEG (2026-12-10): the B2-#2 set joins
+    // the SERVICE allowlist with the B2 posture — booleans-only
+    // status, one-shot provision (handler refuses a part once
+    // set; the 48-hex service bearer can never be stored),
+    // object-through-worker upload and the read-only verify.
+    (method === 'GET' && path === '/api/admin/academy/b2b-status') ||
+    (method === 'POST' && path === '/api/admin/academy/b2b-provision') ||
+    (method === 'PUT' && path === '/api/admin/academy/b2b-object') ||
+    (method === 'GET' && path === '/api/admin/academy/b2b-object') ||
+    (method === 'GET' && path === '/api/admin/academy/b2b-list') ||
+    (method === 'POST' && path === '/api/admin/academy/b2b-note') ||
     // Pack EB-8-R2-READLEG (2026-11-30): the R2-S3 trio joins the
     // SERVICE set with the B2 posture — the booleans-only status,
     // the one-shot provision (the route itself refuses a part
@@ -21737,6 +21752,360 @@ async function academyB2List(env, prefix, maxKeys) {
   return { keys: keys, count: keys.length, bytes: bytes, truncated: /<IsTruncated>true<\/IsTruncated>/.test(xml) };
 }
 
+/* ---- Academy media store: Backblaze B2 account #2 (Pack
+   EB-9-B2-SECOND-LEG, 2026-12-10) ----
+   The SECOND B2 account (personal, erfanbillion@gmail.com) is the
+   overflow store behind B2 account #1: B2 account #1 is CLOSED
+   to new uploads (owner order 2026-12-11) and ALL remaining
+   Academy videos pour into this account's bucket instead (owner
+   orders 2026-12-10 + 2026-12-11; same 9.5 GB guard on #2).
+   Credentials live ONLY in KV cfg:b2b {keyId, appKey, bucket,
+   endpoint, provisionedAt} — the EXACT shape of cfg:b2, read
+   through the same split-key merged view (academyMergedCfg), and
+   written via the one-shot provision route
+   (POST /api/admin/academy/b2b-provision, the b2-provision clone).
+   Values are never echoed, logged or returned; b2b-status is
+   booleans only.
+   CONFIG-DRIVEN BY DESIGN: unlike leg 1 there are NO worker
+   constants for this store's bucket or endpoint — the bucket name
+   and endpoint of account #2 do not exist until the owner creates
+   them, so academyB2bReady requires bucket + endpoint in the
+   cfg record (stamped by the provision route from the request's
+   validated bucket/endpoint fields, never defaulted in code).
+   Wiring this leg at deploy time is therefore a pure config drop:
+   provision keyId + appKey with the new bucket/endpoint, zero code
+   change. While cfg:b2b is absent or incomplete every function
+   below swallows to null / not-ready, so the pack is INERT: the
+   serve order R2-S3 -> ACADEMY_VIDEO binding -> B2 #1 behaves
+   byte-for-byte as before, and B2 #2 is consulted only after a
+   leg-1 miss. The bucket is PRIVATE and the worker is the only
+   reader — the same no-download posture as leg 1 (token-gated
+   HLS serve only; no direct or signed URLs are ever produced).
+   Signing reuses academyB2Sign unchanged; the SigV4 region is
+   derived from the endpoint host exactly as academyB2Request
+   derives leg 1's (host.split('.')[1]); Range travels
+   sent-but-unsigned (the B2RangeSignFix posture).
+   EB-9R2 FOLD (verdict EB-9, 2026-12-11): (M1) the endpoint is
+   restricted to Backblaze S3 hosts — academyB2bReady and the
+   b2b-provision route both require
+   ^s3\.[a-z0-9-]+\.backblazeb2\.com$, so a cfg record can never
+   aim the signed requests (which carry keyId + appKey) at a
+   non-Backblaze host. (M2) a leg-2 PRESENCE RECORD is
+   maintained by the b2b-object PUT route — the only caller of
+   academyB2bPut, so every object the worker has written to
+   leg 2 belongs to a noted set — and the serve fallthrough
+   consults it before any leg-2 call: an unnoted set costs NO
+   B2 request. (L1) academyB2bHeadStatus exposes the raw
+   upstream status for the b2b-object GET route, so a 403/5xx
+   answers a distinct error instead of reading as absence;
+   academyB2bHead keeps its null-on-anything shape for serve.
+   EB-9R4 FOLD (verdict EB-9R3, 2026-12-11): (M1) the gated
+   wrappers' cfg check now caches the POSITIVE result per
+   LEADS binding for 30 s alongside the negative memo — a
+   configured leg-2 hit costs ONE KV get (the presence key)
+   per gated lookup in the warm window instead of four;
+   b2b-provision and b2b-clear bust both memos so a config
+   change made through the same isolate is visible at once
+   (a change made through ANOTHER isolate converges within
+   the 30 s TTL — the stated staleness bound, the mirror of
+   the negative memo's L2 lag). (H2) academyB2bHeadStatus
+   also surfaces B2's per-object SHA-1 (from the HEAD ETag)
+   so the overflow tool can verify CONTENT, not just sizes,
+   before it deletes a set's only local copy.
+   EB-9R3 FOLD (verdict EB-9R2, 2026-12-11): the R2 record was
+   ONE array document (cfg:b2b:sets) kept by read-modify-write;
+   verdict H1 showed a throwing/corrupt read collapsed to []
+   and was written back over every entry, and a swallowed
+   write failure left a set unlisted forever. The record is
+   now ONE KEY PER SET (cfg:b2b:set:<lesson>/<lang>) written
+   by a single put with no read first — no read-modify-write
+   exists to lose, and the concurrency race is impossible by
+   construction (see the presence section below).
+   EB-9R5 AMENDMENT (verdict EB-9R4 H1/M3): the note now
+   READS FIRST and skips its put when a valid same-set
+   record already exists — an existence check only, never
+   a read-modify-write (the written value is never derived
+   from the read); see academyB2bNoteSet. The gated
+   wrappers also check readiness FIRST and pass the merged
+   cfg through the request builder (verdict M1: no index read
+   and no second cfg load on an unconfigured leg-1 miss). */
+async function academyB2bCfg(env) { try { return await academyMergedCfg(env, 'b2b'); } catch (e) { return null; } }
+function academyB2bReady(cfg) { return !!(cfg && typeof cfg.keyId === 'string' && cfg.keyId && typeof cfg.appKey === 'string' && cfg.appKey && typeof cfg.bucket === 'string' && cfg.bucket && typeof cfg.endpoint === 'string' && /^s3\.[a-z0-9-]+\.backblazeb2\.com$/.test(cfg.endpoint)); }
+async function academyB2bRequest(env, method, key, opts, cfgPre) {
+  // academyB2Request's twin for cfg:b2b. Returns the raw fetch
+  // Response; callers own the status interpretation. Throws only
+  // when cfg:b2b is not (fully) provisioned. EB-9R3 (verdict
+  // EB-9R2 M1): a caller that already loaded the merged cfg
+  // passes it as cfgPre — the config is never loaded twice in
+  // one lookup.
+  const o = opts || {};
+  const cfg = cfgPre || (await academyB2bCfg(env));
+  if (!academyB2bReady(cfg)) throw new Error('b2b_not_configured');
+  const bucket = String(cfg.bucket);
+  const host = String(cfg.endpoint);
+  const region = host.split('.')[1] || '';
+  if (!region) throw new Error('b2b_not_configured');
+  const path = '/' + bucket + (key ? '/' + key : '');
+  const body = o.body || null;
+  const payloadHash = o.payloadHash || (body ? await academyB2Sha256HexBytes(body) : await academyB2Sha256HexBytes(new Uint8Array(0)));
+  const dates = academyB2AmzDates(Date.now());
+  const signedHeaders = { 'host': host, 'x-amz-content-sha256': payloadHash, 'x-amz-date': dates.amz };
+  if (body && o.contentType) signedHeaders['content-type'] = o.contentType;
+  // Range is NEVER signed (B2RangeSignFix posture): fetch-init only.
+  const signed = await academyB2Sign(cfg, { method: method, host: host, region: region, path: path, query: o.query || [], signedHeaders: signedHeaders, payloadHash: payloadHash, nowMs: Date.now() });
+  const init = { method: method, headers: signed.headers };
+  if (body) init.body = body;
+  if (o.rangeHeader) init.headers['Range'] = o.rangeHeader;
+  return await fetch(signed.url, init);
+}
+async function academyB2bGet(env, key, range, cfgPre) {
+  // academyB2Get's twin: null on miss, 416, any S3-side error, and
+  // when cfg:b2b is absent — the serve layer falls through on null.
+  let resp;
+  try {
+    resp = await academyB2bRequest(env, 'GET', key, range ? { rangeHeader: 'bytes=' + range.offset + '-' + (range.offset + range.length - 1) } : {}, cfgPre);
+  } catch (e) { return null; }
+  if (!resp || resp.status === 404 || resp.status === 416) return null;
+  if (resp.status !== 200 && resp.status !== 206) return null;
+  const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
+  return {
+    body: resp.body,
+    size: isFinite(len) && len > 0 ? len : 0,
+    text: async function () { return await resp.clone().text(); }
+  };
+}
+async function academyB2bHead(env, key, cfgPre) {
+  let resp;
+  try { resp = await academyB2bRequest(env, 'HEAD', key, {}, cfgPre); } catch (e) { return null; }
+  if (!resp || resp.status !== 200) return null;
+  const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
+  return { size: isFinite(len) ? len : 0 };
+}
+async function academyB2bHeadStatus(env, key, cfgPre) {
+  // L1 (verdict EB-9): the raw-status twin of academyB2bHead for
+  // the b2b-object GET route — {status, size}, status 0 when the
+  // request itself threw — so the route answers a distinct error
+  // for a 403/5xx instead of reporting absence. The serve
+  // fallthrough keeps academyB2bHead (null on anything).
+  // EB-9R4 (verdict EB-9R3 H2): the result also carries sha1 —
+  // B2's per-object SHA-1, read from the HEAD ETag (the objects
+  // this worker writes are single-part PUTs, whose ETag IS the
+  // content SHA-1). The overflow tool compares it against the
+  // local file's SHA-1 for every object before deleting a
+  // set's local copy. Anything that is not a bare 40-hex SHA-1
+  // (multipart ETags, missing header) reads as null — "no hash
+  // available", which the tool treats as unverifiable and
+  // blocks deletion, never as a match.
+  let resp;
+  try { resp = await academyB2bRequest(env, 'HEAD', key, {}, cfgPre); } catch (e) { return { status: 0, size: 0, sha1: null }; }
+  if (!resp) return { status: 0, size: 0, sha1: null };
+  const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
+  let sha1 = null;
+  try { const et = String(resp.headers.get('ETag') || '').replace(/"/g, '').trim().toLowerCase(); if (/^[0-9a-f]{40}$/.test(et)) sha1 = et; } catch (e) {}
+  return { status: resp.status, size: resp.status === 200 && isFinite(len) ? len : 0, sha1: resp.status === 200 ? sha1 : null };
+}
+/* ---- Leg-2 presence record (EB-9R2 verdict M2; EB-9R3
+   verdict EB-9R2 H1 + M1) ----
+   ONE KEY PER SET: cfg:b2b:set:<lesson>/<lang> =
+   {set, notedAt}. A note is a single put with NO read first,
+   so there is no read-modify-write to lose: the R2 array
+   document (cfg:b2b:sets) could be overwritten with a
+   one-element array when its read threw or parsed corrupt
+   (verdict H1 scenario A) — here a note touches exactly one
+   key, its own set's, and no other set's record can be
+   affected by it. KV has no compare-and-swap; per-set keys
+   make the lost-update race structurally impossible rather
+   than serialised: concurrent notes for different sets write
+   different keys, and concurrent notes for the SAME set write
+   the same value shape idempotently (pin N18c).
+   Read side (the gated wrappers below):
+     'present' -> noted: consult leg 2 (one signed call);
+     'absent'  -> no note key: leg 2 cannot hold the object —
+                  the miss answers with NO B2 request at all;
+     'error'   -> the note read threw, or the stored value is
+                  corrupt (present but unparseable, or naming
+                  a different set): never trusted and never
+                  rewritten from the serve path — the lookup
+                  falls open to the plain leg-2 call and logs,
+                  exactly the pre-index behaviour, so a
+                  presence incident can only cost calls, never
+                  hide an object (pins N18d, Q13).
+   A stale note (object deleted out-of-band) costs at most
+   one wasted leg-2 call and still answers correctly (Q14).
+   Notes are written by academyB2bNoteSet: from the b2b-object
+   PUT route after a verified store, and from the b2b-note
+   route, which the overflow watcher's verify path calls for
+   every census-confirmed leg-2 set — verdict H1 scenario B:
+   a note lost to a KV write failure at PUT time is re-noted
+   on the next verify pass (the watcher HEAD-skips stored
+   objects, so the PUT route alone could never re-note them;
+   pin N18b). NoteSet RETURNS its failure (and logs) instead
+   of swallowing it. EB-9R5 (verdict EB-9R4 H1/M3): the note
+   is now read-first idempotent — a valid existing record
+   makes it a no-op, so the PUT route’s per-object note and
+   the watcher’s re-note sweep cost zero KV writes for an
+   already-noted set (pins N26/N27). The record is rebuildable from a
+   b2b-list enumeration: the distinct <lesson>/<lang>
+   prefixes of the bucket's keys are exactly the noted sets,
+   and one b2b-note call per prefix rebuilds it — no separate
+   rebuild machinery is warranted. b2b-clear deletes every
+   cfg:b2b:set:* key (and the retired R2 array key) with the
+   record it indexes.
+   READINESS FIRST (verdict EB-9R2 M1): the gated wrappers
+   load the merged cfg:b2b ONCE, check academyB2bReady BEFORE
+   any presence read, and pass that cfg into the request
+   builder — no second merged load. A not-ready result is
+   memoised per LEADS binding for 30 s, so the steady-state
+   cost of this leg on an unconfigured deployment is ZERO KV
+   reads per leg-1 miss (pin N19); the cold cost is one
+   merged load (3 raw gets) per binding per memo window
+   (pin N19b).
+   POSITIVE MEMO (EB-9R4, verdict EB-9R3 M1): a READY result
+   is now memoised per LEADS binding for the same 30 s — the
+   merged cfg object only (the same record the request
+   builder would re-read; it is never returned or logged).
+   Configured cost per gated lookup: cold 3 (merged) + 1
+   (presence) raw gets; WARM (inside the TTL) exactly 1 raw
+   get — the presence key — then at most one B2 call, zero
+   for an unnoted set (pin N24). STALENESS BOUND: a cfg
+   change (provision / clear / rotation) is visible to a
+   given isolate's gated lookups within 30 s; b2b-provision
+   and b2b-clear call academyB2bMemoBust so a change made
+   through the SAME isolate applies at once (pin N25) — the
+   residual cross-isolate window is the mirror image of the
+   negative memo's documented 30 s lag (verdict EB-9R3 L2,
+   probe Q19). */
+function academyB2bSetOf(key) {
+  const p = String(key || '').split('/');
+  return (p.length >= 4 && p[0] === 'media') ? (p[1] + '/' + p[2]) : null;
+}
+function academyB2bPresenceKey(set) { return 'cfg:b2b:set:' + set; }
+const _b2bNotReadyMemo = new WeakMap();
+const _b2bReadyMemo = new WeakMap();
+async function academyB2bCfgChecked(env) {
+  // {cfg, ready} behind the two memos above (EB-9R4: the
+  // positive memo joins the negative one — same 30 s TTL,
+  // same per-LEADS-binding keying; where a runtime hands a
+  // fresh binding object per request the memos simply never
+  // hit — correctness never depends on them).
+  try { const p = _b2bReadyMemo.get(env.LEADS); if (p && p.until > Date.now()) return { cfg: p.cfg, ready: true }; } catch (e) {}
+  try { const m = _b2bNotReadyMemo.get(env.LEADS); if (m && m.until > Date.now()) return { cfg: null, ready: false }; } catch (e) {}
+  const cfg = await academyB2bCfg(env);
+  const ready = academyB2bReady(cfg);
+  if (ready) { try { _b2bReadyMemo.set(env.LEADS, { cfg: cfg, until: Date.now() + 30000 }); } catch (e) {} }
+  else { try { _b2bNotReadyMemo.set(env.LEADS, { until: Date.now() + 30000 }); } catch (e) {} }
+  return { cfg: cfg, ready: ready };
+}
+function academyB2bMemoBust(env) {
+  // EB-9R4 (verdict EB-9R3 M1): b2b-provision and b2b-clear
+  // call this after their writes land, so a config change
+  // made through THIS isolate is visible to its gated
+  // lookups immediately; other isolates converge within the
+  // 30 s memo TTL (the stated staleness bound).
+  try { _b2bReadyMemo.delete(env.LEADS); } catch (e) {}
+  try { _b2bNotReadyMemo.delete(env.LEADS); } catch (e) {}
+}
+async function academyB2bPresence(env, set) {
+  let raw;
+  try { raw = await env.LEADS.get(academyB2bPresenceKey(set)); } catch (e) { return 'error'; }
+  if (raw === null || raw === undefined) return 'absent';
+  try { const v = JSON.parse(raw); if (v && v.set === set) return 'present'; } catch (e) {}
+  return 'error';
+}
+async function academyB2bNoteSet(env, set) {
+  // EB-9R5 (verdict EB-9R4 H1/M3): READ FIRST — when a valid
+  // same-set record already exists the note is a no-op
+  // (returns true, NO put). The read is an existence check
+  // only: the value a note writes is never derived from it,
+  // so there is still no read-modify-write — the put below
+  // writes this set's whole record under its own key,
+  // exactly as the R3/R4 shape did. The effect: the
+  // watcher's re-note sweep and the b2b-object PUT route's
+  // per-object note cost ZERO KV writes once a set is noted
+  // (a 359-object set costs ONE presence put, on its first
+  // object — pin N27), and a watcher restart's sweep costs
+  // reads only, against the 1,000/day free KV write cap.
+  // A corrupt value ('error' from academyB2bPresence) still
+  // puts: overwriting repairs the record (pin N18d2). A
+  // throwing put still returns false (and logs) so the
+  // caller can surface it (pin N18b) — the R2 shape
+  // swallowed that failure and the set stayed unlisted.
+  try {
+    if ((await academyB2bPresence(env, set)) === 'present') return true;
+    await env.LEADS.put(academyB2bPresenceKey(set), JSON.stringify({ set: set, notedAt: new Date().toISOString() }));
+    return true;
+  } catch (e) { console.error('EB9 b2b presence note failed for ' + set + ': ' + ((e && e.message) || e)); return false; }
+}
+async function academyB2bIndexNote(env, key) {
+  const set = academyB2bSetOf(key);
+  if (!set) return true;
+  return await academyB2bNoteSet(env, set);
+}
+async function academyB2bGetGated(env, key, range) {
+  const chk = await academyB2bCfgChecked(env);
+  if (!chk.ready) return null;
+  const set = academyB2bSetOf(key);
+  if (set) {
+    const pres = await academyB2bPresence(env, set);
+    if (pres === 'absent') return null;
+    if (pres === 'error') console.error('EB9 b2b presence record unusable for ' + set + ' - falling open to the plain leg-2 lookup');
+  }
+  return await academyB2bGet(env, key, range, chk.cfg);
+}
+async function academyB2bHeadGated(env, key) {
+  const chk = await academyB2bCfgChecked(env);
+  if (!chk.ready) return null;
+  const set = academyB2bSetOf(key);
+  if (set) {
+    const pres = await academyB2bPresence(env, set);
+    if (pres === 'absent') return null;
+    if (pres === 'error') console.error('EB9 b2b presence record unusable for ' + set + ' - falling open to the plain leg-2 lookup');
+  }
+  return await academyB2bHead(env, key, chk.cfg);
+}
+async function academyB2bPut(env, key, bytes, contentType, cfgPre) {
+  let resp;
+  try { resp = await academyB2bRequest(env, 'PUT', key, { body: bytes, contentType: contentType }, cfgPre); } catch (e) { return { ok: false, status: 0 }; }
+  if (!resp) return { ok: false, status: 0 };
+  return { ok: resp.status === 200, status: resp.status };
+}
+async function academyB2bList(env, prefix, maxKeys, cfgPre) {
+  // academyB2List's twin: ListObjectsV2 under a prefix.
+  const query = [['list-type', '2'], ['max-keys', String(Math.min(Math.max(maxKeys || 1000, 1), 1000))]];
+  if (prefix) query.push(['prefix', encodeURIComponent(prefix)]);
+  let resp;
+  try { resp = await academyB2bRequest(env, 'GET', '', { query: query }, cfgPre); } catch (e) { return null; }
+  if (!resp || resp.status !== 200) return null;
+  const xml = await resp.text();
+  const keys = [];
+  let bytes = 0;
+  const re = /<Contents>([\s\S]*?)<\/Contents>/g;
+  let m;
+  while ((m = re.exec(xml)) !== null) {
+    const km = m[1].match(/<Key>([\s\S]*?)<\/Key>/);
+    const sm = m[1].match(/<Size>(\d+)<\/Size>/);
+    if (km) { const sz = sm ? parseInt(sm[1], 10) : 0; keys.push({ key: km[1], size: sz }); bytes += sz; }
+  }
+  return { keys: keys, count: keys.length, bytes: bytes, truncated: /<IsTruncated>true<\/IsTruncated>/.test(xml) };
+}
+async function academyB2bProbe(env, cfgPre) {
+  // academyB2Probe's twin behind b2b-status?probe=1: ONE raw
+  // signed read, reporting ONLY {ok, status, code, message}.
+  let resp;
+  try {
+    resp = await academyB2bRequest(env, 'GET', 'media/m5-l1/en/master.m3u8', { rangeHeader: 'bytes=0-0' }, cfgPre);
+  } catch (e) { return { ok: false, status: 0, code: 'fetch_failed' }; }
+  if (!resp) return { ok: false, status: 0, code: 'fetch_failed' };
+  if (resp.status === 200 || resp.status === 206) return { ok: true, status: resp.status };
+  let body = '';
+  try { body = await resp.text(); } catch (e) {}
+  const cm = /<Code>([^<]*)<\/Code>/.exec(body);
+  if (!cm) return { ok: false, status: resp.status, code: 'unparsed' };
+  const mm = /<Message>([^<]*)<\/Message>/.exec(body);
+  const msg = mm ? mm[1].replace(/\s+/g, ' ').trim().slice(0, 200) : '';
+  return { ok: false, status: resp.status, code: cm[1], message: msg };
+}
+
 /* ---- Academy media store: personal-account R2 over S3 (Pack
    EB-8-R2-READLEG, 2026-11-30) ----
    The 17 newest lesson packages (the post-Phase-B sets) live in an
@@ -21878,7 +22247,11 @@ async function academyVideoReady(env) {
   // is a third satisfier — with ONLY cfg:r2 provisioned (no
   // binding, no cfg:b2) the serve route must not 503.
   if (academyR2Ready(await academyR2Cfg(env))) return true;
-  return academyB2Ready(await academyB2Cfg(env));
+  if (academyB2Ready(await academyB2Cfg(env))) return true;
+  // Pack EB-9-B2-SECOND-LEG (2026-12-10): cfg:b2b alone is a
+  // fourth satisfier — with ONLY leg 2 provisioned the serve
+  // route must not 503.
+  return academyB2bReady(await academyB2bCfg(env));
 }
 async function academyVideoGet(env, key, range) {
   // Pack EB-8-R2-READLEG (2026-11-30): the personal-R2 S3 leg
@@ -21897,7 +22270,9 @@ async function academyVideoGet(env, key, range) {
         if (range && !obj.range) {
           // Unsatisfiable range (see header): let B2 decide (it
           // answers 416 → null, exactly as before this pack).
-          return await academyB2Get(env, key, range);
+          const b2rng = await academyB2Get(env, key, range);
+          if (b2rng) return b2rng;
+          return await academyB2bGetGated(env, key, range); // Pack EB-9-B2-SECOND-LEG + EB-9R2 (verdict M2) + EB-9R3 (verdict EB-9R2 H1/M1): presence-record-gated leg-2 fallthrough (per-set keys, readiness first)
         }
         return {
           body: obj.body,
@@ -21907,7 +22282,16 @@ async function academyVideoGet(env, key, range) {
       }
     } catch (e) { /* R2 read failed — fall back to B2 below. */ }
   }
-  return await academyB2Get(env, key, range);
+  const b2obj = await academyB2Get(env, key, range);
+  if (b2obj) return b2obj;
+  // Pack EB-9-B2-SECOND-LEG (2026-12-10) + EB-9R2 (verdict M2) +
+  // EB-9R3 (verdict EB-9R2 H1/M1): leg-1 miss -> leg 2, gated by
+  // the per-set presence record (cfg:b2b:set:<lesson>/<lang>) — an
+  // unnoted set costs no B2 call; an unusable record falls open to
+  // the plain lookup. The gated call returns null when cfg:b2b is
+  // absent, so an unconfigured deployment is byte-identical to
+  // the base here.
+  return await academyB2bGetGated(env, key, range);
 }
 async function academyVideoHead(env, key) {
   // Pack EB-8-R2-READLEG (2026-11-30): the head leg of the same
@@ -21922,7 +22306,9 @@ async function academyVideoHead(env, key) {
       if (obj) return { size: obj.size };
     } catch (e) { /* R2 head failed — fall back to B2 below. */ }
   }
-  return await academyB2Head(env, key);
+  const b2head = await academyB2Head(env, key);
+  if (b2head) return b2head;
+  return await academyB2bHeadGated(env, key); // Pack EB-9-B2-SECOND-LEG + EB-9R2 (verdict M2) + EB-9R3: presence-record-gated leg-2 fallthrough (null when unconfigured)
 }
 
 /* ================= Pack KvSpillway (2026-11-12) =================
@@ -36232,7 +36618,7 @@ async function handleRequest(request, env, ctx) {
     // large file surfaced as a summary FAILURE instead of a truncated
     // summary. 512KB covers 48k chars even fully multi-byte/escaped;
     // the chunker still reads at most 8 x 6,000 chars of it.
-    const bodyCapFor = function (p) { if (p === '/api/academy/progress-sync') return 655360; if (p === '/api/admin/academy/booklet-seed' || p === '/api/admin/academy/booklet-seed-proxy' || p === '/api/admin/academy/r2-mig-proxy' || p === '/api/internal/academy/r2-mig') return 10485760; return (p === '/api/admin/academy/b2-object' || p === '/api/admin/academy/r2-object' || p === '/api/academy/tutor/chat' || p === '/api/admin/academy/tutor-seed' || p === '/api/admin/academy/tutor-seed-proxy') ? 6291456 : (p === '/api/admin/files' ? 4718592 : ((p.indexOf('/api/admin/listings') === 0 || p === '/api/admin/settings') ? 3145728 : ((p === '/api/market-pool' || p === '/api/internal/site/kv-spill') ? 1048576 : (p === '/api/admin/brain/file-summary' ? 524288 : (p === '/api/admin/rules' ? 262144 : (p === '/api/report/property' ? 4096 : (p === '/api/admin/brain/voice' ? 12582912 : 32768))))))); };
+    const bodyCapFor = function (p) { if (p === '/api/academy/progress-sync') return 655360; if (p === '/api/admin/academy/booklet-seed' || p === '/api/admin/academy/booklet-seed-proxy' || p === '/api/admin/academy/r2-mig-proxy' || p === '/api/internal/academy/r2-mig') return 10485760; return (p === '/api/admin/academy/b2-object' || p === '/api/admin/academy/b2b-object' || p === '/api/admin/academy/r2-object' || p === '/api/academy/tutor/chat' || p === '/api/admin/academy/tutor-seed' || p === '/api/admin/academy/tutor-seed-proxy') ? 6291456 : (p === '/api/admin/files' ? 4718592 : ((p.indexOf('/api/admin/listings') === 0 || p === '/api/admin/settings') ? 3145728 : ((p === '/api/market-pool' || p === '/api/internal/site/kv-spill') ? 1048576 : (p === '/api/admin/brain/file-summary' ? 524288 : (p === '/api/admin/rules' ? 262144 : (p === '/api/report/property' ? 4096 : (p === '/api/admin/brain/voice' ? 12582912 : 32768))))))); };
     // Pack AcademyBuildA2 (Finding 7, QC Round 3 addendum): tutor-seed rides the
     // 6 MiB cap above — the compiled EN index part is ~151 KB, far past the
     // 32 KB default that used to 413 it before the handler ran; the handler's
@@ -41416,7 +41802,7 @@ async function handleRequest(request, env, ctx) {
          one-shot per part, clear is gated by the exact
          {"confirm":"clear-r2"} body — see the handlers). The
          responses are booleans only. */
-      if (!(path === '/api/admin/academy/b2-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-clear' && request.method === 'POST') && !(path === '/api/admin/academy/b2-clear' && request.method === 'POST') && !(path === '/api/admin/academy/r2-provision' && request.method === 'POST') && !(path === '/api/admin/academy/r2-clear' && request.method === 'POST') && !(await authed(request, env)) && !(await scopedAuthed(request, env, path, request.method))) {
+      if (!(path === '/api/admin/academy/b2-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-provision' && request.method === 'POST') && !(path === '/api/admin/academy/stripe-clear' && request.method === 'POST') && !(path === '/api/admin/academy/b2-clear' && request.method === 'POST') && !(path === '/api/admin/academy/b2b-provision' && request.method === 'POST') && !(path === '/api/admin/academy/b2b-clear' && request.method === 'POST') && !(path === '/api/admin/academy/r2-provision' && request.method === 'POST') && !(path === '/api/admin/academy/r2-clear' && request.method === 'POST') && !(await authed(request, env)) && !(await scopedAuthed(request, env, path, request.method))) {
         const admIp = ipKey(request.headers.get('CF-Connecting-IP') || 'unknown');
         if (limited('adm:' + admIp, 60, 3600000)) return json({ ok: false, error: 'rate_limited' }, 429, origin);
         return json({ ok: false, error: 'unauthorized' }, 401, origin);
@@ -44894,6 +45280,55 @@ async function handleRequest(request, env, ctx) {
         try { await acadAuditPut(env, JSON.stringify({ action: 'b2_clear', target: 'cfg:b2', ip: ip, at: new Date().toISOString(), detail: { via: viaClearB2 } })); } catch (e) {}
         return json({ ok: true, cleared: true }, 200, origin);
       }
+      if (path === '/api/admin/academy/b2b-clear' && request.method === 'POST') {
+        // Pack EB-9-B2-SECOND-LEG (2026-12-10): the CLEAR half of
+        // the B2-#2 repair loop — b2-clear's clone for cfg:b2b.
+        // SESSION-ONLY (the uniform clear-family end-state); the
+        // body must be exactly {"confirm":"clear-b2b"}; idempotent
+        // (absent record -> cleared:false, no audit); a real delete
+        // removes cfg:b2b + both split-key parts + the presence
+        // record (every cfg:b2b:set:* key, EB-9R3; the retired
+        // EB-9R2 array key cfg:b2b:sets defensively) and writes a b2b_clear
+        // audit (via only, never any stored material).
+        let viaClearB2b = null;
+        if (await authed(request, env)) viaClearB2b = 'session';
+        else return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        let db2b = null;
+        try { db2b = await request.json(); } catch (e) {}
+        if (!db2b || db2b.confirm !== 'clear-b2b' || Object.keys(db2b).length !== 1) return json({ ok: false, error: 'validation' }, 400, origin);
+        const curB2b = await env.LEADS.get('cfg:b2b');
+        const curB2bK = await env.LEADS.get('cfg:b2b:keyId');
+        const curB2bA = await env.LEADS.get('cfg:b2b:appKey');
+        // EB-9R5 (verdict EB-9R4 L1): the presence sweep runs
+        // BEFORE the idempotent early return — the R4 shape
+        // returned cleared:false without sweeping whenever
+        // all three cfg reads were null, so presence keys
+        // orphaned by an out-of-band cfg removal survived
+        // every clear (pin N28).
+        try { // EB-9R3: every per-set presence key dies with the record it indexes.
+          // EB-9R4 (verdict EB-9R3 L1): CURSOR-PAGINATED — the
+          // R3 shape listed ONE 1,000-key page, so every key
+          // past the first page silently survived a clear; and
+          // a failed list/delete is now LOGGED instead of
+          // swallowed (stale presence keys only cost calls —
+          // an unusable record falls open — but the failure
+          // must be visible, not silent).
+          let presCursorB2b = undefined;
+          do {
+            const presPageB2b = await env.LEADS.list({ prefix: 'cfg:b2b:set:', limit: 1000, cursor: presCursorB2b });
+            for (const pkB2b of ((presPageB2b && presPageB2b.keys) || [])) await env.LEADS.delete(pkB2b.name);
+            presCursorB2b = (presPageB2b && !presPageB2b.list_complete && presPageB2b.cursor) ? presPageB2b.cursor : undefined;
+          } while (presCursorB2b);
+        } catch (e) { console.error('EB9 b2b-clear presence sweep failed (stale presence keys may survive): ' + ((e && e.message) || e)); }
+        if (curB2b === null && curB2bK === null && curB2bA === null) return json({ ok: true, cleared: false }, 200, origin);
+        await env.LEADS.delete('cfg:b2b');
+        await env.LEADS.delete('cfg:b2b:keyId');
+        await env.LEADS.delete('cfg:b2b:appKey');
+        await env.LEADS.delete('cfg:b2b:sets'); // retired EB-9R2 array index — never written by EB-9R3 bytes, deleted defensively
+        academyB2bMemoBust(env); // EB-9R4 (verdict EB-9R3 M1): this isolate forgets the cleared cfg at once, not at the memo TTL
+        try { await acadAuditPut(env, JSON.stringify({ action: 'b2b_clear', target: 'cfg:b2b', ip: ip, at: new Date().toISOString(), detail: { via: viaClearB2b } })); } catch (e) {}
+        return json({ ok: true, cleared: true }, 200, origin);
+      }
       if (path === '/api/admin/academy/r2-clear' && request.method === 'POST') {
         // Pack EB-8-R2-READLEG (2026-11-30): the CLEAR half of
         // the R2-S3 repair loop — the missing counterpart to
@@ -45988,6 +46423,108 @@ async function handleRequest(request, env, ctx) {
         return json({ ok: true, part: part, complete: !!(b2Done.keyId && b2Done.appKey) }, 200, origin);
         } finally { await wsafGuardRelease(env, 'provision:b2', typeof provLockB2 !== 'undefined' ? provLockB2 : null); await wsafGuardRelease(env, 'provision:r2', typeof provLockR2 !== 'undefined' ? provLockR2 : null); }
       }
+      // Pack EB-9-B2-SECOND-LEG (2026-12-10): POST
+      // /api/admin/academy/b2b-provision — b2-provision's clone
+      // for cfg:b2b, the SECOND B2 account's credential record
+      // (see the academyB2b store header). Identical discipline:
+      // EXEMPT from the generic admin gate (the route re-runs
+      // admission in-handler: owner SESSION or the SERVICE
+      // credential); a part refuses once set (rotation =
+      // b2b-clear + provision); values are never echoed, logged
+      // or returned; every accepted part writes a b2b_provision
+      // audit carrying the part name ONLY. ONE deliberate
+      // difference from leg 1: account #2's bucket + endpoint do
+      // not exist in code (no worker constants — the account is
+      // created after this pack is built), so the request body
+      // must carry validated {bucket, endpoint} fields alongside
+      // {part, value}; the route stamps THOSE (shape-validated:
+      // bucket = B2 bucket-name shape, endpoint = a bare host, no
+      // scheme, no path, no port) into the part record. Both parts
+      // must stamp the SAME bucket/endpoint — a mismatched second
+      // part is refused (validation) rather than silently mixing
+      // two accounts' coordinates into one record.
+      // EB-9R2 (verdict EB-9): the endpoint must be a Backblaze
+      // S3 host (M1 — see the validation below). RETRY PATH (L2):
+      // a call whose part WRITE landed but whose read-backs raced
+      // KV propagation answers 409 in_flight — the part is then
+      // already written. A retry with the SAME value is verified
+      // by read-back and answers ok + readback:true; a retry with
+      // a DIFFERENT value answers 409 already_provisioned
+      // (rotation = b2b-clear + provision). Neither 409 means
+      // "nothing was written" — b2b-status is the ground truth.
+      if (path === '/api/admin/academy/b2b-provision' && request.method === 'POST') {
+        {
+          const admitted = (await authed(request, env)) || (await scopedAuthed(request, env, path, request.method));
+          if (!admitted) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        }
+        let d = null;
+        try { d = await request.json(); } catch (e) {}
+        d = d || {};
+        const part = String(d.part || '');
+        if (part !== 'keyId' && part !== 'appKey') return json({ ok: false, error: 'validation' }, 400, origin);
+        const b2bBucketIn = String(d.bucket || '');
+        const b2bEndpointIn = String(d.endpoint || '');
+        if (!/^[a-z0-9][a-z0-9._-]{2,62}$/.test(b2bBucketIn)) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (!/^s3\.[a-z0-9-]+\.backblazeb2\.com$/.test(b2bEndpointIn)) return json({ ok: false, error: 'validation' }, 400, origin); // EB-9R2 (verdict M1): Backblaze S3 hosts only — the signed requests carry keyId + appKey
+        const provLockB2b = await wsafGuardAcquire(env, 'provision:b2b', 15); // Pack W2 (RA-02/RC-02) posture
+        if (!provLockB2b) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        try {
+        /* Split-key provision (Pack R8-U13FIX2 posture, cloned):
+           the write is a single put to THIS part's own key
+           (cfg:b2b:<part>) carrying only the payload field + the
+           validated bucket/endpoint stamps — no shared-record RMW,
+           so a concurrent twin leg cannot erase this part. */
+        let b2bValue = '';
+        let b2bBearer = '';
+        let b2bDone = null;
+        let b2bReadback = false;
+        const b2bSubmitted = String(d.value || ''); // L2: the caller's value, for the read-back comparison below
+        for (let b2bAttempt = 0; b2bAttempt < 3 && !b2bDone; b2bAttempt++) {
+          if (b2bAttempt > 0) await wsafRmwPause(wsafRmwJitter());
+          const cur = (await academyMergedCfg(env, 'b2b')) || {};
+          if (cur[part]) {
+            // L2 read-back (verdict EB-9): the stored value IS
+            // the submitted value — an earlier call wrote this
+            // part and (at worst) answered in_flight while its
+            // read-backs raced propagation; the part stands
+            // provisioned with exactly the caller's value,
+            // verified by this read-back.
+            if (b2bSubmitted && cur[part] === b2bSubmitted) { b2bDone = cur; b2bReadback = true; break; }
+            return json({ ok: false, error: 'already_provisioned', part: part }, 409, origin);
+          }
+          if ((cur.bucket && cur.bucket !== b2bBucketIn) || (cur.endpoint && cur.endpoint !== b2bEndpointIn)) return json({ ok: false, error: 'validation' }, 400, origin);
+          if (b2bAttempt === 0) {
+            const authH = request.headers.get('Authorization') || '';
+            const bm = authH.match(/^Bearer (.+)$/);
+            b2bBearer = bm ? bm[1] : '';
+            if (/^[0-9a-f]{64}$/.test(b2bBearer)) {
+              b2bValue = String(d.value || '');
+            } else if (b2bBearer) {
+              if (/^[0-9a-f]{48}$/.test(b2bBearer)) return json({ ok: false, error: 'validation' }, 400, origin);
+              return json({ ok: false, error: 'unauthorized' }, 401, origin);
+            } else {
+              b2bValue = String(d.value || '');
+            }
+            if (part === 'keyId' && !/^[0-9a-f]{12,64}$/.test(b2bValue)) return json({ ok: false, error: 'validation' }, 400, origin);
+            if (part === 'appKey' && (b2bValue.length < 16 || b2bValue.length > 128)) return json({ ok: false, error: 'validation' }, 400, origin);
+          }
+          const b2bPartRec = {};
+          b2bPartRec[part] = b2bValue;
+          b2bPartRec.bucket = b2bBucketIn;
+          b2bPartRec.endpoint = b2bEndpointIn;
+          b2bPartRec.updatedAt = new Date().toISOString();
+          await env.LEADS.put('cfg:b2b:' + part, JSON.stringify(b2bPartRec));
+          await wsafRmwPause(400);
+          const b2bVerify = (await env.LEADS.get('cfg:b2b:' + part, { type: 'json' })) || {};
+          if (b2bVerify[part] === b2bValue) b2bDone = (await academyMergedCfg(env, 'b2b')) || b2bVerify;
+        }
+        if (!b2bDone) return json({ ok: false, error: 'in_flight' }, 409, origin);
+        academyB2bMemoBust(env); // EB-9R4 (verdict EB-9R3 M1): this isolate's gated lookups see the new part at once, not at the memo TTL
+        // EB-9R3 (verdict EB-9R2 L2): the audit via below distinguishes the caller — a 64-hex admin bearer records admin_bearer, NOT session; session is recorded only when no bearer was presented.
+        try { await acadAuditPut(env, JSON.stringify({ action: 'b2b_provision', target: 'cfg:b2b', ip: ip, at: new Date().toISOString(), detail: { part: part, via: (!b2bBearer ? 'session' : (/^[0-9a-f]{64}$/.test(b2bBearer) ? 'admin_bearer' : 'service_bearer')) } })); } catch (e) {}
+        return json({ ok: true, part: part, complete: !!(b2bDone.keyId && b2bDone.appKey), readback: b2bReadback }, 200, origin);
+        } finally { await wsafGuardRelease(env, 'provision:b2b', typeof provLockB2b !== 'undefined' ? provLockB2b : null); }
+      }
       // Pack EB-8-R2-READLEG (2026-11-30): POST
       // /api/admin/academy/r2-provision — b2-provision's clone
       // for cfg:r2, the personal-R2 S3 store's credential record
@@ -46202,6 +46739,87 @@ async function handleRequest(request, env, ctx) {
         const listed = await academyB2List(env, prefix, 1000);
         if (!listed) return json({ ok: false, error: 'b2_list_failed' }, 502, origin);
         return json({ ok: true, count: listed.count, total: listed.count, bytes: listed.bytes, truncated: listed.truncated, keys: listed.keys }, 200, origin); // W-TRUTH B-07: total alias (truncated flag already existed)
+      }
+      // Pack EB-9-B2-SECOND-LEG (2026-12-10): B2 account #2's
+      // status — b2-status's clone for cfg:b2b. Booleans only; no
+      // secret material ever leaves this route. ?probe=1 runs ONE
+      // raw signed read (academyB2bProbe) and attaches its verdict
+      // (upstream status + S3 code/message only).
+      if (path === '/api/admin/academy/b2b-status' && request.method === 'GET') {
+        const cfg = (await academyB2bCfg(env)) || {};
+        const out = { ok: true, configured: academyB2bReady(cfg), keyIdConfigured: !!cfg.keyId, appKeyConfigured: !!cfg.appKey, bucket: cfg.bucket || null, endpoint: cfg.endpoint || null, provisionedAt: cfg.provisionedAt || null };
+        if (url.searchParams.get('probe') === '1') {
+          out.probe = await academyB2bProbe(env, cfg);
+        }
+        return json(out, 200, origin);
+      }
+      // Object transfer for leg 2 through the worker (the worker
+      // is the only holder of the cfg:b2b credentials): PUT stores
+      // one media object, GET is a head-probe ({exists, size}),
+      // and b2b-list returns the bucket inventory under a prefix.
+      // All three sit behind the admin gate; PUT/GET/list are also
+      // in the SERVICE allowlist for the operator's overflow
+      // watcher (leg-2 mode). Identical key discipline to leg 1.
+      if (path === '/api/admin/academy/b2b-object' && request.method === 'PUT') {
+        if (limited('acadb2bup:' + ip, 5000, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
+        const key = String(url.searchParams.get('key') || '');
+        if (!ACADEMY_B2_KEY_RE.test(key)) return json({ ok: false, error: 'invalid_key' }, 400, origin);
+        const cfgB2bPut = await academyB2bCfg(env);
+        if (!academyB2bReady(cfgB2bPut)) return json({ ok: false, error: 'not_configured' }, 503, origin);
+        const buf = new Uint8Array(await request.arrayBuffer());
+        if (!buf.length) return json({ ok: false, error: 'empty_body' }, 400, origin);
+        const ct = key.endsWith('.m3u8') ? 'application/vnd.apple.mpegurl' : (key.endsWith('.vtt') ? 'text/vtt; charset=utf-8' : 'video/mp2t');
+        const put = await academyB2bPut(env, key, buf, ct, cfgB2bPut);
+        if (!put.ok) return json({ ok: false, error: 'b2_put_failed', upstream: put.status }, 502, origin);
+        const notedB2b = await academyB2bIndexNote(env, key); // EB-9R3 (verdict EB-9R2 H1): per-set presence key — a single put, never fails the upload; a failed note is logged here and re-noted by the watcher's verify pass via b2b-note
+        if (!notedB2b) console.error('EB9 b2b-object PUT stored ' + key + ' but its presence note failed - the watcher verify pass will re-note it');
+        return json({ ok: true, key: key, size: buf.length }, 200, origin);
+      }
+      if (path === '/api/admin/academy/b2b-object' && request.method === 'GET') {
+        const key = String(url.searchParams.get('key') || '');
+        if (!ACADEMY_B2_KEY_RE.test(key)) return json({ ok: false, error: 'invalid_key' }, 400, origin);
+        const cfgB2bGet = await academyB2bCfg(env);
+        if (!academyB2bReady(cfgB2bGet)) return json({ ok: false, error: 'not_configured' }, 503, origin);
+        // EB-9R2 (verdict L1): a distinct error for non-404 —
+        // a 403/5xx is NOT absence; the watcher's HEAD-skip must
+        // surface the credential/upstream problem (502) instead
+        // of re-PUTting over it.
+        const head = await academyB2bHeadStatus(env, key, cfgB2bGet);
+        if (head.status === 404) return json({ ok: true, exists: false }, 200, origin);
+        if (head.status !== 200) return json({ ok: false, error: 'b2_head_failed', upstream: head.status }, 502, origin);
+        // EB-9R4 (verdict EB-9R3 H2): sha1 = B2's per-object
+        // content SHA-1 (null when B2 offered none) — the
+        // overflow tool's pre-deletion hash verification
+        // compares it against the local file for every object.
+        return json({ ok: true, exists: true, size: head.size, sha1: head.sha1 || null }, 200, origin);
+      }
+      if (path === '/api/admin/academy/b2b-list' && request.method === 'GET') {
+        const prefix = String(url.searchParams.get('prefix') || 'media/');
+        if (prefix.indexOf('media/') !== 0 || prefix.indexOf('..') !== -1) return json({ ok: false, error: 'invalid_prefix' }, 400, origin);
+        const cfgB2bList = await academyB2bCfg(env);
+        if (!academyB2bReady(cfgB2bList)) return json({ ok: false, error: 'not_configured' }, 503, origin);
+        const listed = await academyB2bList(env, prefix, 1000, cfgB2bList);
+        if (!listed) return json({ ok: false, error: 'b2_list_failed' }, 502, origin);
+        return json({ ok: true, count: listed.count, total: listed.count, bytes: listed.bytes, truncated: listed.truncated, keys: listed.keys }, 200, origin);
+      }
+      // Pack EB-9-B2-SECOND-LEG (EB-9R3, verdict EB-9R2 H1):
+      // POST /api/admin/academy/b2b-note {set} — (re-)note one
+      // set's presence record. The overflow watcher's verify
+      // path calls this for every census-confirmed leg-2 set,
+      // so a presence note lost to a KV write failure at PUT
+      // time is repaired on the next verify pass (the watcher
+      // HEAD-skips stored objects and never re-PUTs them).
+      // Idempotent; writes exactly one per-set key; a failed
+      // write answers 502 so the caller surfaces it.
+      if (path === '/api/admin/academy/b2b-note' && request.method === 'POST') {
+        let dnB2b = null;
+        try { dnB2b = JSON.parse(await request.text()); } catch (e) {}
+        const setB2b = (dnB2b && typeof dnB2b.set === 'string') ? dnB2b.set : '';
+        if (!/^[A-Za-z0-9][A-Za-z0-9_-]*\/[A-Za-z0-9][A-Za-z0-9_-]*$/.test(setB2b) || setB2b.length > 64) return json({ ok: false, error: 'validation' }, 400, origin);
+        if (!academyB2bReady(await academyB2bCfg(env))) return json({ ok: false, error: 'not_configured' }, 503, origin);
+        const notedB2b2 = await academyB2bNoteSet(env, setB2b);
+        if (!notedB2b2) return json({ ok: false, error: 'note_failed' }, 502, origin);
+        return json({ ok: true, set: setB2b, noted: true }, 200, origin);
       }
       // Pack R2VideoServe (2026-11-12): object transfer INTO the
       // R2 bucket through the worker — the migration path. No
