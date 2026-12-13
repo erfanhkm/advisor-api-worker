@@ -21849,6 +21849,15 @@ async function academyB2List(env, prefix, maxKeys) {
    upstream status for the b2b-object GET route, so a 403/5xx
    answers a distinct error instead of reading as absence;
    academyB2bHead keeps its null-on-anything shape for serve.
+   EB-9-SHA1-FIX (2026-12-13, GATE-RECORD S28): the R4 H2
+   ETag=SHA-1 contract FAILED the live step-6 gate (the real
+   endpoint's ETag is not a bare content SHA-1; sha1 read null
+   for stored objects). academyB2bPut now computes the SHA-1
+   of the exact bytes it receives and stores it with the
+   object (signed x-amz-meta-content-sha1 on the PUT), and
+   academyB2bHeadStatus reads sha1 from B2's
+   X-Bz-Content-Sha1 first, then that metadata — the
+   ETag is never consulted. Leg-1 (b2-*) is untouched.
    EB-9R4 FOLD (verdict EB-9R3, 2026-12-11): (M1) the gated
    wrappers' cfg check now caches the POSITIVE result per
    LEADS binding for 30 s alongside the negative memo — a
@@ -21859,7 +21868,9 @@ async function academyB2List(env, prefix, maxKeys) {
    (a change made through ANOTHER isolate converges within
    the 30 s TTL — the stated staleness bound, the mirror of
    the negative memo's L2 lag). (H2) academyB2bHeadStatus
-   also surfaces B2's per-object SHA-1 (from the HEAD ETag)
+   also surfaces B2's per-object SHA-1 (EB-9-SHA1-FIX:
+   from B2's content-sha1 header / the stored metadata —
+   never the ETag; see academyB2bHeadStatus)
    so the overflow tool can verify CONTENT, not just sizes,
    before it deletes a set's only local copy.
    EB-9R3 FOLD (verdict EB-9R2, 2026-12-11): the R2 record was
@@ -21901,6 +21912,19 @@ async function academyB2bRequest(env, method, key, opts, cfgPre) {
   const dates = academyB2AmzDates(Date.now());
   const signedHeaders = { 'host': host, 'x-amz-content-sha256': payloadHash, 'x-amz-date': dates.amz };
   if (body && o.contentType) signedHeaders['content-type'] = o.contentType;
+  // EB-9-SHA1-FIX (2026-12-13, GATE-RECORD S28): a PUT carrying
+  // o.contentSha1 (set by academyB2bPut) signs the body's SHA-1
+  // INTO the request as S3 user metadata (x-amz-meta-*) — so
+  // the hash is stored WITH the object and returns on HEAD.
+  // Signed, never sent-but-unsigned: an unsigned x-amz-*
+  // header sits outside the signature's protection and the
+  // store may drop it.
+  // EB-9-SHA1FIX-R2 (verdict L3): the PUT does NOT send an
+  // x-bz-content-sha1 header — whether the S3 endpoint accepts
+  // that header is unproven, and a rejection would fail every
+  // PUT before the metadata could land. B2's own content-sha1
+  // header is read on HEAD only, where B2 generates it itself.
+  if (body && o.contentSha1) { signedHeaders['x-amz-meta-content-sha1'] = o.contentSha1; }
   // Range is NEVER signed (B2RangeSignFix posture): fetch-init only.
   const signed = await academyB2Sign(cfg, { method: method, host: host, region: region, path: path, query: o.query || [], signedHeaders: signedHeaders, payloadHash: payloadHash, nowMs: Date.now() });
   const init = { method: method, headers: signed.headers };
@@ -21938,21 +21962,43 @@ async function academyB2bHeadStatus(env, key, cfgPre) {
   // for a 403/5xx instead of reporting absence. The serve
   // fallthrough keeps academyB2bHead (null on anything).
   // EB-9R4 (verdict EB-9R3 H2): the result also carries sha1 —
-  // B2's per-object SHA-1, read from the HEAD ETag (the objects
-  // this worker writes are single-part PUTs, whose ETag IS the
-  // content SHA-1). The overflow tool compares it against the
-  // local file's SHA-1 for every object before deleting a
-  // set's local copy. Anything that is not a bare 40-hex SHA-1
-  // (multipart ETags, missing header) reads as null — "no hash
+  // the stored object's content SHA-1. The overflow tool
+  // compares it against the local file's SHA-1 for every
+  // object before deleting a set's local copy.
+  // EB-9-SHA1-FIX (2026-12-13, GATE-RECORD S28): the R4 source
+  // — the HEAD ETag, accepted iff bare 40-hex — FAILED LIVE:
+  // against the real B2 S3 endpoint (encryption-enabled
+  // bucket) the ETag is not a bare content SHA-1, so sha1 read
+  // null for correctly stored objects and the step-6 gate
+  // stopped the first leg-2 pass. The ETag is NEVER consulted
+  // now. Trust order: (a) B2's own content SHA-1 header
+  // (X-Bz-Content-Sha1 — B2's hash of the stored bytes, the
+  // strongest source), then (b) the x-amz-meta-content-sha1
+  // user metadata academyB2bPut stored with the object.
+  // Anything that is not a bare 40-hex value is skipped, and
+  // if neither source yields one, sha1 stays null — "no hash
   // available", which the tool treats as unverifiable and
   // blocks deletion, never as a match.
+  // EB-9-SHA1FIX-R2 (verdict L2): the result also carries
+  // sha1src — 'b2' when source (a) produced sha1, 'meta' when
+  // source (b) did, null when neither did — because (a) is
+  // B2's hash of the stored bytes while (b) is only the hash
+  // the worker computed before the PUT; the tool gates the
+  // deletion of the only local copy on this value and must
+  // be able to tell the two cases apart.
   let resp;
-  try { resp = await academyB2bRequest(env, 'HEAD', key, {}, cfgPre); } catch (e) { return { status: 0, size: 0, sha1: null }; }
-  if (!resp) return { status: 0, size: 0, sha1: null };
+  try { resp = await academyB2bRequest(env, 'HEAD', key, {}, cfgPre); } catch (e) { return { status: 0, size: 0, sha1: null, sha1src: null }; }
+  if (!resp) return { status: 0, size: 0, sha1: null, sha1src: null };
   const len = parseInt(resp.headers.get('Content-Length') || '0', 10);
   let sha1 = null;
-  try { const et = String(resp.headers.get('ETag') || '').replace(/"/g, '').trim().toLowerCase(); if (/^[0-9a-f]{40}$/.test(et)) sha1 = et; } catch (e) {}
-  return { status: resp.status, size: resp.status === 200 && isFinite(len) ? len : 0, sha1: resp.status === 200 ? sha1 : null };
+  let sha1src = null;
+  try {
+    const bzSha1 = String(resp.headers.get('x-bz-content-sha1') || '').trim().toLowerCase();
+    const metaSha1 = String(resp.headers.get('x-amz-meta-content-sha1') || '').trim().toLowerCase();
+    if (/^[0-9a-f]{40}$/.test(bzSha1)) { sha1 = bzSha1; sha1src = 'b2'; }
+    else if (/^[0-9a-f]{40}$/.test(metaSha1)) { sha1 = metaSha1; sha1src = 'meta'; }
+  } catch (e) {}
+  return { status: resp.status, size: resp.status === 200 && isFinite(len) ? len : 0, sha1: resp.status === 200 ? sha1 : null, sha1src: resp.status === 200 ? sha1src : null };
 }
 /* ---- Leg-2 presence record (EB-9R2 verdict M2; EB-9R3
    verdict EB-9R2 H1 + M1) ----
@@ -22113,9 +22159,22 @@ async function academyB2bHeadGated(env, key) {
   }
   return await academyB2bHead(env, key, chk.cfg);
 }
+async function academyB2bSha1HexBytes(bytes) {
+  // EB-9-SHA1-FIX: SHA-1 twin of academyB2Sha256HexBytes.
+  const buf = await crypto.subtle.digest('SHA-1', bytes);
+  return [...new Uint8Array(buf)].map(b => b.toString(16).padStart(2, '0')).join('');
+}
 async function academyB2bPut(env, key, bytes, contentType, cfgPre) {
+  // EB-9-SHA1-FIX: the SHA-1 is computed HERE, over the exact
+  // bytes this function received (the route's request body,
+  // unmodified), and travels with the PUT (academyB2bRequest
+  // signs it in as object metadata), so the value HEAD later
+  // returns is the hash of what the worker was handed — never
+  // a re-read, never the ETag.
+  let contentSha1 = null;
+  try { contentSha1 = await academyB2bSha1HexBytes(bytes); } catch (e) { return { ok: false, status: 0 }; }
   let resp;
-  try { resp = await academyB2bRequest(env, 'PUT', key, { body: bytes, contentType: contentType }, cfgPre); } catch (e) { return { ok: false, status: 0 }; }
+  try { resp = await academyB2bRequest(env, 'PUT', key, { body: bytes, contentType: contentType, contentSha1: contentSha1 }, cfgPre); } catch (e) { return { ok: false, status: 0 }; }
   if (!resp) return { ok: false, status: 0 };
   return { ok: resp.status === 200, status: resp.status };
 }
@@ -47519,7 +47578,7 @@ async function handleRequest(request, env, ctx) {
         // content SHA-1 (null when B2 offered none) — the
         // overflow tool's pre-deletion hash verification
         // compares it against the local file for every object.
-        return json({ ok: true, exists: true, size: head.size, sha1: head.sha1 || null }, 200, origin);
+        return json({ ok: true, exists: true, size: head.size, sha1: head.sha1 || null, sha1src: head.sha1src || null }, 200, origin);
       }
       if (path === '/api/admin/academy/b2b-list' && request.method === 'GET') {
         const prefix = String(url.searchParams.get('prefix') || 'media/');
