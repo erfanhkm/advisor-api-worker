@@ -21284,6 +21284,49 @@ async function listAllKeysC(env, prefix, cap) {
    video tokens are never grace-exempt. */
 const ACADEMY_PRODUCTS = ['exam_pass', 'exam_pass_shield', 'math_track'];
 const ACADEMY_PRODUCT_DEFAULTS = { exam_pass: 6, exam_pass_shield: 6, math_track: 4 }; // §5: 6 = Erfan-approved standard/fallback; math_track 4 = proposal, prefilled+editable
+const ACADEMY_SECOND_LANGS = ['fa', 'hi', 'zh', 'es']; // Pack AcadSeqLang (2026-12-17): the admin-selectable second video language on an enrolment (English is always the base language)
+// Pack AcadSeqLang (2026-12-17): the course's sequential order — generated from the client bundle's catalog (assets/data.js: catalog module order, then lesson.order within the module; m6 deep-dives interleaved). A course lesson unlocks only when the PREVIOUS lesson in this order carries a completedAt in the student's progress doc (the platform's completion semantics: a quiz finish at >= 70, or mark-complete for quiz-less lessons). Ids outside this list (mock-*, the public diagnostic) are never sequence-gated — mocks keep their own serve rules.
+const ACADEMY_LESSON_ORDER = ["m0-l1", "m0-l2", "m0-l3", "m0-l4", "m0-l5", "m1-l1", "m1-l2", "m1-l3", "m1-l4", "m1-l5", "m1-l6", "m1-l7", "m1-l8", "m1-l9", "m1-l10", "m2-l1", "m2-l2", "m2-l3", "m2-l4", "m2-l5", "m2-l6", "m2-l7", "m2-l8", "m2-l9", "m2-l10", "m3-l1", "m3-l2", "m3-l3", "m3-l4", "m3-l5", "m3-l6", "m3-l7", "m3-l8", "m3-l9", "m4-l1", "m4-l2", "m4-l3", "m4-l4", "m4-l5", "m4-l6", "m4-l7", "m4-l8", "m4-l9", "m5-l1", "m5-l2", "m5-l3", "m5-l4", "m5-l5", "m5-l6", "m5-l7", "m5-l8", "m5-l9", "m5-l10", "m6-l1", "m6-l2", "m6-d1", "m6-l3", "m6-l4", "m6-d2", "m6-l5", "m6-l6", "m6-d3", "m6-l7", "m6-l8", "m6-d4", "m6-l9", "m6-d5", "m7-l1", "m7-l2", "m7-l3", "m7-l4", "m7-l5", "m7-l6", "m7-l7", "m7-l8", "m7-l9", "m7-l10", "m7-l11", "m7-l12", "m7-l13", "m8-l1", "m8-l2", "m8-l3", "m8-l4", "m8-l5", "m8-l6", "m8-l7", "m8-l8"];
+function acadPrevLesson(lessonId) { const i = ACADEMY_LESSON_ORDER.indexOf(lessonId); return i > 0 ? ACADEMY_LESSON_ORDER[i - 1] : null; }
+function acadModuleLastLesson(moduleId) { let last = null; for (let i = 0; i < ACADEMY_LESSON_ORDER.length; i++) { if (ACADEMY_LESSON_ORDER[i].indexOf(moduleId + '-') === 0) last = ACADEMY_LESSON_ORDER[i]; } return last; }
+function acadPrevFromProg(prog, lessonId) {
+  // Pure: the previous lesson's id when lessonId is sequence-locked under this progress doc, else null.
+  const prev = acadPrevLesson(lessonId);
+  if (!prev) return null;
+  const lp = prog && prog.lessons ? prog.lessons[prev] : null;
+  return (lp && lp.completedAt) ? null : prev;
+}
+async function acadGateCheck(env, ne, lessonId, prog) {
+  // -> { locked: prevId|null } | { error: true }. The progress doc is
+  // loaded ONCE per request (fold M1): a caller that already holds the
+  // doc passes it (an explicit null counts as held — an absent doc);
+  // only a missing argument loads here. A store FAULT is not a lock
+  // (fold L1): it returns { error: true } and the route answers the
+  // retryable 503, mirroring the admin routes' storage_unavailable
+  // posture — an absent doc is a normal answer (only the first lesson
+  // is open), never an error.
+  const prev = acadPrevLesson(lessonId);
+  if (!prev) return { locked: null };
+  let doc = prog;
+  if (doc === undefined) {
+    try { doc = await acadKvGet(env, 'acprogress:' + ne, { type: 'json' }); }
+    catch (e) { return { error: true }; }
+  }
+  return { locked: acadPrevFromProg(doc, lessonId) };
+}
+function acadUnlockMap(prog) {
+  // Pure: {lessonId: unlockedBool} for every course lesson, computed from a progress doc (or null).
+  const lessons = (prog && prog.lessons && typeof prog.lessons === 'object') ? prog.lessons : {};
+  const out = {};
+  for (let i = 0; i < ACADEMY_LESSON_ORDER.length; i++) {
+    const id = ACADEMY_LESSON_ORDER[i];
+    if (i === 0) { out[id] = true; continue; }
+    const lp = lessons[ACADEMY_LESSON_ORDER[i - 1]];
+    out[id] = !!(lp && lp.completedAt);
+  }
+  return out;
+}
+function acadSecondLangOf(rec) { const s = rec && typeof rec.secondLang === 'string' ? rec.secondLang.toLowerCase() : null; return (s && ACADEMY_SECOND_LANGS.indexOf(s) !== -1) ? s : null; }
 const ACADEMY_GRACE_DAYS = 7;
 function academyAddMonths(iso, months) {
   // UTC calendar months with day clamping (§4.2): Jan 31 + 1 → Feb 28/29.
@@ -24609,12 +24652,12 @@ async function acadAdminStudentMutate(env, email, compute) {
       const res = compute(fresh);
       if (!res || res.error) return res || { error: 'conflict' };
       const fields = Object.assign({}, res.fields, { updatedAt: new Date().toISOString() });
-      const keys = Object.keys(fields).filter(function (k) { return !!COLS[k]; });
+      const keys = Object.keys(fields).filter(function (k) { return !!COLS[k] || k === 'secondLang'; }); // Pack AcadSeqLang: secondLang is a profile_json-only field — it rides the json_set leg below and deliberately has NO mirror column (acadStudentDecode never reads the mirrors)
       if (!keys.length) return { error: 'conflict' };
       let jExpr = 'profile_json'; const binds = [];
       for (const k of keys) { jExpr = "json_set(" + jExpr + ",'$." + k + "',json(?))"; binds.push(JSON.stringify(fields[k] === undefined ? null : fields[k])); }
       const sets = [];
-      for (const k of keys) { sets.push(COLS[k] + ' = ?'); binds.push(fields[k] === undefined ? null : fields[k]); }
+      for (const k of keys) { if (COLS[k]) { sets.push(COLS[k] + ' = ?'); binds.push(fields[k] === undefined ? null : fields[k]); } } // Pack AcadSeqLang: json-only fields (secondLang) skip the column leg — see the keys filter above
       // Pack R17-01 (R16-03): a pw field rides the SAME CAS as its
       // five split mirror columns (pw is split out of profile_json
       // by acadStudentEncode, so it is never a json_set path).
@@ -24659,7 +24702,7 @@ async function academySummary(env, rec, nowMs) {
   // engine-owned keys and are null until the student has studied.
   const ne = normEmail(rec.email);
   const daysLeft = Math.ceil((Date.parse(rec.expiresAt) - nowMs) / 86400000);
-  const sum = { email: rec.email, name: rec.name || null, product: rec.product, status: effectiveStatus(rec, nowMs), accessMonths: rec.accessMonths, activatedAt: rec.activatedAt, expiresAt: rec.expiresAt, daysLeft: daysLeft, readiness: null, progressPct: null, lessonsMastered: null, mistakeCount: null, lastActiveAt: null, source: rec.source || 'manual', createdBy: rec.createdBy || 'admin' };
+  const sum = { email: rec.email, name: rec.name || null, product: rec.product, status: effectiveStatus(rec, nowMs), accessMonths: rec.accessMonths, secondLang: acadSecondLangOf(rec), activatedAt: rec.activatedAt, expiresAt: rec.expiresAt, daysLeft: daysLeft, readiness: null, progressPct: null, lessonsMastered: null, mistakeCount: null, lastActiveAt: null, source: rec.source || 'manual', createdBy: rec.createdBy || 'admin' };
   const prog = await acadKvGet(env, 'acprogress:' + ne, { type: 'json' });
   const ready = await acadKvGet(env, 'acready:' + ne, { type: 'json' });
   const mist = await acadKvGet(env, 'acmistakes:' + ne, { type: 'json' });
@@ -39783,7 +39826,8 @@ async function handleRequest(request, env, ctx) {
         // this fix the route admitted ONLY authed(), while the portal
         // presents its stok: token — every real student was 401'd and
         // playback would have failed at AUTH even with cfg:b2 live.
-        if (!(await authed(request, env)) && !(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        const ownerAdmitVT = await authed(request, env); // Pack AcadSeqLang: the admission verdict is kept — the owner session bypasses the language + sequence gates below (portal preview)
+        if (!ownerAdmitVT && !(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
         // THE gate (spec §2.2/§4): readOnly:false — an expired profile
         // gets NO token even inside the 7-day read grace; blocked is
         // refused at the predicate, so a block bites within one TTL.
@@ -39792,6 +39836,14 @@ async function handleRequest(request, env, ctx) {
           if (ent.error === 'not_enrolled') return json({ error: 'not_enrolled' }, 403, origin);
           if (ent.error === 'blocked') return json({ error: 'blocked' }, 403, origin);
           return json({ error: 'expired', expiresAt: ent.expiresAt }, 403, origin);
+        }
+        // Pack AcadSeqLang (2026-12-17): (a) LANGUAGE — an entitled student mints only English + the enrolment's admin-selected second language; (b) SEQUENCE — a course lesson mints only when the previous lesson is complete. The owner session bypasses both; the public sample path above is untouched.
+        if (!ownerAdmitVT) {
+          const vtSecond = acadSecondLangOf(ent.enrolment);
+          if (lang !== 'en' && lang !== vtSecond) return json({ ok: false, error: 'lang_not_available' }, 403, origin);
+          const vtGate = await acadGateCheck(env, normEmail(email), lessonId);
+          if (vtGate.error) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // fold L1: a store fault is not a lock
+          if (vtGate.locked) return json({ ok: false, error: 'lesson_locked', prev: vtGate.locked }, 403, origin);
         }
         const sub = (await sha256hex(normEmail(email))).slice(0, 16);
         const wm = sub.slice(0, 10); // spec §5: watermark id = email-hash prefix
@@ -40448,7 +40500,7 @@ async function handleRequest(request, env, ctx) {
         }
         try { await acadRawDelete(env, lockKeyL); } catch (e) {}
         const sess = await acadIssueSession(env, ne, d.remember === true);
-        return json({ ok: true, token: sess.token, expiresAt: sess.expiresAt, remember: sess.remember, email: rec.email, grace: !!ent.grace }, 200, origin);
+        return json({ ok: true, token: sess.token, expiresAt: sess.expiresAt, remember: sess.remember, email: rec.email, secondLang: acadSecondLangOf(rec), grace: !!ent.grace }, 200, origin); // Pack AcadSeqLang: secondLang rides the login answer
       }
       if (path === '/api/academy/student-logout' && request.method === 'POST') {
         // Revokes the PRESENTED session (Scan L1-L6): a copied token
@@ -40665,7 +40717,8 @@ async function handleRequest(request, env, ctx) {
           const arec = await acadKvGet(env, ak.name, { type: 'json' }).catch(() => null);
           if (arec) attempts[ak.name.slice(('acattempt:' + g.ne + ':').length)] = arec;
         }
-        return json({ ok: true, progress: progress, mistakes: mistakes, readiness: readiness, attempts: attempts }, 200, origin);
+        const enrolRec = (g.ent && g.ent.enrolment) || null; // Pack AcadSeqLang; fold M1 (2026-12-17): reuse the enrolment record tutorGate's entitlement check already loaded for THIS request — the v1 line re-read it via academyGet, a second store read of the same doc on the portal's hottest read. (Fold M3: academyGet itself normalizes via normEmail — the identical key form the create route uses — so no key-form divergence existed; the reuse removes the duplicate read instead.)
+        return json({ ok: true, progress: progress, mistakes: mistakes, readiness: readiness, attempts: attempts, enrolment: enrolRec ? { product: enrolRec.product || null, secondLang: acadSecondLangOf(enrolRec), expiresAt: enrolRec.expiresAt || null } : null, unlock: acadUnlockMap(progress) }, 200, origin);
       }
       if (path === '/api/academy/progress-sync' && request.method === 'POST') {
         if (limited('acsync:' + ip, 60, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
@@ -41041,6 +41094,12 @@ async function handleRequest(request, env, ctx) {
             unlockedM = !!(hM && Array.isArray(hM.history) && hM.history.length);
           }
           if (!unlockedM) return json({ ok: false, error: 'mock_locked', lessonId: lessonId }, 403, origin);
+        }
+        // Pack AcadSeqLang (2026-12-17): sequential unlock for course lessons — a lesson serves only when the previous lesson in the course order is complete (mocks above keep their own rules). The owner session bypasses (portal preview). quiz/answer + quiz/finish inherit: an attempt can only be minted here, and completions are sticky, so an open attempt can never become locked mid-flight.
+        if (!isMock && ACADEMY_LESSON_ORDER.indexOf(lessonId) !== -1 && !(await authed(request, env))) {
+          const qsGate = await acadGateCheck(env, g.ne, lessonId);
+          if (qsGate.error) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // fold L1: a store fault is not a lock
+          if (qsGate.locked) return json({ ok: false, error: 'lesson_locked', lessonId: lessonId, prev: qsGate.locked }, 403, origin);
         }
         const bix = await tutorBankIndex(env, bankLang); // QUIZ-EN-ONLY owner ruling 2026-12-01
         if (!bix || !bix.qmeta || !Object.keys(bix.qmeta).length) return json({ ok: false, error: 'bank_not_seeded' }, 503, origin);
@@ -42397,6 +42456,15 @@ async function handleRequest(request, env, ctx) {
           if (ent.error === 'not_enrolled') return json({ error: 'not_enrolled' }, 403, origin);
           if (ent.error === 'blocked') return json({ error: 'blocked' }, 403, origin);
           return json({ error: 'expired', expiresAt: ent.expiresAt }, 403, origin);
+        }
+        // Pack AcadSeqLang (2026-12-17; H2 fold 2026-12-17): sequential unlock — a lesson booklet serves only when the lesson is unlocked; a MODULE booklet serves only once the module's LAST lesson is unlocked: the booklet prints EVERY lesson's notes in order (academy-booklets/BOOKLETS.md §1-2 — one section per lesson: hook, key rules, worked example, trap box, recap), so gating it on anything earlier would leak the later lessons' notes past the sequence. Owner + service admissions (operator paths) bypass.
+        if (!sessionOk && !serviceOk) {
+          const bkGateId = bkind === 'lesson' ? bid : acadModuleLastLesson(bid);
+          if (bkGateId) {
+            const bkGate = await acadGateCheck(env, normEmail(email), bkGateId);
+            if (bkGate.error) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // fold L1: a store fault is not a lock
+            if (bkGate.locked) return json({ ok: false, error: 'lesson_locked', prev: bkGate.locked }, 403, origin);
+          }
         }
         let servedLang = blang;
         let b64 = await acadBookletGetB64(env, 'booklet:' + bkind + ':' + bid + ':' + blang);
@@ -46172,6 +46240,11 @@ async function handleRequest(request, env, ctx) {
         if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
         const product = d.product === undefined ? 'exam_pass' : String(d.product);
         if (ACADEMY_PRODUCTS.indexOf(product) === -1) return json({ ok: false, error: 'invalid_product' }, 400, origin);
+        let secondLang = null; // Pack AcadSeqLang: the admin-selected second video language (null = English only)
+        if (d.secondLang !== undefined && d.secondLang !== null && d.secondLang !== '') {
+          if (typeof d.secondLang !== 'string' || ACADEMY_SECOND_LANGS.indexOf(d.secondLang.toLowerCase()) === -1) return json({ ok: false, error: 'invalid_second_lang' }, 400, origin);
+          secondLang = d.secondLang.toLowerCase();
+        }
         if (d.accessMonths !== undefined && d.expiresAt !== undefined) return json({ ok: false, error: 'invalid_window' }, 400, origin);
         const nowMs = Date.now();
         const nowIso = new Date(nowMs).toISOString();
@@ -46187,7 +46260,7 @@ async function handleRequest(request, env, ctx) {
         }
         const existing = await academyGet(env, email);
         if (existing) return json({ ok: false, error: 'already_exists' }, 409, origin);
-        const rec = { email: email, name: acadProfileName(d.name), product: product, status: 'active', accessMonths: months, activatedAt: nowIso, expiresAt: expiresAt, source: ['manual', 'stripe', 'founding'].indexOf(String(d.source || '')) !== -1 ? String(d.source) : 'manual', createdBy: 'admin', createdAt: nowIso, updatedAt: nowIso, blockedAt: null, blockReason: null, note: d.note ? String(d.note).slice(0, 500) : null };
+        const rec = { email: email, name: acadProfileName(d.name), product: product, status: 'active', accessMonths: months, secondLang: secondLang, activatedAt: nowIso, expiresAt: expiresAt, source: ['manual', 'stripe', 'founding'].indexOf(String(d.source || '')) !== -1 ? String(d.source) : 'manual', createdBy: 'admin', createdAt: nowIso, updatedAt: nowIso, blockedAt: null, blockReason: null, note: d.note ? String(d.note).slice(0, 500) : null };
         // Pack R18-03 (R17-03): the create WRITE is insert-if-absent
         // (the enrol create leg's discipline) — pre-R18 the route
         // was check-then-put with no CAS/claim, so two concurrent
@@ -46222,7 +46295,7 @@ async function handleRequest(request, env, ctx) {
         // the same form the detail route's trail lookup uses, so a
         // gmail student's trail is complete (their stored email keeps
         // the dots/+tag they enrolled with).
-        await academyAudit(env, 'academy.create', normEmail(email), ip, { product: product, accessMonths: months, expiresAt: expiresAt, source: rec.source });
+        await academyAudit(env, 'academy.create', normEmail(email), ip, { product: product, accessMonths: months, secondLang: secondLang, expiresAt: expiresAt, source: rec.source });
         return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 201, origin); // Pack W2 (RA-08): ok:true (errors already carry ok:false per R1 B-06)
       }
       // Pack AcademyBuildA (Addendum 3 §3): mint a one-time
@@ -46481,6 +46554,23 @@ async function handleRequest(request, env, ctx) {
             if (!renRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
             const rec = renRes.rec;
             await academyAudit(env, 'academy.rename', ne, ip, { name: rec.name });
+            return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
+          }
+          if (action === 'language') {
+            // Pack AcadSeqLang (2026-12-17): set/clear the enrolment's second video language — a profile_json-only field landed through the same field-scoped CAS as extend/block (null = back to English only).
+            let langVal = null;
+            if (d.secondLang !== undefined && d.secondLang !== null && d.secondLang !== '') {
+              if (typeof d.secondLang !== 'string' || ACADEMY_SECOND_LANGS.indexOf(d.secondLang.toLowerCase()) === -1) return json({ ok: false, error: 'invalid_second_lang' }, 400, origin);
+              langVal = d.secondLang.toLowerCase();
+            }
+            const langRes = await acadAdminStudentMutate(env, target, function (fresh) {
+              return { fields: { secondLang: langVal } };
+            });
+            if (langRes.error === 'not_found') return json({ ok: false, error: 'not_found' }, 404, origin);
+            if (langRes.error === 'storage_unavailable') return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // Pack R19-05 (R18-05): cap posture
+            if (!langRes.ok) return json({ ok: false, error: 'conflict' }, 409, origin);
+            const rec = langRes.rec;
+            await academyAudit(env, 'academy.language', ne, ip, { secondLang: langVal, previousSecondLang: acadSecondLangOf(langRes.prev) });
             return json({ ok: true, student: await academySummary(env, rec, nowMs) }, 200, origin); // Pack W2 (RA-08)
           }
           if (action === 'reset-progress') {
