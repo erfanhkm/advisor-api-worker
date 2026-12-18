@@ -1157,6 +1157,7 @@ const GEN_BUMP_EXEMPT = [
   ['POST', '/api/academy/quiz/finish'],
   ['POST', '/api/academy/review/answer'],
   ['POST', '/api/academy/progress-sync'],
+  ['POST', '/api/academy/mark-complete'], // Pack AcadSyncHarden-Ext: writes only the caller's own acprogress: key — the progress-sync class
   ['POST', '/api/academy/progress-snapshot'],
   ['POST', '/api/academy/diag-lead'],
   ['POST', '/api/admin/academy/student-invite-link']
@@ -21287,6 +21288,53 @@ const ACADEMY_PRODUCT_DEFAULTS = { exam_pass: 6, exam_pass_shield: 6, math_track
 const ACADEMY_SECOND_LANGS = ['fa', 'hi', 'zh', 'es']; // Pack AcadSeqLang (2026-12-17): the admin-selectable second video language on an enrolment (English is always the base language)
 // Pack AcadSeqLang (2026-12-17): the course's sequential order — generated from the client bundle's catalog (assets/data.js: catalog module order, then lesson.order within the module; m6 deep-dives interleaved). A course lesson unlocks only when the PREVIOUS lesson in this order carries a completedAt in the student's progress doc (the platform's completion semantics: a quiz finish at >= 70, or mark-complete for quiz-less lessons). Ids outside this list (mock-*, the public diagnostic) are never sequence-gated — mocks keep their own serve rules.
 const ACADEMY_LESSON_ORDER = ["m0-l1", "m0-l2", "m0-l3", "m0-l4", "m0-l5", "m1-l1", "m1-l2", "m1-l3", "m1-l4", "m1-l5", "m1-l6", "m1-l7", "m1-l8", "m1-l9", "m1-l10", "m2-l1", "m2-l2", "m2-l3", "m2-l4", "m2-l5", "m2-l6", "m2-l7", "m2-l8", "m2-l9", "m2-l10", "m3-l1", "m3-l2", "m3-l3", "m3-l4", "m3-l5", "m3-l6", "m3-l7", "m3-l8", "m3-l9", "m4-l1", "m4-l2", "m4-l3", "m4-l4", "m4-l5", "m4-l6", "m4-l7", "m4-l8", "m4-l9", "m5-l1", "m5-l2", "m5-l3", "m5-l4", "m5-l5", "m5-l6", "m5-l7", "m5-l8", "m5-l9", "m5-l10", "m6-l1", "m6-l2", "m6-d1", "m6-l3", "m6-l4", "m6-d2", "m6-l5", "m6-l6", "m6-d3", "m6-l7", "m6-l8", "m6-d4", "m6-l9", "m6-d5", "m7-l1", "m7-l2", "m7-l3", "m7-l4", "m7-l5", "m7-l6", "m7-l7", "m7-l8", "m7-l9", "m7-l10", "m7-l11", "m7-l12", "m7-l13", "m8-l1", "m8-l2", "m8-l3", "m8-l4", "m8-l5", "m8-l6", "m8-l7", "m8-l8"];
+// Pack AcadSyncHarden (2026-12-17): completion trust for progress-sync.
+// The progress doc's completedAt is the platform's completion fact — the
+// AcadSeqLang sequence gates and the mock gates both read it — but
+// progress-sync union-merges a CLIENT-supplied doc, so a hand-crafted
+// sync could mint a completion for any lesson (QC H-1). From this pack
+// on, a quiz-bearing lesson's completedAt may only be SET by the
+// worker's own quiz-finish path (acadFinishCounters, score >= 70,
+// server-graded); progress-sync drops a client-supplied completedAt
+// for a protected lesson whenever the stored doc does not already hold
+// one (when it does, the incoming value is a hydration echo and the
+// merge proceeds exactly as before). Quiz-less lessons (m0-l1..l4)
+// keep completing via mark-complete -> progress-sync, untouched.
+// ACADEMY_QUIZ_LESSONS is generated from the client catalog
+// (assets/data.js) with the client's own quiz-less rule (portal.js:
+// quizLess = !!noQuiz || questions.length === 0): the 84 quiz-bearing
+// course lessons in course order, plus the three mocks, whose progress
+// entries are likewise finish-written only. Regenerate with
+// gen-quiz-lessons.mjs (hidden_files/academy-hardening/).
+const ACADEMY_QUIZ_LESSONS = { "m0-l5": 1, "m1-l1": 1, "m1-l2": 1, "m1-l3": 1, "m1-l4": 1, "m1-l5": 1, "m1-l6": 1, "m1-l7": 1, "m1-l8": 1, "m1-l9": 1, "m1-l10": 1, "m2-l1": 1, "m2-l2": 1, "m2-l3": 1, "m2-l4": 1, "m2-l5": 1, "m2-l6": 1, "m2-l7": 1, "m2-l8": 1, "m2-l9": 1, "m2-l10": 1, "m3-l1": 1, "m3-l2": 1, "m3-l3": 1, "m3-l4": 1, "m3-l5": 1, "m3-l6": 1, "m3-l7": 1, "m3-l8": 1, "m3-l9": 1, "m4-l1": 1, "m4-l2": 1, "m4-l3": 1, "m4-l4": 1, "m4-l5": 1, "m4-l6": 1, "m4-l7": 1, "m4-l8": 1, "m4-l9": 1, "m5-l1": 1, "m5-l2": 1, "m5-l3": 1, "m5-l4": 1, "m5-l5": 1, "m5-l6": 1, "m5-l7": 1, "m5-l8": 1, "m5-l9": 1, "m5-l10": 1, "m6-l1": 1, "m6-l2": 1, "m6-d1": 1, "m6-l3": 1, "m6-l4": 1, "m6-d2": 1, "m6-l5": 1, "m6-l6": 1, "m6-d3": 1, "m6-l7": 1, "m6-l8": 1, "m6-d4": 1, "m6-l9": 1, "m6-d5": 1, "m7-l1": 1, "m7-l2": 1, "m7-l3": 1, "m7-l4": 1, "m7-l5": 1, "m7-l6": 1, "m7-l7": 1, "m7-l8": 1, "m7-l9": 1, "m7-l10": 1, "m7-l11": 1, "m7-l12": 1, "m7-l13": 1, "m8-l1": 1, "m8-l2": 1, "m8-l3": 1, "m8-l4": 1, "m8-l5": 1, "m8-l6": 1, "m8-l7": 1, "m8-l8": 1, "mock-1": 1, "mock-2": 1, "mock-3": 1 };
+// Pack AcadSyncHarden-Ext (2026-12-17): the quiz-less half of QC H-1.
+// The AcadSyncHarden note above says quiz-less lessons (m0-l1..l4)
+// "keep completing via mark-complete -> progress-sync, untouched" —
+// THIS BLOCK SUPERSEDES that sentence. Quiz-less lessons now complete
+// through the server-side endpoint POST /api/academy/mark-complete
+// (E3, beside the progress-sync handler), which writes completedAt
+// itself; so the protected set below becomes EVERY course lesson plus
+// the mocks, and progress-sync carries no completion of any kind that
+// the stored doc does not already hold (stored-held completions still
+// pass as hydration echoes — existing students' legitimate m0
+// completions survive untouched). ACADEMY_QUIZLESS_LESSONS is
+// generated from the client catalog with the client's own quiz-less
+// rule and partition-proven (ORDER − ACADEMY_QUIZ_LESSONS) by
+// gen-quizless-lessons.mjs (hidden_files/academy-hardening/ext/).
+const ACADEMY_QUIZLESS_LESSONS = { "m0-l1": 1, "m0-l2": 1, "m0-l3": 1, "m0-l4": 1 };
+function acadSyncCompletionProtected(lessonId) { return ACADEMY_QUIZ_LESSONS[lessonId] === 1 || ACADEMY_QUIZLESS_LESSONS[lessonId] === 1; }
+function acadSyncStripForgedCompletions(storedLessons, incLessons) {
+  // Drops (nulls) the incoming completedAt of every protected lesson
+  // the stored doc has not already completed; returns the dropped
+  // lesson ids in incoming-key order. Mutates incLessons — the caller
+  // builds it fresh from the request payload.
+  const dropped = [];
+  for (const lk of Object.keys(incLessons)) {
+    const se = incLessons[lk];
+    if (se && se.completedAt != null && acadSyncCompletionProtected(lk) && !(storedLessons[lk] && storedLessons[lk].completedAt)) { se.completedAt = null; dropped.push(lk); } // AcadSyncHarden-Ext E0 (hardening verdict L1): loose != null — an omitted key (undefined) is not a supplied completion and must never be counted as dropped
+  }
+  return dropped;
+}
 function acadPrevLesson(lessonId) { const i = ACADEMY_LESSON_ORDER.indexOf(lessonId); return i > 0 ? ACADEMY_LESSON_ORDER[i - 1] : null; }
 function acadModuleLastLesson(moduleId) { let last = null; for (let i = 0; i < ACADEMY_LESSON_ORDER.length; i++) { if (ACADEMY_LESSON_ORDER[i].indexOf(moduleId + '-') === 0) last = ACADEMY_LESSON_ORDER[i]; } return last; }
 function acadPrevFromProg(prog, lessonId) {
@@ -40816,6 +40864,7 @@ async function handleRequest(request, env, ctx) {
            try, at handler level, by design. (Method + output:
            the GW-FIX-2 census, packs/GW-FIX-1/CENSUS-2.md, M-E.) */
         let gwSyncErr = null;
+        let syncIgnoredIds = []; // Pack AcadSyncHarden: completions dropped by the progress section below — declared at handler level like gwSyncErr, so the response tail can report the count
         try {
         if (d.progress !== undefined && d.progress !== null) {
           const prog = d.progress;
@@ -40833,6 +40882,8 @@ async function handleRequest(request, env, ctx) {
             if (se) incLessons[lk] = se;
           }
           const storedProg0 = await acadKvGet(env, 'acprogress:' + g.ne, { type: 'json' }).catch(() => null);
+          const storedLessons0 = (storedProg0 && typeof storedProg0 === 'object' && storedProg0.lessons && typeof storedProg0.lessons === 'object' && !Array.isArray(storedProg0.lessons)) ? storedProg0.lessons : {};
+          syncIgnoredIds = acadSyncStripForgedCompletions(storedLessons0, incLessons); // Pack AcadSyncHarden: BEFORE computeProg, so the merge branch and the reset branch both consume the stripped set
           // The merge is a PURE function of (stored, incoming), so the
           // contention protocol can re-run it against a fresh stored
           // record when a concurrent sync's write clobbers ours
@@ -40910,7 +40961,68 @@ async function handleRequest(request, env, ctx) {
         // after the isResetSync definition above. resetPartial is
         // declared and computed there; this point only reports it.
 
-        return json(resetPartial ? { ok: true, resetPartial: true } : { ok: true }, 200, origin);
+        if (syncIgnoredIds.length) { try { console.log(JSON.stringify({ event: 'acad_sync_completion_ignored', count: syncIgnoredIds.length, lessons: syncIgnoredIds.slice(0, 20) })); } catch (e) {} } // Pack AcadSyncHarden: PII-free observability for dropped completions (no email — the gw_sync_failed log discipline)
+        const syncResp = resetPartial ? { ok: true, resetPartial: true } : { ok: true };
+        if (syncIgnoredIds.length) syncResp.ignoredCompletions = syncIgnoredIds.length; // additive: absent when 0, so the common-case response stays byte-identical
+        return json(syncResp, 200, origin);
+      }
+      // ---- Academy: server-side mark-complete for QUIZ-LESS lessons
+      // (Pack AcadSyncHarden-Ext, 2026-12-17 — the quiz-less half of
+      // QC H-1). Pre-extension, m0-l1..l4 completed via the client's
+      // local mark + progress-sync, so their completedAt was
+      // client-supplied — the one completion class the hardening pack
+      // could not protect. Now the WORKER writes it: this route is
+      // the quiz-less analogue of quiz/finish. The write reuses
+      // progress-sync's own CAS commit (r3ProgSyncCommit), and the
+      // sequence lock is re-checked inside the merge against the very
+      // doc the CAS is computed from, so a completion can only land
+      // on an unlocked lesson even under contention. No owner-session
+      // bypass: the read gates (video-token / quiz-serve / booklets)
+      // bypass for portal preview, but a completion WRITE is a
+      // student-state mutation and takes the lock at face value for
+      // every caller. The response carries the server's unlock map,
+      // like GET /progress does.
+      if (path === '/api/academy/mark-complete' && request.method === 'POST') {
+        if (limited('acmark:' + ip, 60, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
+        let d = null;
+        try { d = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
+        const email = String(d.email || '').trim().toLowerCase();
+        if (!EMAIL_RE.test(email)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
+        if (!(await tutorAdmit(request, env, email))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        const g = await tutorGate(env, email, false, origin);
+        if (g.resp) return g.resp;
+        const lessonId = String(d.lessonId || '');
+        if (ACADEMY_LESSON_ORDER.indexOf(lessonId) === -1) return json({ ok: false, error: 'unknown_lesson' }, 400, origin);
+        if (ACADEMY_QUIZLESS_LESSONS[lessonId] !== 1) return json({ ok: false, error: 'quiz_lesson' }, 400, origin); // quiz-bearing lessons (and every non-course id) complete ONLY via the worker's own paths — quiz lessons via quiz/finish
+        const mcGate = await acadGateCheck(env, g.ne, lessonId);
+        if (mcGate.error) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin);
+        if (mcGate.locked) return json({ ok: false, error: 'lesson_locked', lessonId: lessonId, prev: mcGate.locked }, 403, origin);
+        const mcNow = Date.now();
+        let mcAlready = false, mcStamp = null;
+        const computeMc = function (storedProg) {
+          const doc = (storedProg && typeof storedProg === 'object' && !Array.isArray(storedProg)) ? JSON.parse(JSON.stringify(storedProg)) : { lessons: {}, lastLesson: null };
+          if (!doc.lessons || typeof doc.lessons !== 'object' || Array.isArray(doc.lessons)) doc.lessons = {};
+          const cur = doc.lessons[lessonId];
+          if (cur && cur.completedAt) { mcAlready = true; mcStamp = cur.completedAt; return doc; } // idempotent: the standing completion is the answer — the commit sees an unchanged doc and writes nothing
+          const prevId = acadPrevLesson(lessonId);
+          const prevLp = prevId ? doc.lessons[prevId] : null;
+          if (prevId && !(prevLp && prevLp.completedAt)) { const le = new Error('lesson_locked'); le.mcLocked = prevId; throw le; } // authoritative re-check on the CAS base itself (the acadLessonLocked call above is the fast path)
+          const sane = cur ? r3SanitizeLesson(cur) : null;
+          const ent = sane || { attempts: 0, bestScore: null, mastery: 0, completedAt: null, lastAttemptId: null, countedIds: [] };
+          ent.completedAt = mcNow;
+          doc.lessons[lessonId] = r3WithStatus(ent);
+          mcStamp = mcNow;
+          return doc;
+        };
+        const mcAbsorbs = function (fresh) { const fl = (fresh && fresh.lessons && typeof fresh.lessons === 'object') ? fresh.lessons[lessonId] : null; return !!(fl && fl.completedAt); }; // a third value absorbs this write iff it already holds a completion for this lesson (a concurrent mark-complete won)
+        let mcDoc = null;
+        try { mcDoc = await r3ProgSyncCommit(env, 'acprogress:' + g.ne, computeMc, mcAbsorbs, null); }
+        catch (e) {
+          if (e && e.mcLocked) return json({ ok: false, error: 'lesson_locked', lessonId: lessonId, prev: e.mcLocked }, 403, origin);
+          try { console.error(JSON.stringify({ event: 'acad_mark_complete_failed', code: (e && e.code) || null, cap: acadStoreCapError(e), err: gwErrName(e), msg: gwLogMsg(e) })); } catch (e2) {} // GW-FIX-1 M4 discipline: PII-free log + honest retryable 503, exactly as progress-sync surfaces its commit failures
+          return json({ ok: false, error: acadStoreCapError(e) ? 'storage_unavailable' : ((e && e.code === 'GW_INCOMPLETE') ? 'sync_incomplete' : 'sync_failed'), retryable: true }, 503, origin);
+        }
+        return json({ ok: true, lessonId: lessonId, completedAt: mcStamp, already: mcAlready, unlock: acadUnlockMap(mcDoc) }, 200, origin);
       }
       if (path === '/api/academy/progress-snapshot' && request.method === 'POST') {
         if (limited('acsnap:' + ip, 60, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
