@@ -1139,6 +1139,7 @@ const GEN_BUMP_EXEMPT = [
   // booklet: keys; the student booklet GETs are reads (no bump).
   ['POST', '/api/admin/academy/booklet-seed'],
   ['POST', '/api/internal/academy/booklet-seed'],
+  ['POST', '/api/internal/academy/content-seed'], // Pack AcadContentGate (2026-12-17): the lesson-content seed writes only content:lesson: keys + ONE summary audit + the content stamp — the booklet-seed class
   ['POST', '/api/admin/academy/booklet-seed-proxy'],
   // BookletFix (2026-11-11): the student-session mint writes only its
   // own stok: record — not portal-listed data.
@@ -21515,7 +21516,7 @@ async function seedRunGuard(env, runId, projected) {
 }
 async function seedRunCommit(env, runId, used, puts) { if (!runId) runId = seedRunKeyOf(null); const memoKey = runId + '|' + used; const reserved = seedReserveMemo.get(memoKey); if (reserved !== undefined) { seedReserveMemo.delete(memoKey); const delta = puts - reserved; if (delta === 0) return; const dbC = acadD1(env); if (dbC) { await dbC.prepare('UPDATE seed_runs SET puts = MAX(0, puts + ?), updated_at = ? WHERE run_id = ?').bind(delta, new Date().toISOString(), runId).run(); return; } } if (!acadD1(env)) throw new Error('seed_budget_store_unavailable'); await acadRawPut(env, 'seedrun:' + runId, JSON.stringify({ puts: used + puts, updatedAt: new Date().toISOString() }), 7 * 86400); } // Pack R8-06 (R7-06): LOUD commit — the pre-R8 catch (e) {} swallowed the accounting put's failure, making it indistinguishable from success; a failed commit now throws and the caller's response is the dispatch-level error, never a clean 200 with silently lost accounting. D1 reservations settle by DELTA (a partial batch commits fewer puts than it reserved; the common exact case writes nothing at all); the absolute-set fallback remains only for a commit whose guard ran in another isolate, with a D1 handle present (where acadRawPut routes to D1); with no D1 handle the commit throws seed_budget_store_unavailable before the fallback, so the fallback is unreachable in KV mode.
 function scopeIsAcademyPath(path) { return path === '/api/academy' || path.indexOf('/api/academy/') === 0 || path === '/api/admin/academy' || path.indexOf('/api/admin/academy/') === 0 || path === '/api/health'; }
-function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/track') return true; /* PORTAL-ANALYTICS: each deployment counts its OWN traffic into its OWN KV */ if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/site/diag-lead') return sc === 'site'; /* Pack R7-A1: site-side receiver only */ if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
+function scopeAllows(env, path) { const sc = scopeOf(env); if (!sc) return true; if (path === '/api/track') return true; /* PORTAL-ANALYTICS: each deployment counts its OWN traffic into its OWN KV */ if (path === '/api/internal/session-check') return sc === 'site'; if (path === '/api/internal/site/diag-lead') return sc === 'site'; /* Pack R7-A1: site-side receiver only */ if (path === '/api/internal/academy/student-delete') return sc === 'academy'; if (path === '/api/admin/academy/purge-student') return sc === 'site'; if (path === '/api/internal/academy/booklet-seed') return sc === 'academy'; if (path === '/api/internal/academy/content-seed') return sc === 'academy'; /* Pack AcadContentGate: the lesson-content seed is an academy-deployment route, like its booklet-seed sibling */ if (path === '/api/admin/academy/booklet-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/tutor-seed') return sc === 'academy'; if (path === '/api/admin/academy/tutor-seed-proxy') return sc === 'site'; if (path === '/api/internal/academy/r2-mig') return sc === 'academy'; if (path === '/api/admin/academy/r2-mig-proxy') return sc === 'site'; if (path === '/api/internal/academy/itsupport') return sc === 'academy'; if (path === '/api/internal/academy/usage') return sc === 'academy'; if (path === '/api/internal/academy/kv-drain') return sc === 'academy'; if (path === '/api/internal/site/kv-spill') return sc === 'academy'; if (path === '/api/internal/site/kv-drain') return sc === 'site'; return sc === 'academy' ? scopeIsAcademyPath(path) : !scopeIsAcademyPath(path) || path === '/api/health'; }
 /* Bridge positive cache (per isolate, 60 s): a validated admin token
    is re-asked at most once a minute; logout on the site side therefore
    takes ≤60 s to bite on the academy side. Negatives are NEVER cached
@@ -22645,7 +22646,7 @@ function acadIsAcademyScopeKey(env, key) {
 function acadIsAcademyPrefix(env, prefix) {
   if (typeof prefix !== 'string' || prefix.indexOf('cfg:') === 0) return false;
   if (scopeOf(env) !== 'academy') return false; // KV-POSTURE-RETIRE round 2 (verdict B1): same scope gate as acadIsAcademyScopeKey. Round 1 matched academy heads (and the empty prefix, via 'academy:'.indexOf('') === 0) on EVERY deployment, so site-scope listAllKeys('')/('audit:')/('stok:')/('tutor:') threw acad_store_unavailable.
-  const heads = ['academy:', 'stok:', 'acsetpw:', 'acloginlock:', 'acprogress:', 'acattempt:', 'acmistakes:', 'acready:', 'acquiz:', 'acfinish:', 'acsec:', 'tutor:', 'stripe:evt:', 'audit:', 'seedrun:', 'booklet:', 'acans:', 'acadminlock:'];
+  const heads = ['academy:', 'stok:', 'acsetpw:', 'acloginlock:', 'acprogress:', 'acattempt:', 'acmistakes:', 'acready:', 'acquiz:', 'acfinish:', 'acsec:', 'tutor:', 'stripe:evt:', 'audit:', 'seedrun:', 'booklet:', 'content:', 'acans:', 'acadminlock:'];
   for (const h of heads) { if (prefix.indexOf(h) === 0 || h.indexOf(prefix) === 0) return true; }
   return false;
 }
@@ -22877,6 +22878,7 @@ function acadParseKey(key) {
   if (key.indexOf('stripe:evt:') === 0) return { fam: 'stripe', id: key.slice(11) };
   if (key.indexOf('audit:') === 0) { rest = key.slice(6); i = rest.indexOf(':'); if (i < 1) return null; const ms = Number(rest.slice(0, i)); if (!isFinite(ms)) return null; return { fam: 'audit', atMs: ms, rand: rest.slice(i + 1) }; }
   if (key.indexOf('seedrun:') === 0) return { fam: 'seedrun', id: key.slice(8) };
+  if (key.indexOf('content:lesson:') === 0) { rest = key.slice(15); if (!ACADEMY_VIDEO_LESSON_RE.test(rest) || rest.length > 40) return null; return { fam: 'content', lesson: rest }; } // Pack AcadContentGate: gated lesson content (content_docs)
   if (key.indexOf('booklet:') === 0) { const m = /^booklet:(module|lesson):([^:]+):([a-z]{2})$/.exec(key); if (m) return { fam: 'booklet', kind: m[1], id: m[2], lang: m[3] }; return null; }
   return null;
 }
@@ -23029,6 +23031,9 @@ async function acadStoreGet(env, key, opts) {
     if (row) str = row.doc_json;
   } else if (p.fam === 'bank') {
     const row = await db.prepare('SELECT doc_json FROM bank_docs WHERE lang = ? AND module = ?').bind(p.lang, p.module).first();
+    if (row) str = row.doc_json;
+  } else if (p.fam === 'content') {
+    const row = await db.prepare('SELECT doc_json FROM content_docs WHERE lesson_id = ?').bind(p.lesson).first();
     if (row) str = row.doc_json;
   } else if (p.fam === 'stripe') {
     const row = await db.prepare('SELECT claimed_at, session, expires_at FROM stripe_events WHERE event_id = ?').bind(p.id).first();
@@ -23289,6 +23294,11 @@ async function acadStorePut(env, key, value, ttlSeconds) {
   if (p.fam === 'bank') {
     await db.prepare('INSERT INTO bank_docs (lang, module, doc_json) VALUES (?,?,?) ON CONFLICT (lang, module) DO UPDATE SET doc_json = excluded.doc_json')
       .bind(p.lang, p.module, value).run();
+    return true;
+  }
+  if (p.fam === 'content') {
+    await db.prepare('INSERT INTO content_docs (lesson_id, doc_json, seeded_at) VALUES (?,?,?) ON CONFLICT (lesson_id) DO UPDATE SET doc_json = excluded.doc_json, seeded_at = excluded.seeded_at')
+      .bind(p.lesson, value, new Date().toISOString()).run();
     return true;
   }
   if (p.fam === 'stripe') {
@@ -23782,7 +23792,7 @@ async function acadD1Names(env, db, prefix) {
   const names = [];
   const push = function (arr) { for (const n of arr) if (n.indexOf(prefix) === 0) names.push(n); };
   const all = async function (sql, fmt) { const r = await db.prepare(sql).all(); return ((r && r.results) || []).map(fmt); };
-  const heads = ['academy:', 'stok:', 'acsetpw:', 'acloginlock:', 'acprogress:', 'acattempt:', 'acmistakes:', 'acready:', 'acquiz:', 'acfinish:', 'acsec:', 'tutor:', 'stripe:evt:', 'audit:', 'seedrun:', 'booklet:'];
+  const heads = ['academy:', 'stok:', 'acsetpw:', 'acloginlock:', 'acprogress:', 'acattempt:', 'acmistakes:', 'acready:', 'acquiz:', 'acfinish:', 'acsec:', 'tutor:', 'stripe:evt:', 'audit:', 'seedrun:', 'booklet:', 'content:'];
   let inScope = prefix === '';
   if (!inScope) for (const h of heads) { if (prefix.indexOf(h) === 0 || h.indexOf(prefix) === 0) { inScope = true; break; } }
   if (!inScope) return null;
@@ -23825,6 +23835,7 @@ async function acadD1Names(env, db, prefix) {
   if ('audit:'.indexOf(prefix) === 0 || prefix.indexOf('audit:') === 0 || prefix === '') push(await all('SELECT at_ms, rand FROM audit_log WHERE ' + LIVE, function (r) { return 'audit:' + r.at_ms + ':' + r.rand; }));
   if ('seedrun:'.indexOf(prefix) === 0 || prefix.indexOf('seedrun:') === 0 || prefix === '') push(await all('SELECT run_id FROM seed_runs WHERE ' + LIVE, function (r) { return 'seedrun:' + r.run_id; }));
   if ('booklet:'.indexOf(prefix) === 0 || prefix.indexOf('booklet:') === 0 || prefix === '') push(await all('SELECT kind, id, lang FROM booklets', function (r) { return 'booklet:' + r.kind + ':' + r.id + ':' + r.lang; }));
+    if ('content:'.indexOf(prefix) === 0 || prefix.indexOf('content:') === 0 || prefix === '') { try { push(await all('SELECT lesson_id FROM content_docs', function (r) { return 'content:lesson:' + r.lesson_id; })); } catch (e) { if (!/no such table: content_docs/.test(String((e && e.message) || e))) throw e; } } // Pack AcadContentGate + fold2 item 1 (W11): the pre-seed window — a listing that runs before the seed has created content_docs tolerates the missing table (the finish_records tolerant-read pattern in acadStoreGet/Put); any other error still throws. The deploy order also applies schema-content-docs.sql BEFORE the worker (fold2 deploy checklist).
   names.sort();
   return names;
 }
@@ -36663,6 +36674,78 @@ async function handleRequest(request, env, ctx) {
        the base64 lands under booklet:<kind>:<id>:<lang>, and the
        stored value is re-read and re-hashed so the caller can prove
        what ACADEMY KV now holds (storedSha256). */
+    /* Pack AcadContentGate (2026-12-17): POST /api/internal/academy/content-seed
+       — the deploy-time seed for the gated lesson-content store. Batch
+       only: { runId?, items: [{ lessonId, entry, sha256? }] }, where
+       entry is the lesson's full data.js entry object. Every item is
+       validated BEFORE anything is stored (known lesson id;
+       entry.lesson.id match; questions array; per-item serialized size
+       cap; NO answer keys — a `correct` key at any depth in the
+       entry refuses the whole batch (recursive scan — fold2 item 2),
+       because keys must never enter the student store); the projected
+       puts (items + ONE summary audit +
+       the content stamp) are checked against the seed budget BEFORE
+       the first write (the KvWriteDiscipline posture, from
+       booklet-seed). Storage is acadKvPut under content:lesson:<id>
+       (the D1 content_docs family); the route first runs the family's
+       idempotent CREATE TABLE so a fresh database seeds in one pass.
+       Each stored value is re-read and re-hashed so the caller can
+       prove what the store now holds (storedSha256). Re-seeding is
+       idempotent (an upsert of the verified string). */
+    if (path === '/api/internal/academy/content-seed' && request.method === 'POST') {
+      const icfgC = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
+      if (!icfgC || !icfgC.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
+      const csec = request.headers.get('X-Internal-Secret') || '';
+      if (!csec || !timingSafeEqual(csec, String(icfgC.secret))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+      let cd = null;
+      try { cd = (await request.json()) || {}; } catch (e) { return json({ ok: false, error: 'bad_json' }, 400, origin); }
+      if (!Array.isArray(cd.items) || !cd.items.length || cd.items.length > 200) return json({ ok: false, error: 'validation' }, 400, origin);
+      const cRunId = seedRunKeyOf(cd);
+      const cprep = [];
+      for (let ci = 0; ci < cd.items.length; ci++) {
+        const cit = cd.items[ci] || {};
+        const cid = String(cit.lessonId || '').toLowerCase();
+        if (ACADEMY_LESSON_ORDER.indexOf(cid) === -1) return json({ ok: false, error: 'validation', itemIndex: ci }, 400, origin);
+        const cent = cit.entry;
+        if (!cent || typeof cent !== 'object' || Array.isArray(cent) || !cent.lesson || typeof cent.lesson !== 'object' || cent.lesson.id !== cid || !Array.isArray(cent.questions)) return json({ ok: false, error: 'validation', itemIndex: ci }, 400, origin);
+        let ckeyFound = false;
+        const ckeyScan = function (cv) { // fold2 item 2 (W12): the refusal is RECURSIVE over the whole entry — a `correct` key at ANY depth (e.g. nested in a question's options[i]) refuses the batch; the round-1 check saw only direct question properties, so the cover's "no correct property anywhere" claim outran the route guard. (JSON bodies cannot cycle, so plain recursion terminates.)
+          if (ckeyFound || !cv || typeof cv !== 'object') return;
+          if (Object.prototype.hasOwnProperty.call(cv, 'correct')) { ckeyFound = true; return; }
+          const cvals = Array.isArray(cv) ? cv : Object.keys(cv).map(function (ck) { return cv[ck]; });
+          for (let cvi = 0; cvi < cvals.length; cvi++) ckeyScan(cvals[cvi]);
+        };
+        ckeyScan(cent);
+        if (ckeyFound) return json({ ok: false, error: 'answer_key_refused', itemIndex: ci }, 400, origin);
+        const cstr = JSON.stringify(cent);
+        if (!cstr || cstr.length > 262144) return json({ ok: false, error: 'validation', itemIndex: ci }, 400, origin);
+        if (cit.sha256) { const chh = await sha256hex(cstr); if (chh !== String(cit.sha256).toLowerCase()) return json({ ok: false, error: 'hash_mismatch', itemIndex: ci }, 400, origin); }
+        cprep.push({ lessonId: cid, str: cstr, bytes: new TextEncoder().encode(cstr).length });
+      }
+      const cprojected = cprep.length + 2;
+      const cGuard = await seedRunGuard(env, cRunId, cprojected);
+      if (!cGuard.ok) return json({ ok: false, error: 'seed_budget', budget: SEED_PUT_BUDGET, projected: cprojected, runUsed: cGuard.used, runId: cRunId }, 429, origin);
+      const cdb = acadD1(env);
+      if (cdb) { try { await cdb.prepare('CREATE TABLE IF NOT EXISTS content_docs (lesson_id TEXT PRIMARY KEY, doc_json TEXT NOT NULL, seeded_at TEXT)').run(); } catch (e) { return json({ ok: false, error: 'seed_store_failed', stored: 0 }, 502, origin); } }
+      let cstored = 0, ctotal = 0;
+      const cresults = [];
+      for (let cij = 0; cij < cprep.length; cij++) {
+        try { await acadKvPut(env, 'content:lesson:' + cprep[cij].lessonId, cprep[cij].str); } catch (e) {
+          try { await acadAuditPut(env, JSON.stringify({ action: 'content_seed', target: 'content:batch:' + cstored + '/' + cprep.length, ip: ipKey(request.headers.get('CF-Connecting-IP') || 'unknown'), at: new Date().toISOString(), detail: { via: 'internal', route: 'content-seed', items: cstored, bytes: ctotal, outcome: 'partial', failedKey: 'content:lesson:' + cprep[cij].lessonId } })); } catch (e) {}
+          if (cstored > 0) await bumpAcademyContent(env);
+          await seedRunCommit(env, cRunId, cGuard.used, cstored + 1 + (cstored > 0 ? 1 : 0));
+          return json({ ok: false, error: 'seed_store_failed', stored: cstored }, 502, origin);
+        }
+        const cback = await acadKvGet(env, 'content:lesson:' + cprep[cij].lessonId).catch(function () { return null; });
+        const csha = (typeof cback === 'string') ? await sha256hex(cback) : null;
+        cstored++; ctotal += cprep[cij].bytes;
+        cresults.push({ lessonId: cprep[cij].lessonId, bytes: cprep[cij].bytes, storedSha256: csha });
+      }
+      try { await acadAuditPut(env, JSON.stringify({ action: 'content_seed', target: 'content:batch:' + cstored, ip: ipKey(request.headers.get('CF-Connecting-IP') || 'unknown'), at: new Date().toISOString(), detail: { via: 'internal', route: 'content-seed', items: cstored, bytes: ctotal, outcome: 'ok' } })); } catch (e) {}
+      await bumpAcademyContent(env);
+      await seedRunCommit(env, cRunId, cGuard.used, cprojected);
+      return json({ ok: true, items: cstored, bytes: ctotal, failed: 0, results: cresults }, 200, origin);
+    }
     if (path === '/api/internal/academy/booklet-seed' && request.method === 'POST') {
       const icfgB = await env.LEADS.get('cfg:internal', { type: 'json' }).catch(() => null);
       if (!icfgB || !icfgB.secret) return json({ ok: false, error: 'not_configured' }, 503, origin);
@@ -37400,7 +37483,7 @@ async function handleRequest(request, env, ctx) {
     // large file surfaced as a summary FAILURE instead of a truncated
     // summary. 512KB covers 48k chars even fully multi-byte/escaped;
     // the chunker still reads at most 8 x 6,000 chars of it.
-    const bodyCapFor = function (p) { if (p === '/api/academy/progress-sync') return 655360; if (p === '/api/admin/academy/booklet-seed' || p === '/api/admin/academy/booklet-seed-proxy' || p === '/api/admin/academy/r2-mig-proxy' || p === '/api/internal/academy/r2-mig') return 10485760; return (p === '/api/admin/academy/b2-object' || p === '/api/admin/academy/b2b-object' || p === '/api/admin/academy/r2-object' || p === '/api/academy/tutor/chat' || p === '/api/admin/academy/tutor-seed' || p === '/api/admin/academy/tutor-seed-proxy') ? 6291456 : (p === '/api/admin/files' ? 4718592 : ((p.indexOf('/api/admin/listings') === 0 || p === '/api/admin/settings') ? 3145728 : ((p === '/api/market-pool' || p === '/api/internal/site/kv-spill') ? 1048576 : (p === '/api/admin/brain/file-summary' ? 524288 : (p === '/api/admin/rules' ? 262144 : (p === '/api/report/property' ? 4096 : (p === '/api/admin/brain/voice' ? 12582912 : 32768))))))); };
+    const bodyCapFor = function (p) { if (p === '/api/academy/progress-sync') return 655360; if (p === '/api/admin/academy/booklet-seed' || p === '/api/admin/academy/booklet-seed-proxy' || p === '/api/internal/academy/content-seed' || p === '/api/admin/academy/r2-mig-proxy' || p === '/api/internal/academy/r2-mig') return 10485760; return (p === '/api/admin/academy/b2-object' || p === '/api/admin/academy/b2b-object' || p === '/api/admin/academy/r2-object' || p === '/api/academy/tutor/chat' || p === '/api/admin/academy/tutor-seed' || p === '/api/admin/academy/tutor-seed-proxy') ? 6291456 : (p === '/api/admin/files' ? 4718592 : ((p.indexOf('/api/admin/listings') === 0 || p === '/api/admin/settings') ? 3145728 : ((p === '/api/market-pool' || p === '/api/internal/site/kv-spill') ? 1048576 : (p === '/api/admin/brain/file-summary' ? 524288 : (p === '/api/admin/rules' ? 262144 : (p === '/api/report/property' ? 4096 : (p === '/api/admin/brain/voice' ? 12582912 : 32768))))))); };
     // Pack AcademyBuildA2 (Finding 7, QC Round 3 addendum): tutor-seed rides the
     // 6 MiB cap above — the compiled EN index part is ~151 KB, far past the
     // 32 KB default that used to 413 it before the handler ran; the handler's
@@ -41023,6 +41106,56 @@ async function handleRequest(request, env, ctx) {
           return json({ ok: false, error: acadStoreCapError(e) ? 'storage_unavailable' : ((e && e.code === 'GW_INCOMPLETE') ? 'sync_incomplete' : 'sync_failed'), retryable: true }, 503, origin);
         }
         return json({ ok: true, lessonId: lessonId, completedAt: mcStamp, already: mcAlready, unlock: acadUnlockMap(mcDoc) }, 200, origin);
+      }
+      // Pack AcadContentGate (2026-12-17): GET /api/academy/lesson-content
+      // — the sequence-gated serve for lesson CONTENT (text sections +
+      // practice questions). Until this pack the whole bank shipped in
+      // the public static assets/data.js (AcadSeqLang-2 verdict U6: the
+      // sequence lock hid the card, never the content). Content now
+      // lives in the store under content:lesson:<id> (seeded by
+      // POST /api/internal/academy/content-seed) and this route is the
+      // only serve. Admission is tutorAdmit (the student's stok:
+      // session OR the owner session), entitlement is tutorGate
+      // readOnly, and the sequence gate is acadGateCheck — the owner
+      // session bypasses the gate for portal preview, exactly as on
+      // video-token. The payload is the lesson's full data.js entry,
+      // verbatim (both authored languages ride inside it; the client
+      // localises per field with EN fallback, as it did from the
+      // static file). It carries NO answer keys — none exist in the
+      // bank (grading is the quiz routes' server-side job) and the
+      // seed route refuses any question that carries one.
+      if (path === '/api/academy/lesson-content' && request.method === 'GET') {
+        if (limited('accontent:' + ip, 600, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin); // fold2 item 3 (W13): 240/h/ip was too tight for a classroom or office behind one NAT, or a mistake-bank prefetch burst; the client renders a distinct 429 state (portal P6)
+        const lcId = String(url.searchParams.get('lessonId') || '').trim().toLowerCase();
+        if (!ACADEMY_VIDEO_LESSON_RE.test(lcId) || lcId.length > 40 || ACADEMY_LESSON_ORDER.indexOf(lcId) === -1) return json({ ok: false, error: 'unknown_lesson' }, 404, origin);
+        // SAMPLE allowance (the booklet + video sample posture): the
+        // sample lesson m5-l1 serves OPENLY — no session, no
+        // enrolment; it is the public sample by design and its entry
+        // also ships in the slim public data.js. A sample flag on any
+        // other lesson falls through to the authed path below and is
+        // never served publicly.
+        const lcSample = url.searchParams.get('sample');
+        if ((lcSample === '1' || lcSample === 'true') && lcId === 'm5-l1') {
+          const lcSampleDoc = await acadKvGet(env, 'content:lesson:m5-l1', { type: 'json' }).catch(function () { return null; });
+          if (!lcSampleDoc) return json({ ok: false, error: 'not_seeded' }, 503, origin);
+          return json({ ok: true, lessonId: lcId, sample: true, entry: lcSampleDoc }, 200, origin);
+        }
+        const lcEmail = String(url.searchParams.get('email') || '').trim().toLowerCase();
+        if (!EMAIL_RE.test(lcEmail)) return json({ ok: false, error: 'invalid_email' }, 400, origin);
+        const ownerAdmitLC = await authed(request, env); // the admission verdict is kept — the owner session bypasses the sequence gate below (portal preview), as on video-token
+        if (!ownerAdmitLC && !(await tutorAdmit(request, env, lcEmail))) return json({ ok: false, error: 'unauthorized' }, 401, origin);
+        const g = await tutorGate(env, lcEmail, true, origin);
+        if (g.resp) return g.resp;
+        if (!ownerAdmitLC) {
+          const lcGate = await acadGateCheck(env, g.ne, lcId);
+          if (lcGate.error) return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); // fold L1: a store fault is not a lock
+          if (lcGate.locked) return json({ ok: false, error: 'lesson_locked', lessonId: lcId, prev: lcGate.locked }, 403, origin);
+        }
+        let lcDoc = null;
+        try { lcDoc = await acadKvGet(env, 'content:lesson:' + lcId, { type: 'json' }); }
+        catch (e) { return json({ ok: false, error: 'storage_unavailable', retryable: true }, 503, origin); }
+        if (!lcDoc) return json({ ok: false, error: 'not_seeded' }, 503, origin);
+        return json({ ok: true, lessonId: lcId, entry: lcDoc }, 200, origin);
       }
       if (path === '/api/academy/progress-snapshot' && request.method === 'POST') {
         if (limited('acsnap:' + ip, 60, 3600000)) return json({ ok: false, error: 'rate_limit' }, 429, origin);
