@@ -29094,7 +29094,7 @@ async function runSearchAlerts(env) {
     try { doneUser = await processUser(email); } catch (e) { out.errors++; }
     if (doneUser) lastProcessed = email;
   }
-  if (lastProcessed) { try { await env.LEADS.put('alerts:cursor', lastProcessed); } catch (e) {} }
+  if (lastProcessed && lastProcessed !== cursorEmail) { try { await env.LEADS.put('alerts:cursor', lastProcessed); } catch (e) {} }
   return out;
 }
 async function runViewingReminders(env) {
@@ -38417,7 +38417,7 @@ async function handleRequest(request, env, ctx) {
         if (vem) {
           // token intentionally NOT deleted on use: mail scanners prefetch GET links and would burn it before the real click; verification is idempotent and the token dies on its own TTL (cycle 26)
           const raw = await env.LEADS.get('user:' + vem);
-          if (raw) { try { const uu = JSON.parse(raw); uu.verified = true; await siteKvPut(env, 'user:' + vem, JSON.stringify(uu)); } catch (e) {} }
+          if (raw) { try { const uu = JSON.parse(raw); if (uu.verified !== true) { uu.verified = true; await siteKvPut(env, 'user:' + vem, JSON.stringify(uu)); } } catch (e) {} }
           return Response.redirect('https://ehrealtybc.com/listings.html#verified=1', 302);
         }
         return Response.redirect('https://ehrealtybc.com/listings.html#verified=0', 302);
