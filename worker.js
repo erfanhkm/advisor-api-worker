@@ -43363,9 +43363,15 @@ async function handleRequest(request, env, ctx) {
           // expires after ~14 days (was 61) — a post misjudged from
           // hostile text gets re-evaluated instead of being skipped
           // forever; the reason rides along for the audit sample.
+          // KV-SEEN-1 (owner ruling 2026-12-18): `at` is NOT load-bearing —
+          // neither for the GET /api/radar-seen sort order nor for the
+          // 14-day TTL. Skip the put when the merged record differs from
+          // the stored one ONLY in `at`: the stored `at` and the original
+          // 14-day expiration (set by the last actual CHANGE) both stand,
+          // so the TTL runs from last change, not from last review.
+          const seenUnchanged = !!(prevSeen && prevSeen.url === u && prevSeen.priceNum === keepPn && prevSeen.reason === keepReason && prevSeen.firstAt === firstAt);
           ops++;
-          await env.LEADS.put(seenKey, JSON.stringify({ url: u, priceNum: keepPn, reason: keepReason, at: nowIsoS, firstAt: firstAt }), { expiration: nowS2 + 14 * 86400 });
-          saved++;
+          if (!seenUnchanged) { await env.LEADS.put(seenKey, JSON.stringify({ url: u, priceNum: keepPn, reason: keepReason, at: nowIsoS, firstAt: firstAt }), { expiration: nowS2 + 14 * 86400 }); saved++; }
         }
         return json({ ok: true, saved: saved, processed: processed, partial: processed < items.length, dropped: Math.max(0, d.items.length - 100) }, 200, origin);
       }
